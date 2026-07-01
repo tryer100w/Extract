@@ -15,7 +15,8 @@ frontend/.vite/
 
 # Configuration files
 .env
-config/config.yaml
+**/*.yaml
+**/*.yml
 
 # Model weights
 models/
@@ -51,6 +52,9 @@ Thumbs.db
 
 # Docker
 .dockerignore
+Dockerfile
+Dockerfile.*
+docker-compose*.yml
 
 # Test artifacts
 test_mock_data_output/
