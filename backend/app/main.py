@@ -27,18 +27,28 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
+    import os
+
     config_path = _PROJECT_ROOT / "config" / "config.yaml"
     config = load_config(config_path)
     base_dir = _PROJECT_ROOT
     storage_root = (base_dir / config["storage"]["root_dir"]).resolve()
-    db_path = (base_dir / config["storage"]["database_path"]).resolve()
+
+    db_config = {
+        "host": os.environ.get("DB_HOST", "localhost"),
+        "port": int(os.environ.get("DB_PORT", "5432")),
+        "dbname": os.environ.get("DB_NAME", "ui_extract_roi"),
+        "user": os.environ.get("DB_USER", "postgres"),
+        "password": os.environ.get("DB_PASSWORD", ""),
+        "sslmode": os.environ.get("DB_SSLMODE", "prefer"),
+    }
 
     ctx = AppContext(
         base_dir=base_dir,
         config_path=config_path,
         config=config,
         storage_root=storage_root,
-        db_path=db_path,
+        db_config=db_config,
         preview_dpi=int(config["app"]["preview_dpi"]),
         export_dpi=int(config["app"]["export_dpi"]),
         pipeline_mode=str(config["app"]["pipeline_mode"]).strip().lower(),

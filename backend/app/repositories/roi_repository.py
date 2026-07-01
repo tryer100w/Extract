@@ -1,7 +1,6 @@
 """ROI repository - data access layer for ROIs."""
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -9,9 +8,9 @@ from ..core.utils import ensure_dir, now_iso, read_json, sanitize_token, write_j
 from ..models.schemas import AppContext, artifact_relpath
 
 
-def list_rois(ctx: AppContext, job_id: str, page_index: int | None = None) -> list[sqlite3.Row]:
+def list_rois(ctx: AppContext, job_id: str, page_index: int | None = None) -> list[dict[str, Any]]:
     """List ROIs for a job, optionally filtered by page."""
-    query = "SELECT * FROM rois WHERE job_id = ?"
+    query = "SELECT * FROM cabinet_extra.rois WHERE job_id = ?"
     args: list[Any] = [job_id]
     if page_index is not None:
         query += " AND page_index = ?"
@@ -49,7 +48,7 @@ def map_roi_to_pdf(roi: dict[str, Any], preview_meta: dict[str, Any]) -> dict[st
 
 def replace_page_rois(
     ctx: AppContext,
-    job_row: sqlite3.Row,
+    job_row: dict[str, Any],
     page_index: int,
     rois: list[dict[str, Any]],
 ) -> int:
@@ -85,7 +84,7 @@ def replace_page_rois(
 
     timestamp = now_iso()
     normalized_rows: list[tuple[Any, ...]] = []
-    
+
     for position, roi in enumerate(rois, start=1):
         label = sanitize_token(str(roi.get("label") or f"roi_{position:03d}"), f"roi_{position:03d}")
         pdf_box = map_roi_to_pdf(roi, preview_meta)
@@ -109,11 +108,11 @@ def replace_page_rois(
         )
 
     with ctx.connect() as conn:
-        conn.execute("DELETE FROM rois WHERE job_id = ? AND page_index = ?", (job_row["job_id"], page_index))
+        conn.execute("DELETE FROM cabinet_extra.rois WHERE job_id = ? AND page_index = ?", (job_row["job_id"], page_index))
         if normalized_rows:
             conn.executemany(
                 """
-                INSERT INTO rois (
+                INSERT INTO cabinet_extra.rois (
                     job_id, page_index, roi_index, label,
                     x0, y0, x1, y1,
                     preview_w, preview_h,
@@ -123,13 +122,13 @@ def replace_page_rois(
                 """,
                 normalized_rows,
             )
-    
+
     from .job_repository import update_job
     update_job(ctx, job_row["job_id"], status="annotating")
     return len(normalized_rows)
 
 
-def export_rois_and_manifest(ctx: AppContext, job_row: sqlite3.Row) -> Path:
+def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
     """Export ROI images and manifest."""
     try:
         import fitz
@@ -170,7 +169,7 @@ def export_rois_and_manifest(ctx: AppContext, job_row: sqlite3.Row) -> Path:
             pix = page.get_pixmap(dpi=job_row["export_dpi"], clip=clip, alpha=False)
             artifact_path.write_bytes(pix.tobytes("png"))
             conn.execute(
-                "UPDATE rois SET artifact_path = ?, updated_at = ? WHERE id = ?",
+                "UPDATE cabinet_extra.rois SET artifact_path = ?, updated_at = ? WHERE id = ?",
                 (artifact_name, now_iso(), roi_row["id"]),
             )
 

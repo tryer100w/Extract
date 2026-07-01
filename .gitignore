@@ -18,8 +18,8 @@ frontend/.vite/
 **/*.yaml
 **/*.yml
 
-# Model weights
-models/
+# Model weights (only root models directory)
+/models/
 **/*.pt
 **/*.pth
 **/*.onnx
@@ -63,4 +63,15 @@ test_mock_data_output/
 config/
 
 # Test scripts
+scripts/
 **/test_*.py
+
+# Test result files
+result*.xlsx
+~$*.xlsx
+
+# Pip config
+pip_config.ini
+
+# Temporary docs
+job.md

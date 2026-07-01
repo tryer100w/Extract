@@ -81,6 +81,9 @@ class MockOcrGenerator:
             f"BUS-{chr(65 + roi_index)}",
             f"MAIN-LINE-{page_index}",
             f"BRANCH-{roi_index + 1}",
+            f"SEC-{page_index}-{roi_index}",
+            f"CTRL-{chr(65 + roi_index)}",
+            f"SWITCH-{page_index}",
         ]
         return self.rng.choice(patterns)
 
@@ -103,8 +106,17 @@ class MockOcrGenerator:
             "null_string": "NULL",
             "nan_value": "NaN",
             "infinity": "INF",
+            "ih_to_1h": "IH",
+            "zero_number": "#0A",
+            "double_letter": "#12AA",
+            "no_content": "",
+            "single_char": "#A",
+            "three_digits": "#123A",
+            "greek_chars": "#12α",
+            "emoji": "#12A🎉",
+            "control_chars": "#12A\x00\x01",
         }
-        return self.rng.choice(list(error_patterns.values()))
+        return error_patterns.get(error_type, self.rng.choice(list(error_patterns.values())))
 
     def generate_error_line_name(self, error_type: str) -> str:
         error_patterns = {
@@ -117,17 +129,34 @@ class MockOcrGenerator:
             "null_string": "NULL",
             "single_char": "L",
             "special_chars": "LINE-1!@#",
+            "mixed_chinese": "LINE-中文-01",
+            "emoji": "LINE-1🎉",
+            "greek": "ΛΙΝΕ-1",
+            "control_chars": "LINE-1\x00",
+            "leading_space": " LINE-1",
+            "trailing_space": "LINE-1 ",
+            "all_spaces": "     ",
+            "punctuation_only": ".,;:!?\"'",
+            "hex_values": "0x1234",
+            "binary": "01010101",
         }
-        return self.rng.choice(list(error_patterns.values()))
+        return error_patterns.get(error_type, self.rng.choice(list(error_patterns.values())))
 
-    def generate_component_text(self, label: str) -> list[str]:
-        component_texts = {
+    def generate_component_text(self, label: str, include_object: bool = False) -> list[str]:
+        base_texts = {
             "ACB": [
                 ["ACB", "INCOMING", "4000A", "4P"],
                 ["ACB", "FEEDER", "2000A", "3P"],
                 ["AIR", "CIRCUIT", "BREAKER", "3200A"],
                 ["ACB", "1600A", "4POLE", "D/O"],
                 ["ACB", "800A", "3P", "MCC"],
+                ["ACB", "SECTION", "1250A", "4P"],
+                ["ACB", "SUB-MAIN", "630A", "3P"],
+                ["ACB", "BYPASS", "400A", "4P"],
+                ["ACB", "OUTGOING", "2500A", "4P"],
+                ["ACB", "RESERVE", "1000A", "3P"],
+                ["ACB", "MAIN", "4000A", "4POLE"],
+                ["AIR", "CB", "INCOMING", "3200A", "4P"],
             ],
             "MCCB": [
                 ["MCCB", "100A", "3P", "TM100"],
@@ -135,41 +164,128 @@ class MockOcrGenerator:
                 ["MOLDED", "CASE", "CIRCUIT", "BREAKER"],
                 ["MCCB", "63A", "3P", "EZD63"],
                 ["MCCB", "160A", "4P", "NSX160"],
+                ["MCCB", "40A", "3P", "GV3P40"],
+                ["MCCB", "80A", "4P", "NSX100F"],
+                ["MCCB", "200A", "3P", "NSX200"],
+                ["MCCB", "32A", "2P", "EZC32"],
+                ["MCCB", "50A", "3P", "NSX630"],
+                ["MCCB", "125A", "4P", "NSX160F"],
+                ["MCCB", "320A", "3P", "NSX400"],
             ],
             "SW": [
                 ["SWITCH", "DISCONNECTOR", "630A"],
                 ["ISOLATOR", "SWITCH"],
                 ["SW", "400A", "3P"],
                 ["LOAD", "BREAK", "SWITCH"],
+                ["DISCONNECTOR", "630A", "3P"],
+                ["SWITCH", "125A", "3P"],
+                ["ISOLATOR", "200A", "3P"],
+                ["LOAD", "BREAK", "400A"],
+                ["SW", "1000A", "4P"],
+                ["DISCONNECTOR", "160A", "3P"],
             ],
             "F_SW": [
                 ["FUSE", "SWITCH", "100A"],
                 ["FUSE", "DISCONNECTOR"],
                 ["F-SW", "63A", "3P"],
+                ["FUSE", "SWITCH", "200A", "3P"],
+                ["FUSE", "DISCONNECTOR", "160A"],
+                ["F-SW", "32A", "3P"],
+                ["FUSE", "SWITCH", "50A", "2P"],
+                ["F-SW", "400A", "3P"],
             ],
             "B_B_C": [
                 ["BACK", "UP", "BREAKER", "CONTROL"],
                 ["B.C.B", "CONTROL"],
+                ["BACKUP", "CB", "CTRL"],
+                ["BREAKER", "CONTROL", "UNIT"],
             ],
             "30V_DC": [
                 ["30V", "DC", "CONTROL"],
                 ["DC", "30V", "SUPPLY"],
+                ["30VDC", "CONTROL"],
+                ["DC", "SUPPLY", "30V"],
             ],
             "CLP": [
                 ["CABLE", "LUG", "TERMINAL"],
                 ["CLAMP", "CONNECTOR"],
+                ["CABLE", "CONNECTOR"],
+                ["LUG", "TERMINAL", "CONNECTOR"],
             ],
             "SUPPLY": [
                 ["POWER", "SUPPLY", "UNIT"],
                 ["SUPPLY", "MODULE"],
+                ["POWER", "UNIT"],
+                ["SUPPLY", "BOX"],
             ],
             "PFC": [
                 ["POWER", "FACTOR", "CORRECTION"],
                 ["PFC", "CAPACITOR", "BANK"],
+                ["POWER", "FACTOR", "UNIT"],
+                ["PFC", "MODULE"],
             ],
         }
-        texts = component_texts.get(label, [[label]])
-        return self.rng.choice(texts)
+
+        objects_for_acb = [
+            "FOR NORMAL SUPPLY",
+            "FROM CLP SMART METERING",
+            "FOR EMERGENCY SUPPLY",
+            "FROM UPS SYSTEM",
+            "FOR GENERATOR SET",
+            "FROM MAIN TRANSFORMER",
+            "FOR DISTRIBUTION PANEL",
+            "FROM BATTERY BANK",
+            "FOR CRITICAL LOAD",
+            "FROM SOLAR INVERTER",
+        ]
+
+        objects_for_mccb = [
+            "FOR FEEDER-A",
+            "FOR MOTOR CONTROL",
+            "FOR LIGHTING",
+            "FOR POWER OUTLET",
+            "FOR HVAC SYSTEM",
+            "FOR WATER PUMP",
+            "FOR COMPRESSOR",
+            "FOR FAN COIL",
+            "FOR PANEL BOARD",
+            "FOR LIFT",
+        ]
+
+        objects_for_sw = [
+            "FOR MAIN BUS",
+            "FOR FEEDER",
+            "FOR TRANSFORMER",
+            "FOR CAPACITOR BANK",
+            "FOR GENERATOR",
+            "FOR DISTRIBUTION",
+            "FOR LOAD SHED",
+            "FOR BYPASS",
+        ]
+
+        objects_for_f_sw = [
+            "FOR PROTECTION",
+            "FOR OVERLOAD",
+            "FOR SHORT CIRCUIT",
+            "FOR FEEDER",
+            "FOR CONTROL CIRCUIT",
+            "FOR SIGNAL CIRCUIT",
+        ]
+
+        texts = base_texts.get(label, [[label]])
+        selected = self.rng.choice(texts)
+
+        if include_object:
+            object_map = {
+                "ACB": objects_for_acb,
+                "MCCB": objects_for_mccb,
+                "SW": objects_for_sw,
+                "F_SW": objects_for_f_sw,
+            }
+            if label in object_map and self.rng.random() < 0.7:
+                selected.append(self.rng.choice(object_map[label]))
+
+        return selected
 
     def generate_error_component_text(self, label: str) -> list[str]:
         error_texts = {
@@ -184,6 +300,17 @@ class MockOcrGenerator:
                 ["ACB", "INCOMING", "999999A"],
                 ["ACB", "INCOMING", "4P", "EXTRA_FIELD"],
                 ["ACB", "", "4P"],
+                ["ACB", "INCOMING", "4000A"],
+                ["", "INCOMING", "4000A", "4P"],
+                ["ACB", "INCOMING", "", "4P"],
+                ["ACB", "UNKNOWN", "4000A", "4P"],
+                ["ACB", "INCOMING", "4000", "4P"],
+                ["ACB", "INCOMING", "4000A", "5P"],
+                ["ACB", "INCOMING", "4000A", "TPN"],
+                ["ACB", "INCOMING", "4000A", "DP"],
+                ["ACB", "INCOMING", "4000A", "1P"],
+                ["ACB", "INCOMING", "4000A", "2P"],
+                ["ACB", "INCOMING", "4000A", "3P"],
             ],
             "MCCB": [
                 ["", "", ""],
@@ -193,6 +320,13 @@ class MockOcrGenerator:
                 ["MCCB", "-50A", "3P"],
                 ["MCCB", "0A", "3P"],
                 ["MCCB", "999999A", "3P"],
+                ["MCCB", "100A", "", ""],
+                ["", "100A", "3P"],
+                ["MCCB", "", "3P"],
+                ["MCCB", "100A", "", ""],
+                ["MCCB", "INVALID", "3P"],
+                ["MCCB", "100", "3P"],
+                ["MCCB", "100A", "5P"],
             ],
             "SW": [
                 ["", "", ""],
@@ -200,12 +334,24 @@ class MockOcrGenerator:
                 ["中文", "开关", "630A"],
                 ["SW", "-100A", "3P"],
                 ["SW", "999999A", "3P"],
+                ["SW", "630A", "", ""],
+                ["", "630A", "3P"],
+                ["SW", "", "3P"],
+                ["SW", "630A", "", ""],
+                ["SW", "INVALID", "3P"],
+                ["SW", "630", "3P"],
             ],
             "F_SW": [
                 ["", "", ""],
                 ["F_SW", "", ""],
                 ["中文", "熔丝", "100A"],
                 ["F_SW", "-50A", "3P"],
+                ["F_SW", "100A", "", ""],
+                ["", "100A", "3P"],
+                ["F_SW", "", "3P"],
+                ["F_SW", "100A", "", ""],
+                ["F_SW", "INVALID", "3P"],
+                ["F_SW", "100", "3P"],
             ],
             "B_B_C": [
                 ["", "", ""],
@@ -218,9 +364,42 @@ class MockOcrGenerator:
                 ["30V", "AC", "CONTROL"],
                 ["-30V", "DC", "CONTROL"],
                 ["999V", "DC", "CONTROL"],
+                ["30", "DC", "CONTROL"],
+                ["30V", "", "CONTROL"],
+                ["", "DC", "CONTROL"],
             ],
         }
         texts = error_texts.get(label, [[label], ["", "", ""], ["INVALID", "DATA"]])
+        return self.rng.choice(texts)
+
+    def generate_extreme_component_text(self, label: str) -> list[str]:
+        extreme_texts = {
+            "ACB": [
+                ["ACB", "INCOMING", "10A", "1P"],
+                ["ACB", "INCOMING", "6300A", "4POLE"],
+                ["ACB", "FEEDER", "1A", "2P"],
+                ["ACB", "SECTION", "5000A", "4P"],
+                ["ACB", "BYPASS", "10000A", "4P"],
+            ],
+            "MCCB": [
+                ["MCCB", "1A", "1P", "MINI"],
+                ["MCCB", "1600A", "4P", "MAXI"],
+                ["MCCB", "2A", "2P", "MICRO"],
+                ["MCCB", "800A", "3P", "LARGE"],
+            ],
+            "SW": [
+                ["SWITCH", "1A", "1P"],
+                ["DISCONNECTOR", "2000A", "4P"],
+                ["SW", "5A", "2P"],
+                ["ISOLATOR", "1250A", "3P"],
+            ],
+            "F_SW": [
+                ["FUSE", "SWITCH", "1A", "1P"],
+                ["F-SW", "1000A", "4P"],
+                ["FUSE", "DISCONNECTOR", "5A", "2P"],
+            ],
+        }
+        texts = extreme_texts.get(label, [[label]])
         return self.rng.choice(texts)
 
     def generate_ocr_confidence(self, quality: str = "normal") -> list[float]:
@@ -232,6 +411,16 @@ class MockOcrGenerator:
             return [round(self.rng.uniform(0.50, 0.70), 4) for _ in range(self.rng.randint(1, 3))]
         elif quality == "very_low":
             return [round(self.rng.uniform(0.20, 0.45), 4) for _ in range(self.rng.randint(1, 2))]
+        elif quality == "extreme_low":
+            return [round(self.rng.uniform(0.01, 0.15), 4) for _ in range(self.rng.randint(1, 2))]
+        elif quality == "perfect":
+            return [1.0 for _ in range(self.rng.randint(2, 4))]
+        elif quality == "zero":
+            return [0.0 for _ in range(self.rng.randint(1, 3))]
+        elif quality == "negative":
+            return [round(self.rng.uniform(-1.0, -0.01), 4) for _ in range(self.rng.randint(1, 2))]
+        elif quality == "over_one":
+            return [round(self.rng.uniform(1.01, 2.0), 4) for _ in range(self.rng.randint(1, 2))]
         return [round(self.rng.uniform(0.80, 0.95), 4) for _ in range(self.rng.randint(2, 4))]
 
     def generate_misrecognized_text(self, correct_text: list[str]) -> list[str]:
@@ -272,7 +461,7 @@ class MockOcrGenerator:
             "8": ["B"],
             "9": ["6"],
         }
-        
+
         result = []
         for text in correct_text:
             chars = list(text)
@@ -286,7 +475,7 @@ class MockOcrGenerator:
     def generate_detection(self, slot_id: str, label: str, index: int, slot_bbox: tuple[int, int, int, int]) -> MockDetection:
         sx0, sy0, sx1, sy1 = slot_bbox
         w, h = sx1 - sx0, sy1 - sy0
-        
+
         if label == "ID":
             x0 = sx0 + int(w * 0.05)
             y0 = sy0 + int(h * 0.05)
@@ -302,7 +491,7 @@ class MockOcrGenerator:
             y0 = sy0 + int(h * 0.25 + ((index // 3) % 2) * 0.35)
             x1 = x0 + int(w * 0.22)
             y1 = y0 + int(h * 0.28)
-        
+
         return MockDetection(
             detection_id=f"{slot_id}_det_{index:03d}",
             label=label,
@@ -310,7 +499,7 @@ class MockOcrGenerator:
             score=round(self.rng.uniform(0.85, 0.98), 4),
         )
 
-    def generate_ocr_for_detection(self, detection: MockDetection, quality: str = "normal") -> MockOcrResult:
+    def generate_ocr_for_detection(self, detection: MockDetection, quality: str = "normal", include_object: bool = False) -> MockOcrResult:
         if detection.label == "ID":
             parts = detection.detection_id.split("_")
             if len(parts) >= 6:
@@ -329,22 +518,22 @@ class MockOcrGenerator:
                 roi_idx, page_idx = 1, 1
             correct_text = [self.generate_line_name(page_idx, roi_idx)]
         else:
-            correct_text = self.generate_component_text(detection.label)
-        
+            correct_text = self.generate_component_text(detection.label, include_object)
+
         if quality == "misrecognized":
             rec_texts = self.generate_misrecognized_text(correct_text)
             scores = self.generate_ocr_confidence("low")
         else:
             rec_texts = correct_text
             scores = self.generate_ocr_confidence(quality)
-        
+
         while len(scores) < len(rec_texts):
             scores.append(scores[-1] if scores else 0.5)
         while len(scores) > len(rec_texts):
             scores.pop()
-        
+
         avg_confidence = sum(scores) / max(1, len(scores))
-        
+
         return MockOcrResult(
             detection_id=detection.detection_id,
             label=detection.label,
@@ -358,7 +547,7 @@ class MockOcrGenerator:
     def generate_slot_detections(self, slot_id: str, slot_bbox: tuple[int, int, int, int], slot_type: str = "normal") -> tuple[list[MockDetection], dict[str, MockOcrResult]]:
         detections = []
         ocr_results = {}
-        
+
         sx0, sy0, sx1, sy1 = slot_bbox
         w, h = sx1 - sx0, sy1 - sy0
 
@@ -430,6 +619,26 @@ class MockOcrGenerator:
                 status="success",
                 confidence=0.85,
             )
+        elif slot_type == "error_id_ih_to_1h":
+            ocr_results[id_detection.detection_id] = MockOcrResult(
+                detection_id=id_detection.detection_id,
+                label="ID",
+                bbox_px=id_detection.bbox_px,
+                rec_texts=[self.generate_error_id_text("ih_to_1h")],
+                rec_scores=[0.88],
+                status="success",
+                confidence=0.88,
+            )
+        elif slot_type == "error_id_zero_number":
+            ocr_results[id_detection.detection_id] = MockOcrResult(
+                detection_id=id_detection.detection_id,
+                label="ID",
+                bbox_px=id_detection.bbox_px,
+                rec_texts=[self.generate_error_id_text("zero_number")],
+                rec_scores=[0.95],
+                status="success",
+                confidence=0.95,
+            )
         elif slot_type == "negative_confidence":
             ocr_results[id_detection.detection_id] = MockOcrResult(
                 detection_id=id_detection.detection_id,
@@ -449,6 +658,26 @@ class MockOcrGenerator:
                 rec_scores=[1.5],
                 status="success",
                 confidence=1.5,
+            )
+        elif slot_type == "confidence_zero":
+            ocr_results[id_detection.detection_id] = MockOcrResult(
+                detection_id=id_detection.detection_id,
+                label="ID",
+                bbox_px=id_detection.bbox_px,
+                rec_texts=[self.generate_id_text(1, 1, 1)],
+                rec_scores=[0.0],
+                status="success",
+                confidence=0.0,
+            )
+        elif slot_type == "confidence_perfect":
+            ocr_results[id_detection.detection_id] = MockOcrResult(
+                detection_id=id_detection.detection_id,
+                label="ID",
+                bbox_px=id_detection.bbox_px,
+                rec_texts=[self.generate_id_text(1, 1, 1)],
+                rec_scores=[1.0],
+                status="success",
+                confidence=1.0,
             )
         else:
             ocr_results[id_detection.detection_id] = self.generate_ocr_for_detection(id_detection, "high")
@@ -479,6 +708,16 @@ class MockOcrGenerator:
                 status="success",
                 confidence=0.88,
             )
+        elif slot_type == "error_line_name_mixed":
+            ocr_results[line_name_detection.detection_id] = MockOcrResult(
+                detection_id=line_name_detection.detection_id,
+                label="LineName",
+                bbox_px=line_name_detection.bbox_px,
+                rec_texts=[self.generate_error_line_name("mixed_chinese")],
+                rec_scores=[0.85],
+                status="success",
+                confidence=0.85,
+            )
         elif slot_type == "very_long_text":
             ocr_results[line_name_detection.detection_id] = MockOcrResult(
                 detection_id=line_name_detection.detection_id,
@@ -494,10 +733,20 @@ class MockOcrGenerator:
                 detection_id=line_name_detection.detection_id,
                 label="LineName",
                 bbox_px=line_name_detection.bbox_px,
-                rec_texts=["LINE-1-01", "αβγδεζηθικλμνξπρστυφχψω", "特殊测试文本"],
-                rec_scores=[0.92, 0.75, 0.80],
+                rec_texts=["LINE-1-01", "αβγδεζηθικλμνξπρστυφχψω", "特殊测试文本", "こんにちは", "안녕하세요"],
+                rec_scores=[0.92, 0.75, 0.80, 0.70, 0.72],
                 status="success",
-                confidence=0.82,
+                confidence=0.78,
+            )
+        elif slot_type == "emoji_characters":
+            ocr_results[line_name_detection.detection_id] = MockOcrResult(
+                detection_id=line_name_detection.detection_id,
+                label="LineName",
+                bbox_px=line_name_detection.bbox_px,
+                rec_texts=["LINE-1-01", "🎉", "⚡", "🔌"],
+                rec_scores=[0.95, 0.60, 0.55, 0.58],
+                status="success",
+                confidence=0.67,
             )
         else:
             ocr_results[line_name_detection.detection_id] = self.generate_ocr_for_detection(line_name_detection, "medium")
@@ -509,6 +758,10 @@ class MockOcrGenerator:
         if slot_type == "extra_detections":
             max_sample = min(8, len(BREAKER_LABELS))
             component_labels = self.rng.sample(list(BREAKER_LABELS), k=self.rng.randint(min(4, max_sample), max_sample))
+        elif slot_type == "single_component":
+            component_labels = self.rng.sample(list(BREAKER_LABELS), k=1)
+        elif slot_type == "no_components":
+            component_labels = []
 
         for i, label in enumerate(component_labels):
             if slot_type == "out_of_bounds_coords":
@@ -516,6 +769,13 @@ class MockOcrGenerator:
                     detection_id=f"{slot_id}_det_{i + 2:03d}",
                     label=label,
                     bbox_px=(-100, -200, 10000, 20000),
+                    score=round(self.rng.uniform(0.85, 0.98), 4),
+                )
+            elif slot_type == "zero_size_bbox":
+                det = MockDetection(
+                    detection_id=f"{slot_id}_det_{i + 2:03d}",
+                    label=label,
+                    bbox_px=(0, 0, 0, 0),
                     score=round(self.rng.uniform(0.85, 0.98), 4),
                 )
             elif slot_type == "duplicate_detection_ids":
@@ -534,8 +794,12 @@ class MockOcrGenerator:
                 quality = "low"
             elif slot_type == "very_low_confidence":
                 quality = "very_low"
+            elif slot_type == "extreme_low_confidence":
+                quality = "extreme_low"
             elif slot_type == "misrecognized_components":
                 quality = "misrecognized"
+            elif slot_type == "perfect_confidence":
+                quality = "perfect"
             elif slot_type == "error_component_empty":
                 ocr_results[det.detection_id] = MockOcrResult(
                     detection_id=det.detection_id,
@@ -610,6 +874,48 @@ class MockOcrGenerator:
                         confidence=0.62,
                     )
                 continue
+            elif slot_type == "extreme_current_values":
+                ocr_results[det.detection_id] = MockOcrResult(
+                    detection_id=det.detection_id,
+                    label=label,
+                    bbox_px=det.bbox_px,
+                    rec_texts=self.generate_extreme_component_text(label),
+                    rec_scores=[0.95] * len(self.generate_extreme_component_text(label)),
+                    status="success",
+                    confidence=0.95,
+                )
+                continue
+            elif slot_type == "with_object_text":
+                ocr_results[det.detection_id] = self.generate_ocr_for_detection(det, "high", include_object=True)
+                continue
+            elif slot_type == "single_ocr_text":
+                base_text = self.generate_component_text(label)
+                single_text = [base_text[0]] if base_text else []
+                ocr_results[det.detection_id] = MockOcrResult(
+                    detection_id=det.detection_id,
+                    label=label,
+                    bbox_px=det.bbox_px,
+                    rec_texts=single_text,
+                    rec_scores=[0.90],
+                    status="success",
+                    confidence=0.90,
+                )
+                continue
+            elif slot_type == "long_ocr_text":
+                long_text = []
+                base_text = self.generate_component_text(label)
+                long_text.extend(base_text)
+                long_text.extend(["EXTRA", "INFO", "MORE", "DATA", "TEXT", "HERE", "FOR", "TESTING"])
+                ocr_results[det.detection_id] = MockOcrResult(
+                    detection_id=det.detection_id,
+                    label=label,
+                    bbox_px=det.bbox_px,
+                    rec_texts=long_text,
+                    rec_scores=[0.85] * len(long_text),
+                    status="success",
+                    confidence=0.85,
+                )
+                continue
 
             ocr_results[det.detection_id] = self.generate_ocr_for_detection(det, quality)
 
@@ -617,33 +923,37 @@ class MockOcrGenerator:
 
     def generate_slot(self, roi_id: str, roi_index: int, page_index: int, slot_index: int, slot_type: str = "normal") -> MockSlotResult:
         slot_id = f"{roi_id}_slot_{slot_index:03d}"
-        
+
         sx0 = 32 + (slot_index - 1) * 172
         sy0 = 28 + ((roi_index + page_index) % 3) * 250
         sx1 = sx0 + 132
         sy1 = sy0 + 198
-        
+
         detections, ocr_results = self.generate_slot_detections(slot_id, (sx0, sy0, sx1, sy1), slot_type)
 
         id_ocr = ocr_results.get(f"{slot_id}_det_000")
-        
+
         error_types = {
             "missing_id", "invalid_id", "empty_ocr_texts",
             "error_id_no_hash", "error_id_no_letter", "error_id_no_number",
-            "error_id_chinese", "error_id_special_chars", "missing_line_name",
-            "error_line_name_empty", "error_line_name_chinese",
+            "error_id_chinese", "error_id_special_chars", "error_id_ih_to_1h",
+            "error_id_zero_number", "missing_line_name",
+            "error_line_name_empty", "error_line_name_chinese", "error_line_name_mixed",
             "error_component_empty", "error_component_chinese",
             "error_component_invalid_current", "null_ocr_results",
             "missing_detections", "duplicate_detection_ids",
         }
-        
+
         cantake_types = {
-            "very_low_confidence", "low_confidence_components",
+            "very_low_confidence", "low_confidence_components", "extreme_low_confidence",
             "misrecognized_components", "negative_confidence",
-            "confidence_over_1", "error_component_extra_fields",
-            "out_of_bounds_coords", "very_long_text",
-            "unicode_characters", "extra_detections",
-            "mixed_valid_invalid", "partial_data",
+            "confidence_over_1", "confidence_zero", "confidence_perfect",
+            "error_component_extra_fields", "out_of_bounds_coords", "zero_size_bbox",
+            "very_long_text", "unicode_characters", "emoji_characters",
+            "extra_detections", "no_components", "single_component",
+            "mixed_valid_invalid", "partial_data", "extreme_current_values",
+            "with_object_text", "single_ocr_text", "long_ocr_text",
+            "perfect_confidence",
         }
 
         if slot_type in error_types:
@@ -668,24 +978,26 @@ class MockOcrGenerator:
         elif slot_type in cantake_types:
             slot_category = "cantake"
             recognized_code = id_ocr.cleaned_text if id_ocr else ""
-            if slot_type in {"very_low_confidence", "low_confidence_components", "misrecognized_components"}:
+            if slot_type in {"very_low_confidence", "low_confidence_components", "misrecognized_components", "extreme_low_confidence"}:
                 failure_reason = "low_confidence"
             elif slot_type in {"negative_confidence", "confidence_over_1"}:
                 failure_reason = "confidence_out_of_range"
+            elif slot_type == "no_components":
+                failure_reason = "no_components_detected"
             else:
                 failure_reason = f"mock_warning_{slot_type}"
         else:
             slot_category = "correct"
             recognized_code = id_ocr.cleaned_text if id_ocr else ""
             failure_reason = ""
-        
+
         valid_confidences = []
         for o in ocr_results.values():
             if o is not None:
                 valid_confidences.append(o.confidence)
-        
+
         avg_confidence = sum(valid_confidences) / max(1, len(valid_confidences)) if valid_confidences else 0.0
-        
+
         return MockSlotResult(
             slot_id=slot_id,
             slot_index=slot_index,
@@ -703,10 +1015,10 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
     generator = MockOcrGenerator(random_seed=hash(job_row["job_id"]) % 1000)
     manifest_payload = ctx.config.get("read_json", lambda x, y: {})()(manifest_path, {}) if hasattr(ctx.config, "read_json") else {}
     manifest_payload = manifest_payload or {}
-    
+
     from ..core.utils import read_json
     manifest_payload = read_json(manifest_path, {}) or {}
-    
+
     artifact_paths = contract_artifact_paths(ctx, job_row)
     job_meta = contract_job_meta(job_row)
     source_manifest_path = artifact_relpath(ctx, job_row, manifest_path)
@@ -719,21 +1031,23 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
     excel_rows = []
 
     slot_types = [
-        "normal", "normal", "normal",
+        "normal", "normal", "normal", "normal",
+        "with_object_text", "with_object_text",
         "missing_id", "invalid_id",
-        "low_confidence_components", "very_low_confidence",
+        "low_confidence_components", "very_low_confidence", "extreme_low_confidence",
         "misrecognized_components", "missing_line_name",
         "error_id_no_hash", "error_id_no_letter", "error_id_no_number",
-        "error_id_chinese", "error_id_special_chars",
-        "error_line_name_empty", "error_line_name_chinese",
+        "error_id_chinese", "error_id_special_chars", "error_id_ih_to_1h",
+        "error_line_name_empty", "error_line_name_chinese", "error_line_name_mixed",
         "error_component_empty", "error_component_chinese",
         "error_component_invalid_current", "error_component_extra_fields",
-        "duplicate_detection_ids", "out_of_bounds_coords",
-        "negative_confidence", "confidence_over_1",
+        "duplicate_detection_ids", "out_of_bounds_coords", "zero_size_bbox",
+        "negative_confidence", "confidence_over_1", "confidence_zero", "confidence_perfect",
         "empty_ocr_texts", "null_ocr_results",
-        "very_long_text", "unicode_characters",
-        "missing_detections", "extra_detections",
-        "mixed_valid_invalid", "partial_data",
+        "very_long_text", "unicode_characters", "emoji_characters",
+        "missing_detections", "extra_detections", "no_components", "single_component",
+        "mixed_valid_invalid", "partial_data", "extreme_current_values",
+        "single_ocr_text", "long_ocr_text", "perfect_confidence",
     ]
 
     for roi_position, roi in enumerate(roi_entries, start=1):
@@ -752,7 +1066,7 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
         for slot_index in range(1, slot_count + 1):
             slot_type = slot_types[(roi_position + slot_index) % len(slot_types)]
             mock_slot = generator.generate_slot(roi_id, roi_index, page_index, slot_index, slot_type)
-            
+
             slot_records.append({
                 "slot_index": mock_slot.slot_index,
                 "bbox": mock_slot.bbox,
@@ -776,7 +1090,7 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
                     "label": det.label,
                     "score": det.score,
                 })
-            
+
             component_slot_results.append({
                 "slot_id": mock_slot.slot_id,
                 "slot_index": mock_slot.slot_index,
@@ -793,7 +1107,7 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
                     "confidence": ocr_result.confidence,
                     "cleaned_text": ocr_result.cleaned_text,
                 }
-            
+
             ocr_slot_results.append({
                 "slot_id": mock_slot.slot_id,
                 "slot_index": mock_slot.slot_index,
