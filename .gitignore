@@ -1,0 +1,56 @@
+# Python
+.venv/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/.pytest_cache/
+**/.tox/
+**/dist/
+**/build/
+
+# Node.js
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Configuration files
+.env
+config/config.yaml
+
+# Model weights
+models/
+**/*.pt
+**/*.pth
+**/*.onnx
+**/*.engine
+
+# Runtime data
+data/
+
+# Logs
+*.log
+**/logs/
+
+# Archives
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker
+.dockerignore
+
+# Test artifacts
+test_mock_data_output/
