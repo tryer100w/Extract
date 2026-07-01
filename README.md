@@ -8,7 +8,7 @@
 - **框架**: FastAPI
 - **语言**: Python 3.10+
 - **模型**: YOLOv8 (Ultralytics), PaddleOCR
-- **数据库**: SQLite
+- **数据库**: PostgreSQL
 - **Excel导出**: openpyxl
 
 ### 前端
@@ -112,24 +112,39 @@ npm run dev
 
 ```
 uploaded → annotating → queued → processing_slot_yolo → waiting_slot_review
-                                                        → pending_slot_detection (YOLO不可用)
+                                                        → pending_slot_detection
                                     → processing_component_yolo → ocr_context_binding
 ```
 
 ## 配置说明
 
+### 环境变量
+
+数据库连接通过环境变量配置：
+
+| 变量 | 说明 | 默认值 |
+|------|------|--------|
+| `DB_HOST` | 数据库主机 | localhost |
+| `DB_PORT` | 数据库端口 | 5432 |
+| `DB_NAME` | 数据库名称 | ui_extract_roi |
+| `DB_USER` | 数据库用户名 | postgres |
+| `DB_PASSWORD` | 数据库密码 | (空) |
+| `DB_SSLMODE` | SSL模式 | prefer |
+
+### 配置文件
+
 配置文件位于 `config/config.yaml`，包含以下主要配置：
 
 - **模型路径**: YOLO和OCR模型文件路径
-- **数据库路径**: SQLite数据库文件路径
 - **数据存储路径**: 上传文件和处理结果存储路径
+- **应用配置**: 预览/导出DPI、流水线模式等
 
 ## 注意事项
 
-1. YOLO和OCR模型需要GPU支持，CPU模式已禁用
+1. YOLO和OCR模型需要GPU支持
 2. 模型权重文件较大，需单独下载放置到 `models/` 目录
-3. 首次运行需确保配置文件正确配置
-4. 建议使用Docker进行部署（Docker配置文件已排除）
+3. 首次运行需确保数据库已配置且权限正确
+4. 数据库需创建 `jobs` 和 `rois` 两张表（应用启动时自动创建）
 
 ## License
 
