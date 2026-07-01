@@ -58,3 +58,9 @@ docker-compose*.yml
 
 # Test artifacts
 test_mock_data_output/
+
+# Config directory
+config/
+
+# Test scripts
+**/test_*.py
