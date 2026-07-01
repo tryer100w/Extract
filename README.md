@@ -49,9 +49,9 @@
 │   │   ├── App.vue            # 根组件
 │   │   └── main.js            # 入口文件
 │   └── package.json           # 前端依赖
-├── config/                    # 配置文件（已排除）
-├── models/                    # 模型权重（已排除）
-└── data/                      # 运行数据（已排除）
+├── config/                    # 配置文件
+├── models/                    # 模型权重
+└── data/                      # 运行数据
 ```
 
 ## 快速开始
@@ -144,7 +144,7 @@ uploaded → annotating → queued → processing_slot_yolo → waiting_slot_rev
 1. YOLO和OCR模型需要GPU支持
 2. 模型权重文件较大，需单独下载放置到 `models/` 目录
 3. 首次运行需确保数据库已配置且权限正确
-4. 数据库需创建 `jobs` 和 `rois` 两张表（应用启动时自动创建）
+4. 数据库需创建 `jobs` 和 `rois` 两张表
 
 ## License
 
