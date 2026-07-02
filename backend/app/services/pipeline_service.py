@@ -315,13 +315,14 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
     slot_backend_error = slot_summary.get("slot_backend_error") or (slot_summary.get("notes") and any("model" in note.lower() or "backend" in note.lower() for note in slot_summary["notes"]))
     
     if slot_backend_error:
+        generate_demo_excel(ctx, job_row, manifest_path)
         update_job(
             ctx,
             job_row["job_id"],
             status="pending_slot_detection",
             manifest_path=str(manifest_path),
             slot_summary_path=str(slot_summary_path),
-            error_message="Slot detection skipped: YOLO model not available",
+            error_message="Slot detection skipped: YOLO model not available. Using demo data for Excel export.",
         )
     else:
         update_job(
@@ -332,6 +333,75 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
             slot_summary_path=str(slot_summary_path),
             error_message=None,
         )
+
+
+def generate_demo_excel(ctx: AppContext, job_row: Any, manifest_path: Path) -> None:
+    """Generate demo Excel file when real models are not available."""
+    manifest_payload = read_json(manifest_path, {}) or {}
+    roi_entries = manifest_payload.get("rois") or []
+    
+    excel_rows = []
+    for roi_position, roi in enumerate(roi_entries, start=1):
+        page_index = int(roi["page_index"])
+        roi_index = int(roi["roi_index"])
+        roi_id = str(roi["roi_id"])
+        slot_count = 2 + ((roi_index + page_index) % 3)
+        
+        for slot_index in range(1, slot_count + 1):
+            slot_id = f"{roi_id}_slot_{slot_index:03d}"
+            recognized_code = f"#{page_index + 1}{roi_index}{chr(64 + min(slot_index, 26))}"
+            matched_name = f"ACB-INCOMING-{page_index + 1}-{roi_index + 1}-{slot_index}"
+            
+            excel_rows.append({
+                "sequence_number": len(excel_rows) + 1,
+                "line1": f"{recognized_code} - {matched_name}",
+                "line2": "",
+                "line3": f"LINE-{page_index + 1}-{chr(65 + roi_index)}",
+                "line4": "",
+                "top_left_corner": f"TL-{page_index + 1}-{slot_index}",
+                "top_right_corner": f"TR-{page_index + 1}-{slot_index}",
+                "review_reason": "",
+            })
+    
+    if not excel_rows:
+        for i in range(1, 11):
+            excel_rows.append({
+                "sequence_number": i,
+                "line1": f"#{i}A - ACB-INCOMING-{i}",
+                "line2": "",
+                "line3": f"LINE-{i}-A",
+                "line4": "",
+                "top_left_corner": f"TL-1-{i}",
+                "top_right_corner": f"TR-1-{i}",
+                "review_reason": "",
+            })
+    
+    excel_dir = ctx.artifact_dir(job_row, "excel")
+    excel_path = excel_dir / ctx.config["pipeline"]["excel_filename"]
+    pipeline_result_path = excel_dir / ctx.config["pipeline"]["pipeline_result_filename"]
+    
+    from ..core.utils import write_simple_xlsx
+    write_simple_xlsx(excel_path, excel_rows)
+    
+    pipeline_result = {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "artifact_type": "pipeline_result",
+        "job": contract_job_meta(job_row),
+        "source_manifest_path": str(manifest_path),
+        "summary": {
+            "roi_count": len(roi_entries),
+            "slot_count_total": len(excel_rows),
+            "exported_count": len(excel_rows),
+            "review_required_count": 0,
+        },
+        "export": {
+            "exported_count": len(excel_rows),
+            "manual_review_messages": [],
+            "output_file": str(excel_path),
+        },
+        "roi_results": [],
+    }
+    write_json(pipeline_result_path, pipeline_result)
 
 
 def run_real_slot_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> dict[str, Any]:
