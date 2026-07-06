@@ -13,12 +13,14 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 
-# Configuration files
+# Environment variables
 .env
-**/*.yaml
-**/*.yml
 
-# Model weights (only root models directory)
+# Configuration files - ignore local overrides but keep config.yaml template
+config/local.yaml
+config/local.yml
+
+# Model weights
 /models/
 **/*.pt
 **/*.pth
@@ -59,9 +61,6 @@ docker-compose*.yml
 # Test artifacts
 test_mock_data_output/
 
-# Config directory
-config/
-
 # Test scripts
 scripts/
 **/test_*.py
@@ -75,3 +74,6 @@ pip_config.ini
 
 # Temporary docs
 job.md
+
+# Trae IDE
+.trae/
