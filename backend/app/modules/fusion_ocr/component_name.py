@@ -203,6 +203,35 @@ def build_chinese_name(
     return name
 
 
+def split_excel_name_fields(
+    device: str,
+    current: str | None,
+    pole: str | None,
+    function: str | None,
+    object_text: str,
+) -> tuple[str, str, str, str]:
+    english_prefix = build_english_name(
+        device=device,
+        current=current,
+        pole=pole,
+        function=function,
+        object_text="",
+    )
+    chinese_prefix = build_chinese_name(
+        device=device,
+        current=current,
+        pole=pole,
+        function=function,
+        object_text="",
+    )
+    if not object_text:
+        return english_prefix, "", chinese_prefix, ""
+
+    object_parts = [part.strip() for part in object_text.split(" / ") if part.strip()]
+    translated_parts = [translate_object(part) for part in object_parts]
+    return english_prefix, object_text, chinese_prefix, " / ".join(translated_parts)
+
+
 def name_from_ocr(yolo_label: str, ocr_payload: dict[str, Any] | list[str]) -> ComponentNameResult:
     routed, normalized_label = route_by_yolo_label(yolo_label)
     rec_texts = extract_rec_texts(ocr_payload)

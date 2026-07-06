@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 import traceback
 from pathlib import Path
@@ -17,6 +18,24 @@ from ..models.schemas import (
     artifact_relpath,
 )
 from ..repositories import get_job, update_job
+
+
+def _resolve_inference_device(preferred: str | None = None) -> str:
+    """Resolve inference device for YOLO/OCR models.
+
+    Priority: explicit arg > FORCE_CPU env > torch.cuda availability > cpu.
+    """
+    if preferred:
+        return str(preferred).lower()
+    if str(os.getenv("FORCE_CPU", "")).lower() in {"1", "true", "yes", "on"}:
+        return "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return "cuda:0"
+    except Exception:
+        pass
+    return "cpu"
 
 
 def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
@@ -307,32 +326,628 @@ def build_mock_pipeline_contract(ctx: AppContext, job_row: Any, manifest_path: P
 
 def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> None:
     """Run real pipeline with actual models."""
-    update_job(ctx, job_row["job_id"], status="processing_slot_yolo", error_message=None)
-    slot_summary = run_real_slot_pipeline(ctx, job_row, manifest_path)
+    current_status = job_row.get("status", "")
     slot_summary_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
-    write_json(slot_summary_path, slot_summary)
-    
-    slot_backend_error = slot_summary.get("slot_backend_error") or (slot_summary.get("notes") and any("model" in note.lower() or "backend" in note.lower() for note in slot_summary["notes"]))
-    
-    if slot_backend_error:
-        generate_demo_excel(ctx, job_row, manifest_path)
-        update_job(
-            ctx,
-            job_row["job_id"],
-            status="pending_slot_detection",
-            manifest_path=str(manifest_path),
-            slot_summary_path=str(slot_summary_path),
-            error_message="Slot detection skipped: YOLO model not available. Using demo data for Excel export.",
-        )
+
+    if current_status not in ("waiting_slot_review", "waiting_component_review"):
+        update_job(ctx, job_row["job_id"], status="processing_slot_yolo", error_message=None)
+        slot_summary = run_real_slot_pipeline(ctx, job_row, manifest_path)
+        write_json(slot_summary_path, slot_summary)
+        
+        slot_backend_error = slot_summary.get("slot_backend_error") or (slot_summary.get("notes") and any("model" in note.lower() or "backend" in note.lower() for note in slot_summary["notes"]))
+        
+        if slot_backend_error:
+            generate_demo_excel(ctx, job_row, manifest_path)
+            update_job(
+                ctx,
+                job_row["job_id"],
+                status="pending_slot_detection",
+                manifest_path=str(manifest_path),
+                slot_summary_path=str(slot_summary_path),
+                error_message="Slot detection skipped: YOLO model not available. Using demo data for Excel export.",
+            )
+            return
     else:
-        update_job(
-            ctx,
-            job_row["job_id"],
-            status="waiting_slot_review",
-            manifest_path=str(manifest_path),
-            slot_summary_path=str(slot_summary_path),
-            error_message=None,
-        )
+        import json
+        with open(slot_summary_path, "r", encoding="utf-8") as f:
+            slot_summary = json.load(f)
+
+    update_job(
+        ctx,
+        job_row["job_id"],
+        status="processing_component_yolo",
+        manifest_path=str(manifest_path),
+        slot_summary_path=str(slot_summary_path),
+        error_message=None,
+    )
+
+    component_summary = run_real_component_pipeline(ctx, job_row, manifest_path, slot_summary)
+    component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / ctx.config["pipeline"]["component_summary_filename"]
+    write_json(component_summary_path, component_summary)
+
+    update_job(
+        ctx,
+        job_row["job_id"],
+        status="processing_ocr",
+        component_summary_path=str(component_summary_path),
+        error_message=None,
+    )
+
+    ocr_summary = run_real_ocr_pipeline(ctx, job_row, manifest_path, slot_summary, component_summary)
+    ocr_summary_path = ctx.artifact_dir(job_row, "ocr") / ctx.config["pipeline"]["ocr_summary_filename"]
+    write_json(ocr_summary_path, ocr_summary)
+
+    update_job(
+        ctx,
+        job_row["job_id"],
+        status="processing_excel",
+        ocr_summary_path=str(ocr_summary_path),
+        error_message=None,
+    )
+
+    generate_excel(ctx, job_row, manifest_path, slot_summary, component_summary, ocr_summary)
+
+    update_job(
+        ctx,
+        job_row["job_id"],
+        status="completed",
+        error_message=None,
+    )
+
+
+def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
+    """Run real component detection pipeline."""
+    manifest_payload = read_json(manifest_path, {}) or {}
+    artifact_paths = contract_artifact_paths(ctx, job_row)
+    inference_device = _resolve_inference_device()
+    component_model, component_model_path, component_backend_error = load_component_yolo_model(ctx, device=inference_device)
+
+    roi_results = []
+    runtime_notes = []
+    if component_backend_error:
+        runtime_notes.append(component_backend_error)
+    if inference_device == "cpu":
+        runtime_notes.append("Running component YOLO on CPU (FORCE_CPU or no CUDA available)")
+
+    for roi_entry in slot_summary.get("roi_results", []):
+        roi_id = str(roi_entry["roi_id"])
+        roi_png_path = str(roi_entry["roi_png_path"])
+        image_path = ctx.resolve_job_root(job_row) / roi_png_path
+
+        slot_results = []
+        for slot_record in roi_entry.get("records", []):
+            slot_id = f"{roi_id}_slot_{slot_record['slot_index']:03d}"
+            bbox = slot_record.get("bbox", {})
+            x0, y0, x1, y1 = bbox.get("x0", 0), bbox.get("y0", 0), bbox.get("x1", 0), bbox.get("y1", 0)
+
+            component_detections = []
+            if component_model and x1 > x0 and y1 > y0:
+                try:
+                    import cv2
+                    import numpy as np
+                    image = cv2.imread(str(image_path))
+                    if image is None:
+                        image = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+                    
+                    if image is not None:
+                        slot_crop = image[y0:y1, x0:x1]
+                        if slot_crop.size > 0:
+                            results = component_model.predict(
+                                source=slot_crop,
+                                conf=float(ctx.config["pipeline"].get("component_confidence", 0.25)),
+                                imgsz=int(ctx.config["pipeline"].get("component_imgsz", 640)),
+                                max_det=int(ctx.config["pipeline"].get("component_max_det", 100)),
+                                device=inference_device,
+                                verbose=False,
+                                save=False,
+                            )[0]
+
+                            for idx, box in enumerate(results.boxes):
+                                cls = int(box.cls.item())
+                                conf = float(box.conf.item())
+                                label = component_model.names.get(cls, str(cls))
+                                xyxy = box.xyxy[0].tolist()
+                                component_detections.append({
+                                    "detection_id": f"{slot_id}_det_{idx:03d}",
+                                    "bbox_2d": [float(xyxy[0]), float(xyxy[1]), float(xyxy[2]), float(xyxy[3])],
+                                    "bbox_px": [int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])],
+                                    "label": label,
+                                    "score": conf,
+                                })
+                except Exception as exc:
+                    runtime_notes.append(f"Component detection failed for {slot_id}: {exc}")
+
+            slot_results.append({
+                "slot_id": slot_id,
+                "slot_index": slot_record["slot_index"],
+                "component_count": len(component_detections),
+                "detections": component_detections,
+            })
+
+        roi_results.append({
+            "roi_id": roi_id,
+            "page_index": roi_entry.get("page_index", 0),
+            "page_number": roi_entry.get("page_number", 1),
+            "roi_index": roi_entry.get("roi_index", 0),
+            "roi_png_path": roi_png_path,
+            "slot_results": slot_results,
+        })
+
+    total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
+
+    return {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "artifact_type": "component_summary",
+        "stage": "component_yolo",
+        "job": contract_job_meta(job_row),
+        "source_manifest_path": str(manifest_path),
+        "summary": {
+            "roi_count": len(roi_results),
+            "slot_count_total": sum(len(r["slot_results"]) for r in roi_results),
+            "detection_count_total": total_detections,
+        },
+        "roi_results": roi_results,
+        "component_backend_error": component_backend_error,
+        "notes": runtime_notes,
+    }
+
+
+def run_real_ocr_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict, component_summary: dict) -> dict[str, Any]:
+    """Run real OCR pipeline with context binding."""
+    runtime_notes = []
+    inference_device = _resolve_inference_device()
+
+    try:
+        from ..modules.fusion_ocr.ocr_runner import build_ocr, run_ocr
+        from pathlib import Path
+        det_model_path = Path(ctx.config["models"]["ocr_det_model"])
+        rec_model_path = Path(ctx.config["models"]["ocr_rec_model"])
+        ocr = build_ocr(det_model_path, rec_model_path, device=inference_device)
+    except Exception as exc:
+        runtime_notes.append(f"OCR init failed: {exc}")
+        ocr = None
+
+    roi_results = []
+    for roi_entry in slot_summary.get("roi_results", []):
+        roi_id = str(roi_entry["roi_id"])
+        roi_png_path = str(roi_entry["roi_png_path"])
+        image_path = ctx.resolve_job_root(job_row) / roi_png_path
+
+        slot_results = []
+        for slot_record in roi_entry.get("records", []):
+            slot_id = f"{roi_id}_slot_{slot_record['slot_index']:03d}"
+            bbox = slot_record.get("bbox", {})
+            x0, y0, x1, y1 = bbox.get("x0", 0), bbox.get("y0", 0), bbox.get("x1", 0), bbox.get("y1", 0)
+
+            recognized_code = ""
+            matched_name = ""
+            confidence = 0.0
+            ocr_status = "not_run"
+
+            if ocr and x1 > x0 and y1 > y0:
+                try:
+                    import cv2
+                    import numpy as np
+                    image = cv2.imread(str(image_path))
+                    if image is None:
+                        image = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+                    
+                    if image is not None:
+                        slot_crop = image[y0:y1, x0:x1]
+                        if slot_crop.size > 0:
+                            import tempfile
+                            with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                                temp_path = Path(f.name)
+                            cv2.imwrite(str(temp_path), slot_crop)
+                            ocr_result = run_ocr(ocr, temp_path)
+                            temp_path.unlink()
+                            
+                            if ocr_result.get("status") == "success":
+                                texts = ocr_result.get("rec_texts", [])
+                                scores = ocr_result.get("rec_scores", [])
+                                for text, score in zip(texts, scores):
+                                    if score > confidence:
+                                        recognized_code = text
+                                        confidence = score
+                                ocr_status = "ok" if recognized_code else "rejected"
+                except Exception as exc:
+                    runtime_notes.append(f"OCR failed for {slot_id}: {exc}")
+                    ocr_status = "error"
+
+            slot_results.append({
+                "slot_id": slot_id,
+                "slot_index": slot_record["slot_index"],
+                "ocr_status": ocr_status,
+                "recognized_code": recognized_code,
+                "matched_name": matched_name,
+                "confidence": confidence,
+                "review_required": ocr_status not in ("ok", "not_run"),
+            })
+
+        roi_results.append({
+            "roi_id": roi_id,
+            "page_index": roi_entry.get("page_index", 0),
+            "page_number": roi_entry.get("page_number", 1),
+            "roi_index": roi_entry.get("roi_index", 0),
+            "roi_png_path": roi_png_path,
+            "slot_results": slot_results,
+        })
+
+    selected_count = sum(1 for r in roi_results for s in r["slot_results"] if s["ocr_status"] == "ok")
+    review_required_count = sum(1 for r in roi_results for s in r["slot_results"] if s["review_required"])
+
+    return {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "artifact_type": "ocr_summary",
+        "stage": "ocr_context_binding",
+        "job": contract_job_meta(job_row),
+        "source_manifest_path": str(manifest_path),
+        "summary": {
+            "roi_count": len(roi_results),
+            "slot_count_total": sum(len(r["slot_results"]) for r in roi_results),
+            "selected_count": selected_count,
+            "review_required_count": review_required_count,
+        },
+        "roi_results": roi_results,
+        "notes": runtime_notes,
+    }
+
+
+def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict, component_summary: dict, ocr_summary: dict) -> None:
+    """Generate Excel from pipeline results with full fusion logic.
+
+    Fusion strategy (per ROI):
+    1. Collect all detections (OCR-derived + YOLO component detections)
+    2. Route each detection by label:
+       - CONTEXT_LABELS (ID, LineName) → context info, not a row
+       - BREAKER_LABELS (ACB, MCCB, etc.) → OCR rule naming via bind_compartment
+       - DIRECT_NAME_LABELS (standard parts) → direct name mapping
+       - RETRIEVAL_LABELS (Components) → pending retrieval
+       - others → ignored or fallback
+    3. Each component detection produces one Excel row.
+    """
+    from ..modules.fusion_ocr.context_binding import bind_compartment
+    from ..modules.fusion_ocr.component_name import BREAKER_TERMS, name_from_ocr, split_excel_name_fields
+    from ..modules.fusion_ocr.router import (
+        route_label,
+        canonical_label,
+        BREAKER_LABELS,
+        CONTEXT_LABELS,
+        DIRECT_NAME_LABELS,
+    )
+    from ..modules.fusion_ocr.dedup import deduplicate_components
+    from ..modules.fusion_ocr.direct_name import direct_name_excel_row, load_direct_name_mapping
+    from dataclasses import asdict
+    import re
+    import logging
+    from pathlib import Path
+
+    excel_dir = ctx.artifact_dir(job_row, "excel")
+    excel_path = excel_dir / ctx.config["pipeline"]["excel_filename"]
+    pipeline_result_path = excel_dir / ctx.config["pipeline"]["pipeline_result_filename"]
+
+    excel_rows = []
+    sequence_number = 1
+    review_required_count = 0
+
+    direct_name_mapping = {}
+    mapping_path = ctx.config.get("models", {}).get("direct_name_mapping_path", "")
+    if mapping_path:
+        try:
+            mapping_full_path = Path(mapping_path)
+            if not mapping_full_path.is_absolute():
+                mapping_full_path = Path(__file__).resolve().parent.parent.parent.parent / mapping_path
+            if mapping_full_path.exists():
+                direct_name_mapping = load_direct_name_mapping(str(mapping_full_path))
+                logging.info(f"[pipeline] Loaded {len(direct_name_mapping)} direct name mappings")
+            else:
+                logging.warning(f"[pipeline] Direct name mapping file not found: {mapping_full_path}")
+        except Exception as exc:
+            logging.error(f"[pipeline] Failed to load direct name mapping: {exc}", exc_info=True)
+
+    for roi_entry in slot_summary.get("roi_results", []):
+        roi_id = str(roi_entry["roi_id"])
+        page_index = roi_entry.get("page_index", 0)
+        roi_png_path = str(roi_entry.get("roi_png_path", ""))
+
+        slot_ocr_map = {}
+        for ocr_roi in ocr_summary.get("roi_results", []):
+            if str(ocr_roi.get("roi_id", "")) == roi_id:
+                for ocr_slot in ocr_roi.get("slot_results", []):
+                    slot_ocr_map[ocr_slot["slot_id"]] = ocr_slot
+                break
+
+        slot_comp_map = {}
+        for comp_roi in component_summary.get("roi_results", []):
+            if str(comp_roi.get("roi_id", "")) == roi_id:
+                for comp_slot in comp_roi.get("slot_results", []):
+                    slot_comp_map[comp_slot["slot_id"]] = comp_slot
+                break
+
+        detections = []
+        ocr_results = {}
+
+        for slot_record in roi_entry.get("records", []):
+            slot_index = slot_record["slot_index"]
+            slot_id = f"{roi_id}_slot_{slot_index:03d}"
+            bbox = slot_record.get("bbox", {})
+            x0, y0, x1, y1 = bbox.get("x0", 0), bbox.get("y0", 0), bbox.get("x1", 0), bbox.get("y1", 0)
+            slot_score = slot_record.get("confidence", 0.0)
+
+            ocr_result = slot_ocr_map.get(slot_id, {})
+            recognized_code = ocr_result.get("recognized_code", "")
+            code_upper = recognized_code.upper().strip()
+            ocr_conf = ocr_result.get("confidence", 0.0)
+
+            det_idx = 0
+
+            if recognized_code:
+                for term in BREAKER_TERMS.keys():
+                    if term in code_upper:
+                        det_id = f"{slot_id}_ocr_breaker_{det_idx}"
+                        detections.append({
+                            "detection_id": det_id,
+                            "label": term,
+                            "bbox": [x0, y0, x1, y1],
+                            "score": ocr_conf,
+                            "slot_id": slot_id,
+                            "source": "ocr",
+                        })
+                        ocr_results[det_id] = {
+                            "rec_texts": [recognized_code],
+                            "rec_scores": [ocr_conf],
+                        }
+                        det_idx += 1
+                        break
+
+            id_match = re.search(r"#?(\d{1,2}[A-Z])", code_upper)
+            if id_match:
+                det_id = f"{slot_id}_ocr_id_{det_idx}"
+                detections.append({
+                    "detection_id": det_id,
+                    "label": "ID",
+                    "bbox": [x0, y0, x1, y1],
+                    "score": ocr_conf,
+                    "slot_id": slot_id,
+                    "source": "ocr",
+                })
+                ocr_results[det_id] = {
+                    "rec_texts": [recognized_code],
+                    "rec_scores": [ocr_conf],
+                }
+                det_idx += 1
+
+            comp_slot = slot_comp_map.get(slot_id, {})
+            for det in comp_slot.get("detections", []):
+                det_bbox = det.get("bbox_px", [0, 0, 0, 0])
+                det_label_raw = det.get("label", "")
+                det_label = canonical_label(det_label_raw)
+
+                if det_label == "Components" and recognized_code:
+                    for term in BREAKER_TERMS.keys():
+                        if term in code_upper:
+                            det_label = term
+                            break
+                    if det_label == "Components":
+                        for direct_name in DIRECT_NAME_LABELS:
+                            if direct_name.replace("_", "") in code_upper.replace("_", ""):
+                                det_label = direct_name
+                                break
+
+                det_id = det.get("detection_id", "")
+                detections.append({
+                    "detection_id": det_id,
+                    "label": det_label,
+                    "bbox": det_bbox,
+                    "score": det.get("score", 0.0),
+                    "slot_id": slot_id,
+                    "source": "yolo",
+                })
+                ocr_results[det_id] = {
+                    "rec_texts": [recognized_code] if recognized_code else [],
+                    "rec_scores": [ocr_conf] if recognized_code else [],
+                }
+
+        dedup_result = deduplicate_components(detections, mode="semantic_unique")
+        deduped_detections = dedup_result.kept
+
+        deduped_ocr_results = {}
+        for d in deduped_detections:
+            did = d["detection_id"]
+            if did in ocr_results:
+                deduped_ocr_results[did] = ocr_results[did]
+
+        fusion_payload = {
+            "detections": deduped_detections,
+            "ocr_results": deduped_ocr_results,
+            "compartment_image_path": str(ctx.resolve_job_root(job_row) / roi_png_path),
+        }
+
+        fusion_id_text = ""
+        fusion_line_name = ""
+        fusion_breaker_rows = []
+        fusion_context_notes = []
+
+        try:
+            fusion_result = bind_compartment(fusion_payload)
+            fusion_id_text = fusion_result.get("context", {}).get("id_text", "")
+            fusion_line_name = fusion_result.get("context", {}).get("line_name", "")
+            fusion_context_notes = fusion_result.get("context", {}).get("review_notes", [])
+            for row in fusion_result.get("rows", []):
+                if isinstance(row, dict):
+                    fusion_breaker_rows.append(row)
+        except Exception as exc:
+            logging.error(f"[pipeline] bind_compartment failed for {roi_id}: {exc}", exc_info=True)
+
+        breaker_row_ids = {row.get("detection_id", "") for row in fusion_breaker_rows}
+
+        for det in deduped_detections:
+            det_id = det.get("detection_id", "")
+            det_label = det.get("label", "")
+            slot_id = det.get("slot_id", "")
+            route, reason, _success = route_label(det_label)
+            conflict_notes = det.get("conflict_notes", [])
+
+            slot_ocr_result = slot_ocr_map.get(slot_id, {})
+            slot_recognized_code = slot_ocr_result.get("recognized_code", "")
+            slot_top_left = slot_recognized_code if slot_recognized_code else fusion_id_text
+
+            if route == "ocr_context":
+                continue
+
+            if det_id in breaker_row_ids and route == "ocr_rule_name":
+                for frow in fusion_breaker_rows:
+                    if frow.get("detection_id", "") == det_id:
+                        excel_row_data = frow.get("excel_row", {})
+                        if isinstance(excel_row_data, dict):
+                            review_reason = excel_row_data.get("review_reason", "")
+                            if review_reason:
+                                review_required_count += 1
+                            excel_rows.append({
+                                "sequence_number": sequence_number,
+                                "line1": excel_row_data.get("line1", ""),
+                                "line2": excel_row_data.get("line2", ""),
+                                "line3": excel_row_data.get("line3", ""),
+                                "line4": excel_row_data.get("line4", ""),
+                                "top_left_corner": slot_top_left,
+                                "top_right_corner": excel_row_data.get("top_right_corner", fusion_line_name),
+                                "review_reason": review_reason,
+                            })
+                            sequence_number += 1
+                        break
+                continue
+
+            if route == "direct_name":
+                row_dict, _status = direct_name_excel_row(det_label, direct_name_mapping, nearest_slot_id=slot_top_left)
+                review_reason = row_dict.get("review_reason", "")
+                if review_reason:
+                    review_required_count += 1
+                excel_rows.append({
+                    "sequence_number": sequence_number,
+                    "line1": row_dict.get("line1", ""),
+                    "line2": row_dict.get("line2", ""),
+                    "line3": row_dict.get("line3", ""),
+                    "line4": row_dict.get("line4", ""),
+                    "top_left_corner": slot_top_left,
+                    "top_right_corner": row_dict.get("top_right_corner", ""),
+                    "review_reason": review_reason,
+                })
+                sequence_number += 1
+                continue
+
+            if route == "retrieval_pending":
+                ocr_det = deduped_ocr_results.get(det_id, {})
+                rec_texts = ocr_det.get("rec_texts", [])
+                line1_text = rec_texts[0] if rec_texts else ""
+                excel_rows.append({
+                    "sequence_number": sequence_number,
+                    "line1": line1_text,
+                    "line2": "",
+                    "line3": "",
+                    "line4": "",
+                    "top_left_corner": slot_top_left,
+                    "top_right_corner": fusion_line_name,
+                    "review_reason": "元件待检索确认",
+                })
+                review_required_count += 1
+                sequence_number += 1
+                continue
+
+            if route == "ocr_rule_name":
+                ocr_det = deduped_ocr_results.get(det_id, {})
+                rec_texts = ocr_det.get("rec_texts", [])
+                try:
+                    nresult = name_from_ocr(det_label, {"rec_texts": rec_texts})
+                    review_reason = "；".join(nresult.warnings) if nresult.warnings else ""
+                    if nresult.normalized_label:
+                        line1, line2, line3, line4 = split_excel_name_fields(
+                            device=nresult.normalized_label,
+                            current=nresult.current,
+                            pole=nresult.pole,
+                            function=nresult.function,
+                            object_text=nresult.object_text,
+                        )
+                    else:
+                        line1 = nresult.english_name or (rec_texts[0] if rec_texts else "")
+                        line2 = ""
+                        line3 = ""
+                        line4 = ""
+                except Exception:
+                    line1 = rec_texts[0] if rec_texts else det_label
+                    line2 = ""
+                    line3 = ""
+                    line4 = ""
+                    review_reason = "命名解析失败，请审核"
+                if review_reason:
+                    review_required_count += 1
+                excel_rows.append({
+                    "sequence_number": sequence_number,
+                    "line1": line1,
+                    "line2": line2,
+                    "line3": line3,
+                    "line4": line4,
+                    "top_left_corner": slot_top_left,
+                    "top_right_corner": fusion_line_name,
+                    "review_reason": review_reason,
+                })
+                sequence_number += 1
+                continue
+
+        if not excel_rows or all(r.get("roi_id") != roi_id for r in excel_rows[-min(100, len(excel_rows)):]):
+            for slot_record in roi_entry.get("records", []):
+                slot_index = slot_record["slot_index"]
+                slot_id = f"{roi_id}_slot_{slot_index:03d}"
+                ocr_result = slot_ocr_map.get(slot_id, {})
+                recognized_code = ocr_result.get("recognized_code", "")
+                if not recognized_code:
+                    continue
+                already_has = any(
+                    r.get("slot_id") == slot_id and r.get("line1") == recognized_code
+                    for r in excel_rows
+                )
+                if not already_has:
+                    review_reason = "仅OCR识别，无元件检测"
+                    review_required_count += 1
+                    excel_rows.append({
+                    "sequence_number": sequence_number,
+                    "line1": recognized_code,
+                    "line2": "",
+                    "line3": "",
+                    "line4": "",
+                    "top_left_corner": recognized_code,
+                    "top_right_corner": "",
+                    "review_reason": review_reason,
+                })
+                sequence_number += 1
+
+    from ..core.utils import write_simple_xlsx
+    write_simple_xlsx(excel_path, excel_rows)
+
+    pipeline_result = {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "artifact_type": "pipeline_result",
+        "job": contract_job_meta(job_row),
+        "source_manifest_path": str(manifest_path),
+        "summary": {
+            "roi_count": len(slot_summary.get("roi_results", [])),
+            "slot_count_total": sum(len(r["records"]) for r in slot_summary.get("roi_results", [])),
+            "exported_count": len(excel_rows),
+            "review_required_count": review_required_count,
+        },
+        "export": {
+            "exported_count": len(excel_rows),
+            "manual_review_messages": [],
+            "output_file": str(excel_path),
+        },
+        "roi_results": [],
+    }
+    write_json(pipeline_result_path, pipeline_result)
+
+    update_job(
+        ctx,
+        job_row["job_id"],
+        excel_path=str(excel_path),
+    )
 
 
 def generate_demo_excel(ctx: AppContext, job_row: Any, manifest_path: Path) -> None:
@@ -414,7 +1029,8 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
     """Build real slot summary from YOLO detection."""
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
-    slot_model, slot_model_path, slot_backend_error = load_slot_yolo_model(ctx)
+    inference_device = _resolve_inference_device()
+    slot_model, slot_model_path, slot_backend_error = load_slot_yolo_model(ctx, device=inference_device)
 
     total_slots = 0
     recognized_slots = 0
@@ -422,6 +1038,8 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
     runtime_notes = []
     if slot_backend_error:
         runtime_notes.append(slot_backend_error)
+    if inference_device == "cpu":
+        runtime_notes.append("Running slot YOLO on CPU (FORCE_CPU or no CUDA available)")
 
     for roi in manifest_payload.get("rois") or []:
         roi_id = str(roi["roi_id"])
@@ -438,11 +1056,18 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
 
         try:
             import cv2
+            import numpy as np
         except Exception as exc:
-            runtime_notes.append(f"cv2 import failed: {exc}")
+            runtime_notes.append(f"cv2/numpy import failed: {exc}")
             image = None
         else:
-            image = cv2.imread(str(image_path))
+            try:
+                image = cv2.imread(str(image_path))
+                if image is None:
+                    image = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+            except Exception as exc:
+                runtime_notes.append(f"Failed to read ROI image via cv2: {exc}")
+                image = None
 
         if image is None:
             runtime_notes.append(f"Failed to read ROI image: {image_path}")
@@ -452,10 +1077,11 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
             height, width = image.shape[:2]
             try:
                 prediction = slot_model.predict(
-                    source=str(image_path),
+                    source=image,
                     conf=float(ctx.config["pipeline"].get("slot_confidence", 0.25)),
                     imgsz=int(ctx.config["pipeline"].get("slot_imgsz", 1280)),
                     max_det=int(ctx.config["pipeline"].get("slot_max_det", 120)),
+                    device=inference_device,
                     verbose=False,
                     save=False,
                 )[0]
@@ -593,7 +1219,7 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
     }
 
 
-def load_slot_yolo_model(ctx: AppContext) -> tuple[Any | None, Path | None, str | None]:
+def load_slot_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
     """Load slot YOLO model."""
     raw_path = str(ctx.config["models"].get("slot_yolo_model") or "").strip()
     if not raw_path:
@@ -603,15 +1229,64 @@ def load_slot_yolo_model(ctx: AppContext) -> tuple[Any | None, Path | None, str 
     if not model_path.exists():
         return None, model_path, f"Slot YOLO model does not exist: {model_path}"
 
+    resolved_device = _resolve_inference_device(device)
+    if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                resolved_device = "cpu"
+        except Exception:
+            resolved_device = "cpu"
+
     try:
         from ultralytics import YOLO
     except Exception as exc:
         return None, model_path, f"Failed to import ultralytics: {exc}"
 
     try:
-        return YOLO(str(model_path)), model_path, None
+        model = YOLO(str(model_path))
+        try:
+            model.to(resolved_device)
+        except Exception as exc:
+            print(f"[pipeline] warn: failed to move slot YOLO to {resolved_device}: {exc}", flush=True)
+        return model, model_path, None
     except Exception as exc:
         return None, model_path, f"Failed to load slot YOLO model: {exc}"
+
+
+def load_component_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
+    """Load component YOLO model."""
+    raw_path = str(ctx.config["models"].get("component_yolo_model") or "").strip()
+    if not raw_path:
+        return None, None, "models.component_yolo_model is not configured."
+
+    model_path = resolve_config_path(ctx.base_dir, raw_path)
+    if not model_path.exists():
+        return None, model_path, f"Component YOLO model does not exist: {model_path}"
+
+    resolved_device = _resolve_inference_device(device)
+    if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                resolved_device = "cpu"
+        except Exception:
+            resolved_device = "cpu"
+
+    try:
+        from ultralytics import YOLO
+    except Exception as exc:
+        return None, model_path, f"Failed to import ultralytics: {exc}"
+
+    try:
+        model = YOLO(str(model_path))
+        try:
+            model.to(resolved_device)
+        except Exception as exc:
+            print(f"[pipeline] warn: failed to move component YOLO to {resolved_device}: {exc}", flush=True)
+        return model, model_path, None
+    except Exception as exc:
+        return None, model_path, f"Failed to load component YOLO model: {exc}"
 
 
 def sort_detections_reading_order(detections: list[dict[str, Any]]) -> list[dict[str, Any]]:
