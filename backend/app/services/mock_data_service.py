@@ -1012,9 +1012,7 @@ class MockOcrGenerator:
 
 
 def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
-    generator = MockOcrGenerator(random_seed=hash(job_row["job_id"]) % 1000)
-    manifest_payload = ctx.config.get("read_json", lambda x, y: {})()(manifest_path, {}) if hasattr(ctx.config, "read_json") else {}
-    manifest_payload = manifest_payload or {}
+    generator = MockOcrGenerator(random_seed=42)
 
     from ..core.utils import read_json
     manifest_payload = read_json(manifest_path, {}) or {}
@@ -1030,25 +1028,9 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
     pipeline_roi_results = []
     excel_rows = []
 
-    slot_types = [
-        "normal", "normal", "normal", "normal",
-        "with_object_text", "with_object_text",
-        "missing_id", "invalid_id",
-        "low_confidence_components", "very_low_confidence", "extreme_low_confidence",
-        "misrecognized_components", "missing_line_name",
-        "error_id_no_hash", "error_id_no_letter", "error_id_no_number",
-        "error_id_chinese", "error_id_special_chars", "error_id_ih_to_1h",
-        "error_line_name_empty", "error_line_name_chinese", "error_line_name_mixed",
-        "error_component_empty", "error_component_chinese",
-        "error_component_invalid_current", "error_component_extra_fields",
-        "duplicate_detection_ids", "out_of_bounds_coords", "zero_size_bbox",
-        "negative_confidence", "confidence_over_1", "confidence_zero", "confidence_perfect",
-        "empty_ocr_texts", "null_ocr_results",
-        "very_long_text", "unicode_characters", "emoji_characters",
-        "missing_detections", "extra_detections", "no_components", "single_component",
-        "mixed_valid_invalid", "partial_data", "extreme_current_values",
-        "single_ocr_text", "long_ocr_text", "perfect_confidence",
-    ]
+    total_slots_needed = 10
+    component_detection_slots = 5
+    slots_created = 0
 
     for roi_position, roi in enumerate(roi_entries, start=1):
         page_index = int(roi["page_index"])
@@ -1056,7 +1038,7 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
         roi_id = str(roi["roi_id"])
         roi_png_path = str(roi["roi_png_path"])
         image_name = Path(roi_png_path).name
-        slot_count = 3 + ((roi_index + page_index) % 3)
+        slot_count = min(total_slots_needed - slots_created, 10)
 
         slot_records = []
         component_slot_results = []
@@ -1064,7 +1046,8 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
         pipeline_slot_results = []
 
         for slot_index in range(1, slot_count + 1):
-            slot_type = slot_types[(roi_position + slot_index) % len(slot_types)]
+            has_component_detection = slot_index <= component_detection_slots
+            slot_type = "normal" if has_component_detection else "no_components"
             mock_slot = generator.generate_slot(roi_id, roi_index, page_index, slot_index, slot_type)
 
             slot_records.append({
@@ -1130,46 +1113,26 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
                 "ocr_results": ocr_detections,
             })
 
-            if mock_slot.slot_category == "correct":
-                line1 = f"{mock_slot.recognized_code} - COMPONENT"
-                line3 = f"组件位置: {mock_slot.slot_category}"
-                excel_rows.append({
-                    "employee_id": job_row["employee_id"],
-                    "job_id": job_row["job_id"],
-                    "roi_id": roi_id,
-                    "page_index": page_index + 1,
-                    "slot_index": slot_index,
-                    "recognized_code": mock_slot.recognized_code,
-                    "matched_name": f"MOCK-COMP-{page_index}-{roi_index}-{slot_index}",
-                    "confidence": mock_slot.confidence,
-                    "status": "selected",
-                    "component_count": len(mock_slot.detections),
-                    "source_manifest": source_manifest_path,
-                    "line1": line1,
-                    "line3": line3,
-                    "top_left_corner": mock_slot.recognized_code,
-                    "top_right_corner": "",
-                    "review_reason": "",
-                })
-            elif mock_slot.slot_category == "cantake":
-                excel_rows.append({
-                    "employee_id": job_row["employee_id"],
-                    "job_id": job_row["job_id"],
-                    "roi_id": roi_id,
-                    "page_index": page_index + 1,
-                    "slot_index": slot_index,
-                    "recognized_code": mock_slot.recognized_code,
-                    "matched_name": f"MOCK-REVIEW-{page_index}-{roi_index}-{slot_index}",
-                    "confidence": mock_slot.confidence,
-                    "status": "review",
-                    "component_count": len(mock_slot.detections),
-                    "source_manifest": source_manifest_path,
-                    "line1": f"待审核: {mock_slot.recognized_code}",
-                    "line3": "请人工确认",
-                    "top_left_corner": mock_slot.recognized_code,
-                    "top_right_corner": "",
-                    "review_reason": mock_slot.failure_reason,
-                })
+            line1 = f"{mock_slot.recognized_code} - COMPONENT"
+            line3 = f"组件位置: {page_index}-{roi_index}-{slot_index}"
+            review_reason = ""
+            
+            if not has_component_detection:
+                review_reason = "仅OCR识别，无元件检测"
+            
+            excel_rows.append({
+                "sequence_number": len(excel_rows) + 1,
+                "line1": line1,
+                "line2": "",
+                "line3": line3,
+                "line4": "",
+                "top_left_corner": mock_slot.recognized_code,
+                "top_right_corner": "",
+                "review_reason": review_reason,
+                "slot_id": mock_slot.slot_id,
+            })
+
+        slots_created += slot_count
 
         slot_roi_results.append({
             "roi_id": roi_id,

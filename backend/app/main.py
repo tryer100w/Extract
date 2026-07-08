@@ -4,6 +4,12 @@ import sys
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
 from pathlib import Path
 from typing import Any
 from fastapi import FastAPI
@@ -57,15 +63,29 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 def init_app_context():
     """Initialize application context from config.yaml."""
+    print(f"[startup] __file__: {__file__}", flush=True)
+    print(f"[startup] os.getcwd(): {os.getcwd()}", flush=True)
     base_dir = Path(__file__).parent.parent.parent
+    print(f"[startup] base_dir: {base_dir}", flush=True)
     config_path = base_dir / "config" / "config.yaml"
     
     print(f"[startup] Loading config from: {config_path}", flush=True)
     config = load_config(config_path)
     
+    config_storage_root = config.get("storage", {}).get("root_dir")
     default_storage_root = Path(os.environ.get("USERPROFILE", "C:\\Users\\sesa849613")) / "ui_extract_roi_data"
-    storage_root = Path(os.getenv("STORAGE_ROOT_DIR", str(default_storage_root)))
+    
+    env_storage_root = os.getenv("STORAGE_ROOT_DIR")
+    raw_storage_root = env_storage_root or config_storage_root or str(default_storage_root)
+    
+    storage_root = Path(raw_storage_root)
+    if not storage_root.is_absolute():
+        storage_root = base_dir / raw_storage_root
+    
+    storage_root = storage_root.resolve()
     storage_root.mkdir(parents=True, exist_ok=True)
+    
+    print(f"[startup] Storage root: {storage_root}", flush=True)
 
     db_config = {
         "host": os.getenv("DB_HOST"),

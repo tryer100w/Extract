@@ -22,13 +22,19 @@ config/local.yml
 
 # Model weights
 /models/
+backend/models/
 **/*.pt
 **/*.pth
 **/*.onnx
 **/*.engine
+**/inference.pdiparams
+**/inference.pdiparams.info
+**/inference.pdmodel
 
 # Runtime data
 data/
+backend/data/
+**/data/
 
 # Logs
 *.log

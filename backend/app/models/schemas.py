@@ -195,8 +195,15 @@ class AppContext:
 
 def artifact_relpath(ctx: AppContext, job_row: dict[str, Any], path: Path | str) -> str:
     """Get relative path from job root."""
+    from ..core.utils import resolve_db_path
+    
     root = ctx.resolve_job_root(job_row).resolve()
-    rel = Path(path).resolve().relative_to(root)
+    p = resolve_db_path(ctx.storage_root, str(path))
+    
+    if not p:
+        return ""
+    
+    rel = p.relative_to(root)
     return str(rel).replace("\\", "/")
 
 

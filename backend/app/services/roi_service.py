@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..core.utils import ensure_dir, read_json, write_json
+from ..core.utils import ensure_dir, read_json, write_json, resolve_db_path
 from ..models.schemas import AppContext, artifact_relpath
 from ..repositories import get_job, list_rois, update_job
 
@@ -24,7 +24,8 @@ def render_preview_for_page(ctx: AppContext, job_row: Any, page_index: int) -> d
     if image_path.exists() and meta_path.exists():
         return read_json(meta_path)
 
-    with fitz.open(job_row["source_pdf_path"]) as doc:
+    source_pdf_path = resolve_db_path(ctx.storage_root, job_row["source_pdf_path"])
+    with fitz.open(str(source_pdf_path)) as doc:
         page = doc[page_index]
         pix = page.get_pixmap(dpi=job_row["preview_dpi"], alpha=False)
         image_path.write_bytes(pix.tobytes("png"))
@@ -65,7 +66,12 @@ def save_page_rois(ctx: AppContext, job_id: str, page_index: int, rois: list[dic
         raise ValueError("Job not found.")
     
     from ..repositories import replace_page_rois
-    return replace_page_rois(ctx, job_row, page_index, rois)
+    saved_count = replace_page_rois(ctx, job_row, page_index, rois)
+    
+    if saved_count > 0:
+        update_job(ctx, job_id, status="waiting_slot_review")
+    
+    return saved_count
 
 
 def get_job_result(ctx: AppContext, job_id: str) -> dict[str, Any]:
@@ -128,8 +134,12 @@ def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
     job_row = get_job(ctx, job_id)
     if job_row is None:
         raise ValueError("Job not found.")
-    
-    slot_summary_path = Path(job_row["slot_summary_path"] or ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"])
+
+    if job_row.get("slot_summary_path"):
+        slot_summary_path = resolve_db_path(ctx.storage_root, job_row["slot_summary_path"])
+    else:
+        slot_summary_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
+
     slot_summary = read_json(slot_summary_path, {}) or {}
     
     roi_payloads = []
@@ -173,7 +183,13 @@ def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], d
     if job_row is None:
         raise ValueError("Job not found.")
     
-    original_path = Path(job_row["slot_summary_path"] or ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"])
+    job_root = ctx.resolve_job_root(job_row)
+    slot_summary_path = job_row.get("slot_summary_path", "")
+    if slot_summary_path:
+        original_path = resolve_db_path(ctx.storage_root, slot_summary_path)
+    else:
+        original_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
+    
     original_summary = read_json(original_path, {}) or {}
     reviewed_rois = normalize_slot_review_rois(rois)
     corrected_summary = build_corrected_slot_summary(ctx, job_row, original_summary, reviewed_rois, decision)
@@ -192,7 +208,7 @@ def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], d
     }
     write_json(ctx.artifact_dir(job_row, "slot_yolo") / "slot_review.json", review_payload)
     
-    update_job(ctx, job_id, slot_summary_path=str(corrected_path))
+    update_job(ctx, job_id, status="waiting_component_review", slot_summary_path=str(corrected_path))
     return corrected_path
 
 
@@ -240,7 +256,7 @@ def build_corrected_slot_summary(
         raise RuntimeError("OpenCV is required for slot review.")
 
     from ..core.utils import now_iso
-    from ..repositories import artifact_relpath
+    from ..models.schemas import artifact_relpath
 
     root = ctx.resolve_job_root(job_row)
     corrected = dict(original_slot_summary)

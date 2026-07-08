@@ -8,6 +8,10 @@
             <el-button @click="prevPage" :disabled="pageIndex <= 0">上一页</el-button>
             <span>第 {{ pageIndex + 1 }} / {{ job.page_count }} 页</span>
             <el-button @click="nextPage" :disabled="pageIndex >= job.page_count - 1">下一页</el-button>
+            <el-divider direction="vertical" />
+            <el-button @click="rotateLeft" icon="el-icon-refresh-left">左旋</el-button>
+            <el-button @click="rotateRight" icon="el-icon-refresh-right">右旋</el-button>
+            <span>旋转: {{ rotation * 90 }}°</span>
           </el-space>
         </div>
       </template>
@@ -120,6 +124,7 @@ const pageIndex = ref(0)
 const currentLabel = ref('Component')
 const processing = ref(false)
 const hasSaved = ref(false)
+const rotation = ref(3)
 
 const canvasRef = ref()
 const containerRef = ref()
@@ -204,15 +209,23 @@ const drawAllAnnotations = () => {
 
   annotations.value.forEach((ann, idx) => {
     const isSelected = selectedAnnotation.value === idx
+    const screen0 = originalToScreen(ann.x0, ann.y0)
+    const screen1 = originalToScreen(ann.x1, ann.y1)
+
     ctx.strokeStyle = isSelected ? '#f56c6c' : '#409eff'
     ctx.lineWidth = isSelected ? 3 : 2
     ctx.setLineDash(isSelected ? [5, 5] : [])
-    ctx.strokeRect(ann.x0, ann.y0, ann.x1 - ann.x0, ann.y1 - ann.y0)
+    ctx.strokeRect(
+      Math.min(screen0.x, screen1.x),
+      Math.min(screen0.y, screen1.y),
+      Math.abs(screen1.x - screen0.x),
+      Math.abs(screen1.y - screen0.y)
+    )
     ctx.setLineDash([])
 
     ctx.fillStyle = isSelected ? '#f56c6c' : '#409eff'
     ctx.font = '14px sans-serif'
-    ctx.fillText(`${idx + 1}. ${ann.label}`, ann.x0 + 2, ann.y0 + 16)
+    ctx.fillText(`${idx + 1}. ${ann.label}`, Math.min(screen0.x, screen1.x) + 2, Math.min(screen0.y, screen1.y) + 16)
   })
 }
 
@@ -229,16 +242,84 @@ const loadPage = async () => {
     image.value.src = url
 
     image.value.onload = () => {
-      canvas.width = image.value.width
-      canvas.height = image.value.height
-      ctx.drawImage(image.value, 0, 0)
-      imageData.value = ctx.getImageData(0, 0, canvas.width, canvas.height)
-      drawAllAnnotations()
+      drawRotatedImage()
     }
   } catch (error) {
     console.error('加载预览失败', error)
     ElMessage.error('加载预览失败: ' + (error.response?.data?.detail || error.message))
   }
+}
+
+const drawRotatedImage = () => {
+  const canvas = canvasRef.value
+  if (!canvas || !image.value) return
+  const ctx = canvas.getContext('2d')
+
+  const angle = (rotation.value * 90 * Math.PI) / 180
+  const w = image.value.width
+  const h = image.value.height
+
+  if (rotation.value % 2 === 1) {
+    canvas.width = h
+    canvas.height = w
+  } else {
+    canvas.width = w
+    canvas.height = h
+  }
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.save()
+  ctx.translate(canvas.width / 2, canvas.height / 2)
+  ctx.rotate(angle)
+  ctx.drawImage(image.value, -w / 2, -h / 2)
+  ctx.restore()
+
+  imageData.value = ctx.getImageData(0, 0, canvas.width, canvas.height)
+  drawAllAnnotations()
+}
+
+const screenToOriginal = (screenX, screenY) => {
+  if (!image.value) return { x: screenX, y: screenY }
+  const w = image.value.width
+  const h = image.value.height
+  const rot = rotation.value % 4
+
+  if (rot === 0) {
+    return { x: screenX, y: screenY }
+  } else if (rot === 1) {
+    return { x: screenY, y: h - screenX }
+  } else if (rot === 2) {
+    return { x: w - screenX, y: h - screenY }
+  } else {
+    return { x: w - screenY, y: screenX }
+  }
+}
+
+const originalToScreen = (origX, origY) => {
+  if (!image.value) return { x: origX, y: origY }
+  const w = image.value.width
+  const h = image.value.height
+  const rot = rotation.value % 4
+
+  if (rot === 0) {
+    return { x: origX, y: origY }
+  } else if (rot === 1) {
+    return { x: h - origY, y: origX }
+  } else if (rot === 2) {
+    return { x: w - origX, y: h - origY }
+  } else {
+    return { x: origY, y: w - origX }
+  }
+}
+
+const rotateLeft = () => {
+  rotation.value = (rotation.value - 1 + 4) % 4
+  drawRotatedImage()
+}
+
+const rotateRight = () => {
+  rotation.value = (rotation.value + 1) % 4
+  drawRotatedImage()
 }
 
 const prevPage = () => {
@@ -258,17 +339,19 @@ const nextPage = () => {
 const handleCanvasClick = (e) => {
   const canvas = canvasRef.value
   const rect = canvas.getBoundingClientRect()
-  const clickX = e.clientX - rect.left
-  const clickY = e.clientY - rect.top
+  const screenX = e.clientX - rect.left
+  const screenY = e.clientY - rect.top
 
   let clickedIndex = null
   for (let i = 0; i < annotations.value.length; i++) {
     const ann = annotations.value[i]
+    const screen0 = originalToScreen(ann.x0, ann.y0)
+    const screen1 = originalToScreen(ann.x1, ann.y1)
     if (
-      clickX >= ann.x0 &&
-      clickX <= ann.x1 &&
-      clickY >= ann.y0 &&
-      clickY <= ann.y1
+      screenX >= Math.min(screen0.x, screen1.x) &&
+      screenX <= Math.max(screen0.x, screen1.x) &&
+      screenY >= Math.min(screen0.y, screen1.y) &&
+      screenY <= Math.max(screen0.y, screen1.y)
     ) {
       clickedIndex = i
       break
@@ -280,7 +363,7 @@ const handleCanvasClick = (e) => {
       selectedAnnotation.value = null
     } else {
       selectedAnnotation.value = clickedIndex
-      popupPos.value = { x: clickX, y: clickY }
+      popupPos.value = { x: screenX, y: screenY }
     }
     drawAllAnnotations()
   } else {
@@ -291,8 +374,11 @@ const handleCanvasClick = (e) => {
 const startDraw = (e) => {
   isDrawing = true
   const rect = canvasRef.value.getBoundingClientRect()
-  startX = e.clientX - rect.left
-  startY = e.clientY - rect.top
+  const screenX = e.clientX - rect.left
+  const screenY = e.clientY - rect.top
+  const orig = screenToOriginal(screenX, screenY)
+  startX = orig.x
+  startY = orig.y
 }
 
 const drawing = (e) => {
@@ -306,10 +392,19 @@ const drawing = (e) => {
   ctx.lineWidth = 2
   ctx.setLineDash([5, 5])
 
-  const currentX = e.clientX - rect.left
-  const currentY = e.clientY - rect.top
+  const screenX = e.clientX - rect.left
+  const screenY = e.clientY - rect.top
+  const orig = screenToOriginal(screenX, screenY)
 
-  ctx.strokeRect(startX, startY, currentX - startX, currentY - startY)
+  const screenStart = originalToScreen(startX, startY)
+  const screenEnd = originalToScreen(orig.x, orig.y)
+
+  ctx.strokeRect(
+    Math.min(screenStart.x, screenEnd.x),
+    Math.min(screenStart.y, screenEnd.y),
+    Math.abs(screenEnd.x - screenStart.x),
+    Math.abs(screenEnd.y - screenStart.y)
+  )
   ctx.setLineDash([])
 }
 
@@ -321,11 +416,12 @@ const endDraw = (e) => {
   const ctx = canvas.getContext('2d')
   const rect = canvas.getBoundingClientRect()
 
-  const endX = e.clientX - rect.left
-  const endY = e.clientY - rect.top
+  const screenX = e.clientX - rect.left
+  const screenY = e.clientY - rect.top
+  const orig = screenToOriginal(screenX, screenY)
 
-  const width = Math.abs(endX - startX)
-  const height = Math.abs(endY - startY)
+  const width = Math.abs(orig.x - startX)
+  const height = Math.abs(orig.y - startY)
 
   if (width < 5 || height < 5) {
     drawAllAnnotations()
@@ -336,16 +432,16 @@ const endDraw = (e) => {
     page_index: pageIndex.value,
     roi_index: annotations.value.length,
     label: currentLabel.value,
-    x0: Math.min(startX, endX),
-    y0: Math.min(startY, endY),
-    x1: Math.max(startX, endX),
-    y1: Math.max(startY, endY),
-    preview_w: canvas.width,
-    preview_h: canvas.height,
-    pdf_x0: Math.min(startX, endX),
-    pdf_y0: Math.min(startY, endY),
-    pdf_x1: Math.max(startX, endX),
-    pdf_y1: Math.max(startY, endY),
+    x0: Math.min(startX, orig.x),
+    y0: Math.min(startY, orig.y),
+    x1: Math.max(startX, orig.x),
+    y1: Math.max(startY, orig.y),
+    preview_w: image.value.width,
+    preview_h: image.value.height,
+    pdf_x0: Math.min(startX, orig.x),
+    pdf_y0: Math.min(startY, orig.y),
+    pdf_x1: Math.max(startX, orig.x),
+    pdf_y1: Math.max(startY, orig.y),
   })
 
   hasSaved.value = false

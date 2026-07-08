@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..core.utils import ensure_dir, now_iso, read_json, sanitize_token, write_json
+from ..core.utils import ensure_dir, now_iso, read_json, sanitize_token, write_json, resolve_db_path
 from ..models.schemas import AppContext, artifact_relpath
 
 
@@ -66,7 +66,8 @@ def replace_page_rois(
     if image_path.exists() and meta_path.exists():
         preview_meta = read_json(meta_path)
     else:
-        with fitz.open(job_row["source_pdf_path"]) as doc:
+        source_pdf_path = resolve_db_path(ctx.storage_root, job_row["source_pdf_path"])
+        with fitz.open(str(source_pdf_path)) as doc:
             page = doc[page_index]
             pix = page.get_pixmap(dpi=job_row["preview_dpi"], alpha=False)
             image_path.write_bytes(pix.tobytes("png"))
@@ -160,7 +161,9 @@ def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
         "rois": [],
     }
 
-    with fitz.open(job_row["source_pdf_path"]) as doc, ctx.connect() as conn:
+    source_pdf_path = resolve_db_path(ctx.storage_root, job_row["source_pdf_path"])
+
+    with fitz.open(str(source_pdf_path)) as doc, ctx.connect() as conn:
         for roi_row in roi_rows:
             page = doc[int(roi_row["page_index"])]
             artifact_name = f"page_{int(roi_row['page_index']) + 1:03d}_roi_{int(roi_row['roi_index']):03d}.png"

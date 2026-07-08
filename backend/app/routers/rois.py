@@ -15,7 +15,7 @@ from ..services.roi_service import (
 )
 from ..repositories import get_job
 
-router = APIRouter(prefix="/jobs", tags=["rois"])
+router = APIRouter(prefix="/api/jobs", tags=["rois"])
 
 
 def get_ctx(request: Request) -> AppContext:
@@ -32,7 +32,13 @@ async def get_page_preview(request: Request, job_id: str, page_index: int):
         raise HTTPException(status_code=404, detail="Job not found.")
     
     meta = render_preview_for_page(ctx, job_row, page_index)
-    return FileResponse(meta["image_path"])
+    
+    from ..core.utils import resolve_db_path
+    image_path = resolve_db_path(ctx.storage_root, meta["image_path"])
+    if not image_path.exists():
+        raise HTTPException(status_code=404, detail="Preview image not found.")
+    
+    return FileResponse(str(image_path))
 
 
 @router.get("/{job_id}/pages/{page_index}/rois")

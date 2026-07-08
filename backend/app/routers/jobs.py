@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -204,6 +204,27 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
     finally:
         conn.close()
 
+
+@router.post("/{job_id}/process")
+async def process_job(request: Request, job_id: str, background_tasks: BackgroundTasks):
+    """Process a job through the pipeline (slot detection, OCR, component detection, fusion)."""
+    from ..services.pipeline_service import process_job_pipeline
+    
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT employee_id FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+    finally:
+        conn.close()
+    
+    ctx = request.app.state.ctx
+    background_tasks.add_task(process_job_pipeline, ctx, job_id)
+    return {"status": "processing", "job_id": job_id}
+
+
 @router.get("/{job_id}/artifacts/{artifact_type}/{filename}")
 async def get_artifact(request: Request, job_id: str, artifact_type: str, filename: str):
     conn = get_db()
@@ -224,3 +245,129 @@ async def get_artifact(request: Request, job_id: str, artifact_type: str, filena
         return FileResponse(file_path)
     finally:
         conn.close()
+
+
+@router.get("/{job_id}/component-review")
+async def get_component_review(request: Request, job_id: str):
+    """Get component review data (component detection + OCR results)."""
+    import json
+    
+    conn = get_db()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT employee_id, component_summary_path, ocr_summary_path, slot_summary_path FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
+        row = cur.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Job not found")
+        
+        employee_id, component_path, ocr_path, slot_path = row
+        storage_root = _get_storage_root(request)
+    finally:
+        conn.close()
+    
+    ctx = request.app.state.ctx
+    
+    component_summary = {}
+    if component_path:
+        comp_path = Path(component_path)
+        if not comp_path.is_absolute():
+            comp_path = storage_root / employee_id / datetime.now().strftime("%Y-%m-%d") / job_id / "component_yolo" / "component_summary.json"
+        if comp_path.exists():
+            with open(comp_path, "r", encoding="utf-8") as f:
+                component_summary = json.load(f)
+    
+    ocr_summary = {}
+    if ocr_path:
+        ocr_p = Path(ocr_path)
+        if not ocr_p.is_absolute():
+            ocr_p = storage_root / employee_id / datetime.now().strftime("%Y-%m-%d") / job_id / "ocr" / "ocr_summary.json"
+        if ocr_p.exists():
+            with open(ocr_p, "r", encoding="utf-8") as f:
+                ocr_summary = json.load(f)
+    
+    slot_summary = {}
+    if slot_path:
+        slot_p = Path(slot_path)
+        if not slot_p.is_absolute():
+            slot_p = storage_root / employee_id / datetime.now().strftime("%Y-%m-%d") / job_id / "slot_yolo" / "slot_summary.json"
+        if slot_p.exists():
+            with open(slot_p, "r", encoding="utf-8") as f:
+                slot_summary = json.load(f)
+    
+    slot_bbox_map = {}
+    for roi_entry in slot_summary.get("roi_results", []):
+        roi_id = str(roi_entry["roi_id"])
+        for slot_record in roi_entry.get("records", []):
+            slot_index = slot_record["slot_index"]
+            slot_key = f"{roi_id}_{slot_index}"
+            bbox = slot_record.get("bbox", {})
+            slot_bbox_map[slot_key] = [
+                int(bbox.get("x0", 0)),
+                int(bbox.get("y0", 0)),
+                int(bbox.get("x1", 0)),
+                int(bbox.get("y1", 0)),
+            ]
+    
+    rois = []
+    for roi_entry in component_summary.get("roi_results", []):
+        roi_id = roi_entry["roi_id"]
+        roi_index = roi_entry.get("roi_index", 1)
+        roi_png_path = roi_entry.get("roi_png_path", "")
+        
+        image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
+        
+        slots = []
+        for slot_result in roi_entry.get("slot_results", []):
+            slot_id = slot_result["slot_id"]
+            slot_index = slot_result["slot_index"]
+            
+            slot_key = f"{roi_id}_{slot_index}"
+            slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
+            
+            x0, y0 = slot_bbox[0], slot_bbox[1]
+            
+            ocr_text = ""
+            ocr_confidence = 0.0
+            if ocr_summary:
+                for ocr_roi in ocr_summary.get("roi_results", []):
+                    if ocr_roi.get("roi_id") == roi_id:
+                        for ocr_slot in ocr_roi.get("slot_results", []):
+                            if ocr_slot.get("slot_index") == slot_index:
+                                ocr_text = ocr_slot.get("recognized_code", "")
+                                ocr_confidence = ocr_slot.get("confidence", 0.0)
+                                break
+                        break
+            
+            components = []
+            for det in slot_result.get("detections", []):
+                det_bbox = det.get("bbox_px", [0, 0, 0, 0])
+                global_bbox = [
+                    det_bbox[0] + x0,
+                    det_bbox[1] + y0,
+                    det_bbox[2] + x0,
+                    det_bbox[3] + y0,
+                ]
+                components.append({
+                    "label": det.get("label", ""),
+                    "score": det.get("score", 0),
+                    "bbox_px": global_bbox,
+                    "ocr_text": ocr_text,
+                })
+            
+            slots.append({
+                "slot_id": slot_id,
+                "slot_index": slot_index,
+                "bbox_px": slot_bbox,
+                "components": components,
+                "ocr_text": ocr_text,
+                "ocr_confidence": ocr_confidence,
+            })
+        
+        rois.append({
+            "roi_id": roi_id,
+            "roi_index": roi_index,
+            "image_url": image_url,
+            "slots": slots,
+        })
+    
+    return {"rois": rois}
