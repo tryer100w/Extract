@@ -113,6 +113,18 @@ class PgConnectionWrapper:
         cur.executemany(query, params_list)
         return cur
 
+    def cursor(self) -> Any:
+        """Return a cursor with RealDictCursor factory."""
+        return self._conn.cursor(cursor_factory=RealDictCursor)
+
+    def commit(self) -> None:
+        """Commit the transaction."""
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        """Rollback the transaction."""
+        self._conn.rollback()
+
 
 @dataclass
 class AppContext:

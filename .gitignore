@@ -12,11 +12,13 @@
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
+frontend/package-lock.json
 
 # Environment variables
 .env
+.env.local
 
-# Configuration files - ignore local overrides but keep config.yaml template
+# Configuration files
 config/local.yaml
 config/local.yml
 
@@ -83,3 +85,9 @@ job.md
 
 # Trae IDE
 .trae/
+
+# Test PDFs
+test_*.pdf
+
+# Restart scripts
+restart_services.bat

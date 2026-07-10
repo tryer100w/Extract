@@ -13,481 +13,361 @@ ui-extract-roi-3/
 │   │   ├── routers/     # API 路由
 │   │   ├── services/    # 业务逻辑
 │   │   └── repositories/# 数据访问
+│   ├── data/            # 运行时数据
 │   └── requirements.txt
-├── frontend/             # 前端服务（Vue3 + Nginx）
+├── frontend/             # 前端服务（Vue3）
 │   ├── src/             # 源代码
 │   ├── nginx.conf       # Nginx 配置
 │   └── package.json
 ├── config/               # 配置文件
 │   ├── config.yaml      # 主配置
-│   └── 标准元件映射表.md
-├── models/               # AI 模型文件
+│   └── 元件映射表.md     # 元件映射表
+├── models/               # AI 模型文件（git忽略）
 │   ├── slot_yolo/       # 仓位检测模型
 │   ├── component_yolo/  # 元件检测模型
-│   └── paddleocr/       # OCR 模型
-├── data/                 # 运行时数据（自动创建）
-├── Dockerfile            # 后端镜像
-├── Dockerfile.frontend   # 前端镜像
-├── docker-compose.yml    # 服务编排
-├── .env                  # 环境变量
-└── .dockerignore         # Docker 忽略配置
+│   └── paddleocr/       # OCR 模型（已弃用）
+├── .env.example         # 环境变量示例
+├── .gitignore           # Git 忽略规则
+├── README.md            # 项目说明
+├── PROJECT_STRUCTURE.md # 项目结构说明
+└── DEPLOYMENT.md        # 部署指南
 ```
 
 ## 二、环境要求
 
-### 2.1 硬件要求
-- **GPU**: NVIDIA GPU（推荐 RTX 3060 或更高）
-- **内存**: 至少 16GB RAM
-- **磁盘**: 至少 50GB 可用空间
-
-### 2.2 软件要求
+### 2.1 软件要求
 - **操作系统**: Linux (Ubuntu 20.04/22.04 推荐) 或 Windows 10/11
-- **Docker**: 20.10+
-- **Docker Compose**: 2.0+
-- **NVIDIA Driver**: 525.60.13 或更高
-- **NVIDIA Container Toolkit**: 已安装并配置
+- **Python**: 3.10+
+- **Node.js**: 18+
+- **PostgreSQL**: 13+
 
-### 2.3 安装 NVIDIA Container Toolkit
+### 2.2 数据库配置
 
-**Ubuntu:**
-```bash
-# 添加 NVIDIA 仓库
-distribution=$(. /etc/os-release;echo $ID$VERSION_ID)
-curl -s -L https://nvidia.github.io/libnvidia-container/gpgkey | sudo apt-key add -
-curl -s -L https://nvidia.github.io/libnvidia-container/$distribution/libnvidia-container.repo | sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list
+需要在 PostgreSQL 中创建 `cabinet_extra` schema 并创建以下表：
 
-# 安装
-sudo apt-get update
-sudo apt-get install -y nvidia-container-toolkit
+```sql
+CREATE SCHEMA IF NOT EXISTS cabinet_extra;
 
-# 配置 Docker
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
-```
+CREATE TABLE cabinet_extra.jobs (
+    job_id TEXT PRIMARY KEY,
+    employee_id TEXT NOT NULL,
+    source_pdf_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    page_count INTEGER NOT NULL,
+    project_number TEXT,
+    cabinet_name TEXT
+);
 
-**验证安装:**
-```bash
-docker run --rm --gpus all nvidia/cuda:12.3.2-base-ubuntu22.04 nvidia-smi
+CREATE TABLE cabinet_extra.rois (
+    id SERIAL PRIMARY KEY,
+    job_id TEXT NOT NULL,
+    page_index INTEGER NOT NULL,
+    roi_index INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    x0 INTEGER NOT NULL,
+    y0 INTEGER NOT NULL,
+    x1 INTEGER NOT NULL,
+    y1 INTEGER NOT NULL,
+    preview_w INTEGER NOT NULL,
+    preview_h INTEGER NOT NULL,
+    pdf_x0 REAL NOT NULL,
+    pdf_y0 REAL NOT NULL,
+    pdf_x1 REAL NOT NULL,
+    pdf_y1 REAL NOT NULL,
+    artifact_path TEXT,
+    created_at TIMESTAMP NOT NULL,
+    updated_at TIMESTAMP NOT NULL,
+    UNIQUE(job_id, page_index, roi_index)
+);
 ```
 
 ## 三、部署前准备
 
-### 3.1 检查项目文件
+### 3.1 配置环境变量
 
-确保以下文件和目录存在：
-```bash
-ls -la
-# 应该看到：
-# backend/
-# frontend/
-# config/
-# models/
-# Dockerfile
-# Dockerfile.frontend
-# docker-compose.yml
-# .env
-```
-
-### 3.2 检查模型文件
+复制 `.env.example` 为 `.env` 并配置数据库连接：
 
 ```bash
-ls -la models/
-# 应该看到：
-# slot_yolo/best.pt
-# component_yolo/best.pt
-# paddleocr/PP-OCRv5_server_det/
-# paddleocr/PP-OCRv5_server_rec/
+cp .env.example .env
 ```
-
-### 3.3 配置环境变量
 
 编辑 `.env` 文件：
-```bash
-# 应用配置
-APP_HOST=0.0.0.0
-APP_PORT=8018
-CONFIG_PATH=/app/config/config.yaml
-NGINX_PORT=80
 
-# 流水线模式: mock（测试）或 real（生产）
-PIPELINE_MODE=real
+```env
+# 数据库配置
+DB_HOST=10.231.52.140
+DB_PORT=15432
+DB_NAME=FSLSystem_dev
+DB_USER=FSL_user
+DB_PASSWORD=your_password
 
-# 模型路径（容器内路径，无需修改）
-SLOT_YOLO_MODEL=/models/slot_yolo/best.pt
-COMPONENT_YOLO_MODEL=/models/component_yolo/best.pt
-OCR_DET_MODEL=/models/paddleocr/PP-OCRv5_server_det
-OCR_REC_MODEL=/models/paddleocr/PP-OCRv5_server_rec
+# MiniMax API 配置
+MINIMAX_API_KEY=your_minimax_api_key
+MINIMAX_GROUP_ID=your_minimax_group_id
 
-# 存储路径（容器内路径，无需修改）
-STORAGE_ROOT_DIR=data/runtime_data
-DATABASE_PATH=data/runtime_data/ui_extract_roi.db
+# 强制使用 CPU（无 GPU 环境）
+FORCE_CPU=1
 ```
 
-### 3.4 检查配置文件
+### 3.2 检查配置文件
 
 编辑 `config/config.yaml`：
+
 ```yaml
 app:
-  pipeline_mode: "real"  # 改为 "mock" 可进入测试模式
+  pipeline_mode: "real"  # mock（测试）或 real（生产）
   preview_dpi: 120
   export_dpi: 450
 
 storage:
-  root_dir: "data/runtime_data"
-  database_path: "data/runtime_data/ui_extract_roi.db"
+  root_dir: "backend/data/runtime_data"
+
+pipeline:
+  slot_confidence: 0.25
+  slot_imgsz: 1280
 
 models:
-  slot_yolo_model: "/models/slot_yolo/best.pt"
-  component_yolo_model: "/models/component_yolo/best.pt"
-  ocr_det_model: "/models/paddleocr/PP-OCRv5_server_det"
-  ocr_rec_model: "/models/paddleocr/PP-OCRv5_server_rec"
+  slot_yolo_model: "models/slot_yolo/best.pt"
+  component_yolo_model: "models/component_yolo/best.pt"
+
+minimax:
+  api_key: "${MINIMAX_API_KEY}"
+  group_id: "${MINIMAX_GROUP_ID}"
+  api_endpoint: "https://api.minimax.chat/v1/text/chatcompletion"
+  timeout: 60
+  retry_max: 3
+
+proxy:
+  http_proxy: "http://58.220.95.32:80"
+  https_proxy: "http://58.220.95.32:80"
 ```
 
-## 四、Docker 部署步骤
+## 四、开发环境部署
 
-### 4.1 构建镜像
+### 4.1 后端部署
 
 ```bash
-# 构建所有服务镜像（首次构建约 30-60 分钟）
-docker-compose build
+# 创建虚拟环境
+python -m venv .venv
 
-# 或分别构建
-docker-compose build ui-extract-roi      # 后端（含 CUDA、PyTorch、PaddleOCR）
-docker-compose build frontend            # 前端（含 Node.js、Nginx）
+# 激活虚拟环境
+# Windows
+.venv\Scripts\activate
+# Linux/Mac
+source .venv/bin/activate
+
+# 安装依赖
+pip install -r backend/requirements.txt
+
+# 启动后端服务
+uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
 ```
 
-**构建过程说明：**
-- 后端镜像：基于 `nvidia/cuda:12.3.2-runtime-ubuntu22.04`，安装 Python 依赖和 AI 模型库
-- 前端镜像：基于 `node:20-alpine` 构建，最终使用 `nginx:alpine` 运行
-
-### 4.2 启动服务
+### 4.2 前端部署
 
 ```bash
-# 启动所有服务（后台运行）
-docker-compose up -d
+# 进入前端目录
+cd frontend
 
-# 查看服务状态
-docker-compose ps
+# 安装依赖
+npm install
 
-# 查看实时日志
-docker-compose logs -f
-
-# 查看特定服务日志
-docker-compose logs -f ui-extract-roi      # 后端日志
-docker-compose logs -f frontend            # 前端日志
+# 启动前端服务
+npm run dev
 ```
 
 ### 4.3 验证部署
 
-**检查服务状态：**
-```bash
-docker-compose ps
-# 应该看到两个服务都是 "running" 状态
-```
-
 **测试后端 API：**
 ```bash
-# 健康检查
-curl http://localhost:8018/api/health
+curl http://localhost:8000/api/health
 
 # 应该返回：
-# {"status":"ok","pipeline_mode":"real"}
+# {"status":"ok"}
 ```
 
 **访问前端页面：**
 ```
-浏览器打开：http://localhost
-# 或指定端口：http://localhost:80（如果 NGINX_PORT=80）
+浏览器打开：http://localhost:3000
 ```
 
-## 五、数据管理
+## 五、生产环境部署
 
-### 5.1 数据存储位置
+### 5.1 后端部署
 
-运行时数据存储在 Docker Volume 中：
+使用 systemd 管理后端服务：
+
 ```bash
-# 查看 volume
-docker volume ls
-# 应该看到：ui-extract-roi-3_runtime_data
-
-# 数据目录结构：
-# data/runtime_data/
-# ├── ui_extract_roi.db          # SQLite 数据库
-# └── {employee_id}/             # 按工号组织
-#     └── {date}/                # 按日期组织
-#         └── {job_id}/          # 任务目录
-#             ├── input/         # 原始 PDF
-#             ├── preview/       # 预览图
-#             ├── roi/           # ROI 裁剪
-#             ├── slot_yolo/     # 仓位检测结果
-#             ├── component_yolo/# 元件检测结果
-#             ├── ocr/           # OCR 结果
-#             └── excel/         # 导出 Excel
+sudo vim /etc/systemd/system/ui-extract-roi.service
 ```
 
-### 5.2 备份数据
+```ini
+[Unit]
+Description=UI Extract ROI Backend API
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+WorkingDirectory=/opt/ui-extract-roi
+Environment="PATH=/opt/ui-extract-roi/.venv/bin"
+Environment="DB_HOST=10.231.52.140"
+Environment="DB_PORT=15432"
+Environment="DB_NAME=FSLSystem_dev"
+Environment="DB_USER=FSL_user"
+Environment="DB_PASSWORD=your_password"
+Environment="MINIMAX_API_KEY=your_key"
+Environment="MINIMAX_GROUP_ID=your_group_id"
+ExecStart=/opt/ui-extract-roi/.venv/bin/python -m uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+启动服务：
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable ui-extract-roi
+sudo systemctl start ui-extract-roi
+```
+
+### 5.2 前端部署
 
 ```bash
-# 备份数据库和运行时数据
-docker run --rm \
-  -v ui-extract-roi-3_runtime_data:/data \
-  -v $(pwd):/backup \
-  alpine tar czf /backup/runtime_data_backup_$(date +%Y%m%d).tar.gz /data
+# 构建前端
+cd frontend
+npm run build
+
+# 配置 Nginx
+sudo mkdir -p /usr/share/nginx/html/ui-extract-roi
+sudo cp -r dist/* /usr/share/nginx/html/ui-extract-roi/
+```
+
+```nginx
+server {
+    listen 80;
+    server_name your-domain.com;
+
+    root /usr/share/nginx/html/ui-extract-roi;
+    index index.html;
+
+    # 前端路由 - SPA支持
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # API反向代理到后端服务
+    location /api/ {
+        proxy_pass http://localhost:8000/api/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 100M;
+    }
+}
+```
+
+## 六、数据管理
+
+### 6.1 数据存储位置
+
+运行时数据存储在以下目录：
+```
+backend/data/runtime_data/
+└── {employee_id}/
+    └── {date}/
+        └── {job_id}/
+            ├── input/         # 原始 PDF
+            ├── preview/       # 预览图
+            ├── roi/           # ROI 裁剪
+            ├── slot_yolo/     # 仓位检测结果
+            ├── component_yolo/# 元件检测结果
+            └── excel/         # 导出 Excel
+```
+
+### 6.2 备份数据
+
+```bash
+# 备份运行时数据
+tar czf runtime_data_backup_$(date +%Y%m%d).tar.gz backend/data/runtime_data/
 
 # 备份配置文件
 tar czf config_backup_$(date +%Y%m%d).tar.gz config/ .env
 ```
 
-### 5.3 恢复数据
-
-```bash
-# 停止服务
-docker-compose down
-
-# 恢复数据
-docker run --rm \
-  -v ui-extract-roi-3_runtime_data:/data \
-  -v $(pwd):/backup \
-  alpine tar xzf /backup/runtime_data_backup_YYYYMMDD.tar.gz -C /
-
-# 重新启动
-docker-compose up -d
-```
-
-## 六、服务管理
-
-### 6.1 常用命令
-
-```bash
-# 启动服务
-docker-compose up -d
-
-# 停止服务
-docker-compose down
-
-# 重启服务
-docker-compose restart
-
-# 重启单个服务
-docker-compose restart ui-extract-roi
-docker-compose restart frontend
-
-# 查看服务状态
-docker-compose ps
-
-# 查看日志
-docker-compose logs -f
-
-# 进入后端容器
-docker-compose exec ui-extract-roi bash
-
-# 进入前端容器
-docker-compose exec frontend sh
-```
-
-### 6.2 更新部署
-
-```bash
-# 1. 停止服务
-docker-compose down
-
-# 2. 备份数据（重要！）
-docker run --rm \
-  -v ui-extract-roi-3_runtime_data:/data \
-  -v $(pwd):/backup \
-  alpine tar czf /backup/backup_before_update_$(date +%Y%m%d).tar.gz /data
-
-# 3. 拉取最新代码
-git pull
-
-# 4. 重新构建镜像
-docker-compose build
-
-# 5. 启动服务
-docker-compose up -d
-
-# 6. 验证部署
-docker-compose ps
-curl http://localhost:8018/api/health
-```
-
-### 6.3 清理资源
-
-```bash
-# 停止并删除所有容器、网络
-docker-compose down
-
-# 停止并删除所有容器、网络、镜像
-docker-compose down --rmi all
-
-# 停止并删除所有容器、网络、镜像、数据卷（谨慎！）
-docker-compose down --rmi all -v
-
-# 清理未使用的 Docker 资源
-docker system prune -a
-```
-
 ## 七、常见问题处理
 
-### 7.1 GPU 不可用
+### 7.1 数据库连接失败
 
-**症状：** 后端日志显示 "CUDA not available"
+**症状：** 后端启动时报 "could not connect to server"
 
 **解决：**
 ```bash
-# 检查 NVIDIA 驱动
-nvidia-smi
+# 检查数据库服务
+psql -h 10.231.52.140 -p 15432 -U FSL_user -d FSLSystem_dev
 
-# 检查 Docker GPU 支持
-docker run --rm --gpus all nvidia/cuda:12.3.2-base-ubuntu22.04 nvidia-smi
-
-# 如果失败，重新安装 NVIDIA Container Toolkit
-sudo nvidia-ctk runtime configure --runtime=docker
-sudo systemctl restart docker
+# 检查网络连通性
+ping 10.231.52.140
+telnet 10.231.52.140 15432
 ```
 
-### 7.2 模型加载失败
+### 7.2 MiniMax API 调用失败
+
+**症状：** 后端日志显示 "Failed to extract JSON from response"
+
+**解决：**
+```bash
+# 检查代理配置
+curl --proxy http://58.220.95.32:80 https://api.minimax.chat/v1/text/chatcompletion
+```
+
+### 7.3 模型加载失败
 
 **症状：** 后端启动时报 "Model file not found"
 
 **解决：**
 ```bash
-# 检查模型文件是否存在
+# 检查模型文件
 ls -la models/slot_yolo/best.pt
 ls -la models/component_yolo/best.pt
-ls -la models/paddleocr/
-
-# 检查 Docker 挂载
-docker-compose exec ui-extract-roi ls -la /models
 ```
 
-### 7.3 端口冲突
-
-**症状：** "Port 80 is already in use"
-
-**解决：**
-```bash
-# 修改 .env 文件中的 NGINX_PORT
-NGINX_PORT=8080
-
-# 重启服务
-docker-compose restart frontend
-```
-
-### 7.4 数据库锁定
-
-**症状：** 后端日志显示 "database is locked"
-
-**解决：**
-```bash
-# 停止服务
-docker-compose down
-
-# 删除数据库锁文件
-docker run --rm -v ui-extract-roi-3_runtime_data:/data alpine rm -f /data/runtime_data/ui_extract_roi.db-journal
-
-# 重新启动
-docker-compose up -d
-```
-
-### 7.5 内存不足
-
-**症状：** 容器被 OOM killed
-
-**解决：**
-```bash
-# 在 docker-compose.yml 中增加内存限制
-services:
-  ui-extract-roi:
-    deploy:
-      resources:
-        limits:
-          memory: 8G
-        reservations:
-          memory: 4G
-```
-
-### 7.6 前端无法访问后端 API
+### 7.4 前端无法访问后端 API
 
 **症状：** 浏览器控制台显示 CORS 错误或 404
 
 **解决：**
 ```bash
 # 检查后端是否正常运行
-curl http://localhost:8018/api/health
+curl http://localhost:8000/api/health
 
-# 检查 Nginx 配置
-docker-compose exec frontend cat /etc/nginx/conf.d/default.conf
-
-# 重启前端服务
-docker-compose restart frontend
+# 检查 Vite 代理配置（开发环境）
+cat frontend/vite.config.js
 ```
 
-## 八、性能优化
-
-### 8.1 GPU 加速
-
-确保模型推理使用 GPU：
-```python
-# 在 config/config.yaml 中确认
-pipeline_mode: "real"  # 必须是 real 模式
-```
-
-### 8.2 批量处理
-
-调整并发处理数量：
-```yaml
-# config/config.yaml
-app:
-  max_concurrent_jobs: 2  # 根据 GPU 内存调整
-```
-
-### 8.3 日志管理
-
-限制日志文件大小：
-```yaml
-# docker-compose.yml
-services:
-  ui-extract-roi:
-    logging:
-      driver: json-file
-      options:
-        max-size: "10m"
-        max-file: "3"
-```
-
-## 九、安全建议
-
-### 9.1 访问控制
-
-- 生产环境建议配置防火墙，仅开放必要端口
-- 考虑添加 HTTP Basic Auth 或集成企业 SSO
-
-### 9.2 数据加密
-
-- 敏感数据（如 .env）不要提交到版本控制
-- 定期备份数据并加密存储
-
-### 9.3 更新维护
-
-- 定期更新 Docker 镜像以获取安全补丁
-- 监控 NVIDIA 驱动和 CUDA 版本更新
-
-## 十、技术支持
+## 八、技术支持
 
 如遇到问题，请提供以下信息：
 
 1. **系统信息**
    ```bash
-   docker --version
-   docker-compose --version
-   nvidia-smi
+   python --version
+   node --version
+   pip list | grep -i fastapi
    ```
 
 2. **服务状态**
    ```bash
-   docker-compose ps
-   docker-compose logs --tail=100
+   # 后端日志
+   uvicorn backend.app.main:app --host 0.0.0.0 --port 8000
+
+   # 前端日志
+   cd frontend && npm run dev
    ```
 
 3. **配置文件**
@@ -496,5 +376,5 @@ services:
 
 ---
 
-**最后更新**: 2026-06-30  
-**版本**: v1.0
+**最后更新**: 2026-07-10  
+**版本**: v1.1

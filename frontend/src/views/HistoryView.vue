@@ -14,11 +14,15 @@
         </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="filters.status" placeholder="全部" clearable>
-            <el-option label="上传中" value="uploaded" />
-            <el-option label="处理中" value="processing" />
-            <el-option label="未检测仓位" value="pending_slot_detection" />
-            <el-option label="仓位审核" value="waiting_slot_review" />
-            <el-option label="元件审核" value="waiting_component_review" />
+            <el-option label="已上传" value="uploaded" />
+            <el-option label="标注中" value="annotating" />
+            <el-option label="正在检测仓位" value="processing_slot_yolo" />
+            <el-option label="等待检测仓位" value="pending_slot_detection" />
+            <el-option label="等待仓位审核" value="waiting_slot_review" />
+            <el-option label="正在检测元件" value="processing_component_yolo" />
+            <el-option label="等待元件审核" value="waiting_component_review" />
+            <el-option label="正在OCR识别" value="processing_ocr" />
+            <el-option label="正在生成Excel" value="processing_excel" />
             <el-option label="已完成" value="completed" />
             <el-option label="失败" value="failed" />
           </el-select>
@@ -34,7 +38,7 @@
         <el-table-column prop="source_pdf_name" label="文件名" />
         <el-table-column prop="status" label="状态" width="120">
           <template #default="{ row }">
-            <el-tag :type="getStatusType(row.status)">{{ row.status }}</el-tag>
+            <el-tag :type="getStatusType(row.status)">{{ getStatusDisplayText(row.status) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="创建时间" width="180" />
@@ -57,6 +61,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { jobApi } from '@/api'
+import { getStatusText, getStatusTagType } from '@/store/jobStore'
 
 const router = useRouter()
 const loading = ref(false)
@@ -82,25 +87,26 @@ const loadJobs = async () => {
 }
 
 const getStatusType = (status) => {
-  const map = {
-    uploaded: 'info',
-    processing: 'warning',
-    pending_slot_detection: 'warning',
-    waiting_slot_review: 'warning',
-    waiting_component_review: 'warning',
-    completed: 'success',
-    failed: 'danger'
-  }
-  return map[status] || 'info'
+  return getStatusTagType(status)
+}
+
+const getStatusDisplayText = (status) => {
+  return getStatusText(status)
 }
 
 const getActionText = (status) => {
   const map = {
     uploaded: '标注',
-    processing: '查看',
+    annotating: '标注',
+    processing_slot_yolo: '查看',
+    processing_component_yolo: '查看',
+    processing_ocr: '查看',
+    processing_excel: '查看',
     pending_slot_detection: '仓位检测',
     waiting_slot_review: '仓位审核',
-    waiting_component_review: '元件审核'
+    waiting_component_review: '元件审核',
+    completed: '结果',
+    failed: '查看'
   }
   return map[status] || '查看'
 }
@@ -108,10 +114,15 @@ const getActionText = (status) => {
 const goToAnnotate = (job) => {
   if (job.status === 'pending_slot_detection') {
     router.push(`/slot-review/${job.job_id}`)
-  } else if (job.status === 'waiting_slot_review') {
+  } else if (job.status === 'waiting_slot_review' || job.status === 'processing_slot_yolo') {
     router.push(`/slot-review/${job.job_id}`)
-  } else if (job.status === 'waiting_component_review') {
+  } else if (job.status === 'waiting_component_review' || 
+             job.status === 'processing_component_yolo' || 
+             job.status === 'processing_ocr' || 
+             job.status === 'processing_excel') {
     router.push(`/component-review/${job.job_id}`)
+  } else if (job.status === 'completed') {
+    router.push(`/result/${job.job_id}`)
   } else {
     router.push(`/annotate/${job.job_id}`)
   }

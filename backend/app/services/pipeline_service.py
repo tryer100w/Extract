@@ -440,7 +440,7 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
 
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
     """Run component detection pipeline using MiniMax M3."""
-    from .minimax_api_service import create_minimax_service
+    from .minimax_api_service import create_minimax_service, load_component_mapping
 
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
@@ -449,11 +449,36 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     runtime_notes = []
     component_backend_error = None
 
+    component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / ctx.config["pipeline"]["component_summary_filename"]
+    
+    print(f"[MiniMax] Starting component detection pipeline for job: {job_row['job_id']}", flush=True)
+
+    component_mapping = {}
     try:
+        mapping_path = Path(ctx.config.get("pipeline", {}).get("component_mapping_path", "config/元件映射表.md"))
+        print(f"[Mapping] Component mapping config path: {mapping_path}", flush=True)
+        if not mapping_path.is_absolute():
+            mapping_path = ctx.base_dir / mapping_path
+        print(f"[Mapping] Component mapping absolute path: {mapping_path}", flush=True)
+        print(f"[Mapping] Component mapping path exists: {mapping_path.exists()}", flush=True)
+        component_mapping = load_component_mapping(mapping_path)
+        print(f"[Mapping] Loaded {len(component_mapping)} component mapping entries", flush=True)
+        runtime_notes.append(f"Loaded {len(component_mapping)} component mapping entries")
+        if component_mapping:
+            first_entry = list(component_mapping.keys())[0]
+            print(f"[Mapping] First mapping entry: {first_entry}", flush=True)
+    except Exception as exc:
+        print(f"[Mapping] Error: Failed to load component mapping: {exc}", flush=True)
+        runtime_notes.append(f"Failed to load component mapping: {exc}")
+
+    try:
+        print(f"[MiniMax] Creating MiniMax API service...", flush=True)
         minimax_service = create_minimax_service(ctx.config)
+        print(f"[MiniMax] MiniMax API service created successfully", flush=True)
         runtime_notes.append("Using MiniMax M3 for component extraction")
     except Exception as exc:
         component_backend_error = f"MiniMax service initialization failed: {exc}"
+        print(f"[MiniMax] Error: {component_backend_error}", flush=True)
         runtime_notes.append(component_backend_error)
         return {
             "schema_version": PIPELINE_SCHEMA_VERSION,
@@ -471,9 +496,13 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "notes": runtime_notes,
         }
 
+    total_slots = sum(len(r.get("records", [])) for r in slot_summary.get("roi_results", []))
+    processed_slots = 0
+    
     for roi_entry in slot_summary.get("roi_results", []):
         roi_id = str(roi_entry["roi_id"])
         roi_png_path = str(roi_entry["roi_png_path"])
+        roi_index = roi_entry.get("roi_index", 0)
 
         slot_results = []
         for slot_record in roi_entry.get("records", []):
@@ -486,32 +515,123 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                 crop_abs_path = ctx.resolve_job_root(job_row) / slot_crop_path
                 if crop_abs_path.exists():
                     try:
-                        result = minimax_service.extract_components_from_image(crop_abs_path)
+                        print(f"[MiniMax] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
+                        result = minimax_service.extract_components_from_image(crop_abs_path, component_mapping)
                         
                         if "error" in result:
+                            print(f"[MiniMax] Error for {slot_id}: {result['error']}", flush=True)
                             runtime_notes.append(f"MiniMax failed for {slot_id}: {result['error']}")
                         else:
                             components = result.get("components", [])
+                            print(f"[MiniMax] Success for {slot_id}: detected {len(components)} components", flush=True)
                             for idx, comp in enumerate(components):
+                                label = comp.get("label", "UNKNOWN").strip()
+                                id_text = comp.get("id_text", "").strip()
+                                line_name = comp.get("line_name", "").strip()
+                                specification = comp.get("specification", "").strip()
+                                line1_en = comp.get("line1_en", "").strip()
+                                line2_en = comp.get("line2_en", "").strip()
+                                line3_zh = comp.get("line3_zh", "").strip()
+                                line4_zh = comp.get("line4_zh", "").strip()
+                                top_left_corner = comp.get("top_left_corner", "").strip()
+                                top_right_corner = comp.get("top_right_corner", "").strip()
+                                review_reason = comp.get("review_reason", "").strip()
+
+                                matched_key = None
+                                if component_mapping:
+                                    all_texts = [label, id_text, line_name, specification, line1_en, line2_en, line3_zh, line4_zh]
+                                    all_texts = [t.strip() for t in all_texts if t and t.strip()]
+                                    
+                                    synonym_map = {
+                                        '三极': '三相',
+                                        '四极': '四相',
+                                        'TPN': '三相',
+                                        'POLE': '相',
+                                    }
+                                    
+                                    def normalize_text(text):
+                                        result = text
+                                        for old, new in synonym_map.items():
+                                            result = result.replace(old, new)
+                                        return result
+                                    
+                                    for mapping_key in component_mapping:
+                                        normalized_key = normalize_text(mapping_key)
+                                        matched = False
+                                        
+                                        for text in all_texts:
+                                            normalized_text = normalize_text(text)
+                                            if normalized_text in normalized_key or normalized_key in normalized_text:
+                                                matched_key = mapping_key
+                                                matched = True
+                                                break
+                                        
+                                        if matched:
+                                            break
+                                        
+                                        if not matched_key:
+                                            entry = component_mapping[mapping_key]
+                                            for field in ['line1', 'line2', 'line3', 'line4', 'note']:
+                                                field_value = entry.get(field, '')
+                                                if field_value:
+                                                    normalized_field = normalize_text(str(field_value))
+                                                    for text in all_texts:
+                                                        normalized_text = normalize_text(text)
+                                                        if normalized_text in normalized_field or normalized_field in normalized_text:
+                                                            matched_key = mapping_key
+                                                            matched = True
+                                                            break
+                                            if matched:
+                                                break
+
+                                if matched_key:
+                                    mapping_entry = component_mapping[matched_key]
+                                    map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+                                    map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+                                    map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+                                    map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+                                    print(f"[Mapping Match] Found match for '{label}' -> '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
+                                    line1_en = map_line1
+                                    line2_en = map_line2
+                                    line3_zh = map_line3
+                                    line4_zh = map_line4
+                                    if not review_reason:
+                                        review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                                else:
+                                    print(f"[Mapping Match] No match found for label='{label}', id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
+                                    if not review_reason:
+                                        review_reason = f"未在元件映射表中找到匹配（label：{label}，id_text：{id_text}）"
+
+                                if specification and not line1_en:
+                                    line1_en = specification
+
+                                if not top_left_corner:
+                                    top_left_corner = id_text
+
                                 component_detections.append({
                                     "detection_id": f"{slot_id}_det_{idx:03d}",
                                     "bbox_2d": [0.0, 0.0, 0.0, 0.0],
                                     "bbox_px": [0, 0, 0, 0],
-                                    "label": comp.get("label", "UNKNOWN"),
+                                    "label": label,
                                     "score": comp.get("confidence", 0.8),
-                                    "id_text": comp.get("id_text", ""),
-                                    "line_name": comp.get("line_name", ""),
+                                    "id_text": id_text,
+                                    "line_name": line_name,
                                     "description": comp.get("description", ""),
-                                    "specification": comp.get("specification", ""),
-                                    "line1_en": comp.get("line1_en", ""),
-                                    "line2_en": comp.get("line2_en", ""),
-                                    "line3_zh": comp.get("line3_zh", ""),
-                                    "line4_zh": comp.get("line4_zh", ""),
-                                    "top_left_corner": comp.get("top_left_corner", ""),
-                                    "top_right_corner": comp.get("top_right_corner", ""),
+                                    "specification": specification,
+                                    "line1_en": line1_en,
+                                    "line2_en": line2_en,
+                                    "line3_zh": line3_zh,
+                                    "line4_zh": line4_zh,
+                                    "top_left_corner": top_left_corner,
+                                    "top_right_corner": top_right_corner,
+                                    "review_reason": review_reason,
                                 })
                     except Exception as exc:
+                        print(f"[MiniMax] Exception for {slot_id}: {exc}", flush=True)
                         runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
+                else:
+                    print(f"[MiniMax] Crop path not found: {crop_abs_path}", flush=True)
+            processed_slots += 1
 
             slot_results.append({
                 "slot_id": slot_id,
@@ -528,6 +648,25 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "roi_png_path": roi_png_path,
             "slot_results": slot_results,
         })
+
+        partial_result = {
+            "schema_version": PIPELINE_SCHEMA_VERSION,
+            "artifact_type": "component_summary",
+            "stage": "component_yolo",
+            "job": contract_job_meta(job_row),
+            "source_manifest_path": str(manifest_path),
+            "summary": {
+                "roi_count": len(roi_results),
+                "slot_count_total": sum(len(r["slot_results"]) for r in roi_results),
+                "detection_count_total": sum(len(s["detections"]) for r in roi_results for s in r["slot_results"]),
+            },
+            "roi_results": roi_results,
+            "component_backend_error": component_backend_error,
+            "notes": runtime_notes,
+            "is_complete": False,
+        }
+        write_json(component_summary_path, partial_result)
+        print(f"[MiniMax] Saved partial results for ROI {roi_index}", flush=True)
 
     total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
 
@@ -663,64 +802,39 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     - review_reason: 审核原因
     """
     from ..core.utils import write_simple_xlsx, write_json
-    from .minimax_api_service import load_component_mapping
 
     excel_dir = ctx.artifact_dir(job_row, "excel")
     excel_path = excel_dir / ctx.config["pipeline"]["excel_filename"]
     pipeline_result_path = excel_dir / ctx.config["pipeline"]["pipeline_result_filename"]
 
-    mapping_path = Path(ctx.config.get("pipeline", {}).get("component_mapping_path", "config/标准元件映射表.md"))
-    if not mapping_path.is_absolute():
-        storage_root = ctx.config.get("storage", {}).get("root_dir")
-        base_for_mapping = Path(storage_root).parent if storage_root else ctx.base_dir
-        mapping_path = base_for_mapping / mapping_path
-    component_mapping = load_component_mapping(mapping_path)
-
     excel_rows = []
+    sequence_counter = 1
 
     for roi_entry in component_summary.get("roi_results", []):
         for slot_result in roi_entry.get("slot_results", []):
             for detection in slot_result.get("detections", []):
-                label = detection.get("label", "UNKNOWN").strip()
-                id_text = detection.get("id_text", "").strip()
-                line_name = detection.get("line_name", "").strip()
-                specification = detection.get("specification", "").strip()
                 line1_en = detection.get("line1_en", "").strip()
                 line2_en = detection.get("line2_en", "").strip()
                 line3_zh = detection.get("line3_zh", "").strip()
                 line4_zh = detection.get("line4_zh", "").strip()
                 top_left_corner = detection.get("top_left_corner", "").strip()
                 top_right_corner = detection.get("top_right_corner", "").strip()
-
-                if label in component_mapping:
-                    mapping_entry = component_mapping[label]
-                    if not line1_en:
-                        line1_en = mapping_entry.get("line1", "").replace("NULL", "")
-                    if not line2_en:
-                        line2_en = mapping_entry.get("line2", "").replace("NULL", "")
-                    if not line3_zh:
-                        line3_zh = mapping_entry.get("line3", "").replace("NULL", "")
-                    if not line4_zh:
-                        line4_zh = mapping_entry.get("line4", "").replace("NULL", "")
-
-                if specification and not line1_en:
-                    line1_en = specification
+                review_reason = detection.get("review_reason", "").strip()
 
                 if not top_left_corner:
-                    top_left_corner = id_text
-                if not top_right_corner:
-                    top_right_corner = line_name
+                    top_left_corner = detection.get("id_text", "").strip()
 
                 excel_rows.append({
-                    "sequence_number": id_text if id_text else len(excel_rows) + 1,
+                    "sequence_number": sequence_counter,
                     "line1": line1_en,
                     "line2": line2_en,
                     "line3": line3_zh,
                     "line4": line4_zh,
                     "top_left_corner": top_left_corner,
                     "top_right_corner": top_right_corner,
-                    "review_reason": "",
+                    "review_reason": review_reason,
                 })
+                sequence_counter += 1
 
     if not excel_rows:
         for i in range(1, 11):
@@ -728,27 +842,12 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
             id_text = f"#{i}{chr(64 + i)}"
             line_name = f"LINE-{chr(64 + i)}"
             
-            line1_en = ""
-            line2_en = ""
-            line3_zh = ""
-            line4_zh = ""
-            
-            if label in component_mapping:
-                mapping_entry = component_mapping[label]
-                line1_en = mapping_entry.get("line1", "").replace("NULL", "")
-                line2_en = mapping_entry.get("line2", "").replace("NULL", "")
-                line3_zh = mapping_entry.get("line3", "").replace("NULL", "")
-                line4_zh = mapping_entry.get("line4", "").replace("NULL", "")
-            
-            if not line1_en:
-                line1_en = f"{id_text} {label}"
-            
             excel_rows.append({
-                "sequence_number": id_text,
-                "line1": line1_en,
-                "line2": line2_en,
-                "line3": line3_zh,
-                "line4": line4_zh,
+                "sequence_number": i,
+                "line1": f"{id_text} {label}",
+                "line2": "",
+                "line3": "",
+                "line4": "",
                 "top_left_corner": id_text,
                 "top_right_corner": line_name,
                 "review_reason": "",
@@ -1145,71 +1244,95 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
 
 def load_slot_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
     """Load slot YOLO model."""
+    print(f"[YOLO] Loading slot YOLO model...", flush=True)
     raw_path = str(ctx.config["models"].get("slot_yolo_model") or "").strip()
     if not raw_path:
+        print(f"[YOLO] Error: models.slot_yolo_model is not configured.", flush=True)
         return None, None, "models.slot_yolo_model is not configured."
 
     model_path = resolve_config_path(ctx.base_dir, raw_path)
+    print(f"[YOLO] Slot YOLO model path: {model_path}", flush=True)
     if not model_path.exists():
+        print(f"[YOLO] Error: Slot YOLO model does not exist: {model_path}", flush=True)
         return None, model_path, f"Slot YOLO model does not exist: {model_path}"
 
     resolved_device = _resolve_inference_device(device)
+    print(f"[YOLO] Slot YOLO inference device: {resolved_device}", flush=True)
     if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
         try:
             import torch
             if not torch.cuda.is_available():
                 resolved_device = "cpu"
+                print(f"[YOLO] CUDA not available, falling back to CPU", flush=True)
         except Exception:
             resolved_device = "cpu"
+            print(f"[YOLO] CUDA check failed, falling back to CPU", flush=True)
 
     try:
         from ultralytics import YOLO
     except Exception as exc:
+        print(f"[YOLO] Error: Failed to import ultralytics: {exc}", flush=True)
         return None, model_path, f"Failed to import ultralytics: {exc}"
 
     try:
+        print(f"[YOLO] Loading YOLO model from: {model_path}", flush=True)
         model = YOLO(str(model_path))
+        print(f"[YOLO] Slot YOLO model loaded successfully", flush=True)
         try:
             model.to(resolved_device)
+            print(f"[YOLO] Slot YOLO model moved to {resolved_device}", flush=True)
         except Exception as exc:
-            print(f"[pipeline] warn: failed to move slot YOLO to {resolved_device}: {exc}", flush=True)
+            print(f"[YOLO] warn: failed to move slot YOLO to {resolved_device}: {exc}", flush=True)
         return model, model_path, None
     except Exception as exc:
+        print(f"[YOLO] Error: Failed to load slot YOLO model: {exc}", flush=True)
         return None, model_path, f"Failed to load slot YOLO model: {exc}"
 
 
 def load_component_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
     """Load component YOLO model."""
+    print(f"[YOLO] Loading component YOLO model...", flush=True)
     raw_path = str(ctx.config["models"].get("component_yolo_model") or "").strip()
     if not raw_path:
+        print(f"[YOLO] Error: models.component_yolo_model is not configured.", flush=True)
         return None, None, "models.component_yolo_model is not configured."
 
     model_path = resolve_config_path(ctx.base_dir, raw_path)
+    print(f"[YOLO] Component YOLO model path: {model_path}", flush=True)
     if not model_path.exists():
+        print(f"[YOLO] Error: Component YOLO model does not exist: {model_path}", flush=True)
         return None, model_path, f"Component YOLO model does not exist: {model_path}"
 
     resolved_device = _resolve_inference_device(device)
+    print(f"[YOLO] Component YOLO inference device: {resolved_device}", flush=True)
     if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
         try:
             import torch
             if not torch.cuda.is_available():
                 resolved_device = "cpu"
+                print(f"[YOLO] CUDA not available, falling back to CPU", flush=True)
         except Exception:
             resolved_device = "cpu"
+            print(f"[YOLO] CUDA check failed, falling back to CPU", flush=True)
 
     try:
         from ultralytics import YOLO
     except Exception as exc:
+        print(f"[YOLO] Error: Failed to import ultralytics: {exc}", flush=True)
         return None, model_path, f"Failed to import ultralytics: {exc}"
 
     try:
+        print(f"[YOLO] Loading YOLO model from: {model_path}", flush=True)
         model = YOLO(str(model_path))
+        print(f"[YOLO] Component YOLO model loaded successfully", flush=True)
         try:
             model.to(resolved_device)
+            print(f"[YOLO] Component YOLO model moved to {resolved_device}", flush=True)
         except Exception as exc:
-            print(f"[pipeline] warn: failed to move component YOLO to {resolved_device}: {exc}", flush=True)
+            print(f"[YOLO] warn: failed to move component YOLO to {resolved_device}: {exc}", flush=True)
         return model, model_path, None
     except Exception as exc:
+        print(f"[YOLO] Error: Failed to load component YOLO model: {exc}", flush=True)
         return None, model_path, f"Failed to load component YOLO model: {exc}"
 
 

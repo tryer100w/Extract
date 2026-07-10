@@ -39,7 +39,7 @@ pipeline:
   slot_max_det: 120
   enable_ocr_rule_binding: true               #whether启用ocr
   allow_real_pipeline_placeholder: true
-  component_mapping_path: "config/标准元件映射表.md"
+  component_mapping_path: "config/元件映射表.md"
 
 models:
   slot_yolo_model: "models/slot_yolo/best.pt"

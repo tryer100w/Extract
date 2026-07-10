@@ -72,7 +72,7 @@
           type="success"
           @click="runModelExtract"
           :loading="processing"
-          :disabled="!hasSaved"
+          :disabled="!hasSaved || processing"
         >
           模型提取仓位
         </el-button>
@@ -113,10 +113,13 @@ import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, roiApi, pipelineApi, pdfApi } from '@/api'
+import { useJobStore } from '@/store/jobStore'
 
 const route = useRoute()
 const router = useRouter()
 const jobId = route.params.jobId
+
+const { setJob, getJob, setAnnotations, getAnnotations } = useJobStore()
 
 const job = ref(null)
 const loading = ref(true)
@@ -169,8 +172,14 @@ const redoAnnotation = () => {
 
 const loadJob = async () => {
   try {
-    const response = await jobApi.get(jobId)
-    job.value = response.data
+    const cachedJob = getJob()
+    if (cachedJob && cachedJob.job_id === jobId) {
+      job.value = cachedJob
+    } else {
+      const response = await jobApi.get(jobId)
+      job.value = response.data
+      setJob(job.value)
+    }
     await nextTick()
     await loadPage()
     await loadSavedAnnotations()
@@ -183,6 +192,16 @@ const loadJob = async () => {
 }
 
 const loadSavedAnnotations = async () => {
+  const cachedAnnotations = getAnnotations(jobId)
+  if (cachedAnnotations) {
+    annotations.value = JSON.parse(JSON.stringify(cachedAnnotations))
+    hasSaved.value = true
+    history.value = [JSON.parse(JSON.stringify(annotations.value))]
+    historyIndex.value = 0
+    drawAllAnnotations()
+    return
+  }
+
   try {
     const response = await roiApi.list(jobId, 0)
     if (response.data && response.data.length > 0) {
@@ -195,6 +214,7 @@ const loadSavedAnnotations = async () => {
   } catch (error) {
     console.error('加载已保存标注失败', error)
   } finally {
+    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
     history.value = [JSON.parse(JSON.stringify(annotations.value))]
     historyIndex.value = 0
   }
@@ -446,6 +466,7 @@ const endDraw = (e) => {
 
   hasSaved.value = false
   saveHistory()
+  setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
   drawAllAnnotations()
   ElMessage.success(`已添加 ${currentLabel.value} 标注`)
 }
@@ -459,6 +480,7 @@ const deleteAnnotation = () => {
     selectedAnnotation.value = null
     hasSaved.value = false
     saveHistory()
+    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
     drawAllAnnotations()
     ElMessage.success('标注已删除')
   }
@@ -472,6 +494,7 @@ const deleteAnnotationByIndex = (index) => {
   selectedAnnotation.value = null
   hasSaved.value = false
   saveHistory()
+  setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
   drawAllAnnotations()
   ElMessage.success('标注已删除')
 }
@@ -485,9 +508,57 @@ const runModelExtract = async () => {
   processing.value = true
   try {
     await pipelineApi.extractSlots(jobId)
-    ElMessage.success('模型提取完成')
-    router.push(`/slot-review/${jobId}`)
+    ElMessage.info('正在提取仓位，请稍候...')
+    
+    let attempts = 0
+    const maxAttempts = 120
+    const interval = 2000
+    
+    while (attempts < maxAttempts) {
+      await new Promise(resolve => setTimeout(resolve, interval))
+      attempts++
+      
+      try {
+        const response = await jobApi.get(jobId)
+        const currentStatus = response.data.status
+        setJob(response.data)
+        
+        console.log(`[轮询] 第 ${attempts} 次，响应数据:`, JSON.stringify(response.data, null, 2))
+        console.log(`[轮询] 当前状态: ${currentStatus}`)
+        console.log(`[轮询] 目标路由: /slot-review/${jobId}`)
+        console.log(`[轮询] 状态匹配: ${currentStatus === 'waiting_slot_review'}`)
+        
+        if (currentStatus === 'waiting_slot_review') {
+          ElMessage.success('模型提取完成')
+          router.push(`/slot-review/${jobId}`)
+          return
+        } else if (currentStatus === 'failed') {
+          ElMessage.error('模型提取失败')
+          return
+        } else if (currentStatus === 'pending_slot_detection') {
+          ElMessage.warning('YOLO模型不可用，请手动标注')
+          return
+        } else if (currentStatus === 'processing_export') {
+          if (attempts === 1) {
+            ElMessage.info('正在导出标注数据...')
+          }
+        } else if (currentStatus === 'processing_slot_yolo') {
+          if (attempts === 1) {
+            ElMessage.info('正在运行YOLO模型检测...')
+          }
+        } else if (currentStatus === 'completed') {
+          ElMessage.success('处理已完成')
+          router.push(`/result/${jobId}`)
+          return
+        }
+      } catch (pollError) {
+        console.error('轮询状态失败:', pollError)
+      }
+    }
+    
+    ElMessage.error('模型提取超时，请稍后手动查看')
   } catch (error) {
+    console.error('模型提取请求失败:', error)
     ElMessage.error('模型提取失败')
   } finally {
     processing.value = false
@@ -503,6 +574,8 @@ const saveAnnotations = async () => {
   try {
     await roiApi.save(jobId, 0, annotations.value)
     hasSaved.value = true
+    const updatedJob = { ...job.value, status: 'annotating' }
+    setJob(updatedJob)
     ElMessage.success('保存成功')
   } catch (error) {
     ElMessage.error('保存失败')

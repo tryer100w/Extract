@@ -15,8 +15,8 @@
       <el-descriptions :column="2" border>
         <el-descriptions-item label="任务ID">{{ job.job_id }}</el-descriptions-item>
         <el-descriptions-item label="状态">
-          <el-tag :type="job.status === 'completed' ? 'success' : 'info'">
-            {{ job.status }}
+          <el-tag :type="getStatusTagType(job.status)">
+            {{ getStatusText(job.status) }}
           </el-tag>
         </el-descriptions-item>
         <el-descriptions-item label="工号">{{ job.employee_id }}</el-descriptions-item>
@@ -49,6 +49,7 @@ import { ref, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, downloadApi } from '@/api'
+import { getStatusText, getStatusTagType } from '@/store/jobStore'
 
 const route = useRoute()
 const router = useRouter()

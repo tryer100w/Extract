@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 from .routers import jobs, rois, health
 from .models.schemas import AppContext
 
@@ -138,6 +139,13 @@ async def startup_event():
 app.include_router(health.router)
 app.include_router(jobs.router)
 app.include_router(rois.router)
+
+frontend_dist = Path(__file__).parent.parent.parent / "frontend" / "dist"
+if frontend_dist.exists():
+    app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="static")
+    print(f"[startup] Serving static files from: {frontend_dist}", flush=True)
+else:
+    print(f"[startup] Frontend dist not found: {frontend_dist}", flush=True)
 
 @app.get("/")
 async def root():
