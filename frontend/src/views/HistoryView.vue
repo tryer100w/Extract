@@ -42,7 +42,7 @@
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="创建时间" width="180" />
-        <el-table-column label="操作" width="200" fixed="right">
+        <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
             <el-button type="primary" size="small" @click="goToAnnotate(row)">
               {{ getActionText(row.status) }}
@@ -50,10 +50,17 @@
             <el-button type="success" size="small" @click="goToResult(row)" :disabled="row.status !== 'completed'">
               结果
             </el-button>
+            <el-button type="info" size="small" @click="goToSlotReview(row)" :disabled="row.status !== 'completed'">
+              仓位审核
+            </el-button>
+            <el-button type="warning" size="small" @click="goToComponentReview(row)" :disabled="row.status !== 'completed'">
+              元件审核
+            </el-button>
           </template>
         </el-table-column>
       </el-table>
     </el-card>
+
   </div>
 </template>
 
@@ -70,6 +77,8 @@ const filters = reactive({
   employeeId: '',
   status: ''
 })
+
+
 
 const loadJobs = async () => {
   loading.value = true
@@ -130,6 +139,14 @@ const goToAnnotate = (job) => {
 
 const goToResult = (job) => {
   router.push(`/result/${job.job_id}`)
+}
+
+const goToSlotReview = (job) => {
+  router.push(`/slot-review/${job.job_id}`)
+}
+
+const goToComponentReview = (job) => {
+  router.push(`/component-review/${job.job_id}`)
 }
 
 onMounted(loadJobs)

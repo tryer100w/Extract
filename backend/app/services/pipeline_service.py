@@ -180,14 +180,12 @@ def build_mock_pipeline_contract(ctx: AppContext, job_row: Any, manifest_path: P
                         "detection_id": f"{slot_id}_det_001",
                         "bbox_2d": [32.0, 28.0, 70.0, 52.0],
                         "bbox_px": [32, 28, 70, 52],
-                        "label": "ID",
                         "score": 0.9821,
                     },
                     {
                         "detection_id": f"{slot_id}_det_002",
                         "bbox_2d": [86.0, 58.0, 154.0, 170.0],
                         "bbox_px": [86, 58, 154, 170],
-                        "label": "ACB" if slot_index % 2 else "MCCB",
                         "score": 0.9413,
                     },
                 ],
@@ -499,156 +497,220 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     total_slots = sum(len(r.get("records", [])) for r in slot_summary.get("roi_results", []))
     processed_slots = 0
     
+    slot_tasks = []
     for roi_entry in slot_summary.get("roi_results", []):
         roi_id = str(roi_entry["roi_id"])
         roi_png_path = str(roi_entry["roi_png_path"])
         roi_index = roi_entry.get("roi_index", 0)
 
-        slot_results = []
         for slot_record in roi_entry.get("records", []):
             slot_id = f"{roi_id}_slot_{slot_record['slot_index']:03d}"
             slot_crop_path = slot_record.get("slot_crop_path", "")
             
-            component_detections = []
-            
             if slot_crop_path:
                 crop_abs_path = ctx.resolve_job_root(job_row) / slot_crop_path
                 if crop_abs_path.exists():
-                    try:
-                        print(f"[MiniMax] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
-                        result = minimax_service.extract_components_from_image(crop_abs_path, component_mapping)
-                        
-                        if "error" in result:
-                            print(f"[MiniMax] Error for {slot_id}: {result['error']}", flush=True)
-                            runtime_notes.append(f"MiniMax failed for {slot_id}: {result['error']}")
+                    slot_tasks.append({
+                        "roi_id": roi_id,
+                        "roi_png_path": roi_png_path,
+                        "roi_index": roi_index,
+                        "slot_id": slot_id,
+                        "slot_record": slot_record,
+                        "crop_abs_path": crop_abs_path,
+                    })
+    
+    print(f"[MiniMax] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
+    
+    image_paths = [task["crop_abs_path"] for task in slot_tasks]
+    results = minimax_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
+    
+    roi_results_dict = {}
+    
+    for task, result in zip(slot_tasks, results):
+        roi_id = task["roi_id"]
+        roi_png_path = task["roi_png_path"]
+        roi_index = task["roi_index"]
+        slot_id = task["slot_id"]
+        slot_record = task["slot_record"]
+        
+        component_detections = []
+        
+        try:
+            print(f"[MiniMax] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
+            if "error" in result:
+                print(f"[MiniMax] Error for {slot_id}: {result['error']}", flush=True)
+                runtime_notes.append(f"MiniMax failed for {slot_id}: {result['error']}")
+            else:
+                components = result.get("components", [])
+                print(f"[MiniMax] Success for {slot_id}: detected {len(components)} components", flush=True)
+                for idx, comp in enumerate(components):
+                    id_text = comp.get("id_text", "").strip()
+                    line_name = comp.get("line_name", "").strip()
+                    specification = comp.get("specification", "").strip()
+                    line1 = comp.get("line1", "").strip()
+                    line2 = comp.get("line2", "").strip()
+                    line3 = comp.get("line3", "").strip()
+                    line4 = comp.get("line4", "").strip()
+                    matched_mapping_key = comp.get("matched_mapping_key", "").strip()
+                    top_left_corner = comp.get("top_left_corner", "").strip()
+                    top_right_corner = comp.get("top_right_corner", "").strip()
+                    review_reason = comp.get("review_reason", "").strip()
+
+                    matched_key = None
+                    best_score = 0
+                    
+                    if component_mapping and matched_mapping_key:
+                        if matched_mapping_key in component_mapping:
+                            matched_key = matched_mapping_key
+                            print(f"[Mapping Match] LLM returned matched_key='{matched_key}', using it directly", flush=True)
                         else:
-                            components = result.get("components", [])
-                            print(f"[MiniMax] Success for {slot_id}: detected {len(components)} components", flush=True)
-                            for idx, comp in enumerate(components):
-                                label = comp.get("label", "UNKNOWN").strip()
-                                id_text = comp.get("id_text", "").strip()
-                                line_name = comp.get("line_name", "").strip()
-                                specification = comp.get("specification", "").strip()
-                                line1_en = comp.get("line1_en", "").strip()
-                                line2_en = comp.get("line2_en", "").strip()
-                                line3_zh = comp.get("line3_zh", "").strip()
-                                line4_zh = comp.get("line4_zh", "").strip()
-                                top_left_corner = comp.get("top_left_corner", "").strip()
-                                top_right_corner = comp.get("top_right_corner", "").strip()
-                                review_reason = comp.get("review_reason", "").strip()
+                            normalized_llm_key = matched_mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
+                            matched_key = None
+                            for mapping_key in component_mapping:
+                                normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
+                                if normalized_llm_key == normalized_map_key:
+                                    matched_key = mapping_key
+                                    break
+                            if matched_key:
+                                print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'", flush=True)
+                            else:
+                                print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}' but not found in mapping table", flush=True)
+                    
+                    if component_mapping and not matched_key:
+                        all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
+                        all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
+                        
+                        synonym_map = {
+                            '三极': '三相',
+                            '四极': '四相',
+                            'TPN': '三相',
+                            'POLE': '相',
+                        }
+                        
+                        def normalize_text(text):
+                            result = text.strip().upper()
+                            for old, new in synonym_map.items():
+                                result = result.replace(old.upper(), new.upper())
+                            return result
+                        
+                        for mapping_key in component_mapping:
+                            normalized_key = normalize_text(mapping_key)
+                            key_words = set(normalized_key.split())
+                            
+                            score = 0
+                            matched_texts = []
+                            
+                            for text in all_texts:
+                                normalized_text = normalize_text(text)
+                                text_words = set(normalized_text.split())
+                                
+                                common_words = key_words & text_words
+                                if common_words:
+                                    score += len(common_words) * 2
+                                    matched_texts.append(text)
+                                
+                                if len(normalized_key) >= 3:
+                                    if normalized_text in normalized_key:
+                                        score += 5
+                                    if normalized_key in normalized_text:
+                                        score += 5
+                                elif normalized_text == normalized_key:
+                                    score += 10
+                                
+                                if id_text and text == id_text.upper():
+                                    score += 8
+                                
+                                if specification and text == specification.upper():
+                                    score += 6
+                            
+                            entry = component_mapping[mapping_key]
+                            for field in ['line1', 'line2', 'line3', 'line4']:
+                                field_value = entry.get(field, '').upper()
+                                if field_value:
+                                    for text in all_texts:
+                                        normalized_text = normalize_text(text)
+                                        if normalized_text in field_value or field_value in normalized_text:
+                                            score += 3
+                            
+                            if score > best_score and score >= 6:
+                                best_score = score
+                                matched_key = mapping_key
 
-                                matched_key = None
-                                if component_mapping:
-                                    all_texts = [label, id_text, line_name, specification, line1_en, line2_en, line3_zh, line4_zh]
-                                    all_texts = [t.strip() for t in all_texts if t and t.strip()]
-                                    
-                                    synonym_map = {
-                                        '三极': '三相',
-                                        '四极': '四相',
-                                        'TPN': '三相',
-                                        'POLE': '相',
-                                    }
-                                    
-                                    def normalize_text(text):
-                                        result = text
-                                        for old, new in synonym_map.items():
-                                            result = result.replace(old, new)
-                                        return result
-                                    
-                                    for mapping_key in component_mapping:
-                                        normalized_key = normalize_text(mapping_key)
-                                        matched = False
-                                        
-                                        for text in all_texts:
-                                            normalized_text = normalize_text(text)
-                                            if normalized_text in normalized_key or normalized_key in normalized_text:
-                                                matched_key = mapping_key
-                                                matched = True
-                                                break
-                                        
-                                        if matched:
-                                            break
-                                        
-                                        if not matched_key:
-                                            entry = component_mapping[mapping_key]
-                                            for field in ['line1', 'line2', 'line3', 'line4', 'note']:
-                                                field_value = entry.get(field, '')
-                                                if field_value:
-                                                    normalized_field = normalize_text(str(field_value))
-                                                    for text in all_texts:
-                                                        normalized_text = normalize_text(text)
-                                                        if normalized_text in normalized_field or normalized_field in normalized_text:
-                                                            matched_key = mapping_key
-                                                            matched = True
-                                                            break
-                                            if matched:
-                                                break
+                    if matched_key:
+                        mapping_entry = component_mapping[matched_key]
+                        map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+                        map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+                        map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+                        map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+                        print(f"[Mapping Match] Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
+                        
+                        import re
+                        current_match = re.search(r'(\d+A)', specification)
+                        if current_match:
+                            actual_current = current_match.group(1)
+                            map_line1 = re.sub(r'\d+A', actual_current, map_line1)
+                            map_line3 = re.sub(r'\d+A', actual_current, map_line3)
+                        
+                        line1 = map_line1
+                        line2 = map_line2
+                        line3 = map_line3
+                        line4 = map_line4
+                        if not review_reason:
+                            review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                    else:
+                        print(f"[Mapping Match] No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
+                        if not review_reason:
+                            review_reason = "未匹配到"
 
-                                if matched_key:
-                                    mapping_entry = component_mapping[matched_key]
-                                    map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                                    map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                                    map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                                    map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                                    print(f"[Mapping Match] Found match for '{label}' -> '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
-                                    line1_en = map_line1
-                                    line2_en = map_line2
-                                    line3_zh = map_line3
-                                    line4_zh = map_line4
-                                    if not review_reason:
-                                        review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
-                                else:
-                                    print(f"[Mapping Match] No match found for label='{label}', id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
-                                    if not review_reason:
-                                        review_reason = f"未在元件映射表中找到匹配（label：{label}，id_text：{id_text}）"
+                    if specification and not line1:
+                        line1 = specification
 
-                                if specification and not line1_en:
-                                    line1_en = specification
+                    if not top_left_corner:
+                        top_left_corner = id_text
 
-                                if not top_left_corner:
-                                    top_left_corner = id_text
+                    component_detections.append({
+                        "detection_id": f"{slot_id}_det_{idx:03d}",
+                        "bbox_2d": [0.0, 0.0, 0.0, 0.0],
+                        "bbox_px": [0, 0, 0, 0],
+                        "score": comp.get("confidence", 0.8),
+                        "id_text": id_text,
+                        "line_name": line_name,
+                        "description": comp.get("description", ""),
+                        "specification": specification,
+                        "line1": line1,
+                        "line2": line2,
+                        "line3": line3,
+                        "line4": line4,
+                        "top_left_corner": top_left_corner,
+                        "top_right_corner": top_right_corner,
+                        "review_reason": review_reason,
+                    })
+        except Exception as exc:
+            print(f"[MiniMax] Exception for {slot_id}: {exc}", flush=True)
+            runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
+        
+        processed_slots += 1
 
-                                component_detections.append({
-                                    "detection_id": f"{slot_id}_det_{idx:03d}",
-                                    "bbox_2d": [0.0, 0.0, 0.0, 0.0],
-                                    "bbox_px": [0, 0, 0, 0],
-                                    "label": label,
-                                    "score": comp.get("confidence", 0.8),
-                                    "id_text": id_text,
-                                    "line_name": line_name,
-                                    "description": comp.get("description", ""),
-                                    "specification": specification,
-                                    "line1_en": line1_en,
-                                    "line2_en": line2_en,
-                                    "line3_zh": line3_zh,
-                                    "line4_zh": line4_zh,
-                                    "top_left_corner": top_left_corner,
-                                    "top_right_corner": top_right_corner,
-                                    "review_reason": review_reason,
-                                })
-                    except Exception as exc:
-                        print(f"[MiniMax] Exception for {slot_id}: {exc}", flush=True)
-                        runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
-                else:
-                    print(f"[MiniMax] Crop path not found: {crop_abs_path}", flush=True)
-            processed_slots += 1
-
-            slot_results.append({
-                "slot_id": slot_id,
-                "slot_index": slot_record["slot_index"],
-                "component_count": len(component_detections),
-                "detections": component_detections,
-            })
-
-        roi_results.append({
-            "roi_id": roi_id,
-            "page_index": roi_entry.get("page_index", 0),
-            "page_number": roi_entry.get("page_number", 1),
-            "roi_index": roi_entry.get("roi_index", 0),
-            "roi_png_path": roi_png_path,
-            "slot_results": slot_results,
+        if roi_id not in roi_results_dict:
+            roi_results_dict[roi_id] = {
+                "roi_id": roi_id,
+                "page_index": task.get("page_index", 0),
+                "page_number": task.get("page_number", 1),
+                "roi_index": roi_index,
+                "roi_png_path": roi_png_path,
+                "slot_results": [],
+            }
+        
+        roi_results_dict[roi_id]["slot_results"].append({
+            "slot_id": slot_id,
+            "slot_index": slot_record["slot_index"],
+            "component_count": len(component_detections),
+            "detections": component_detections,
         })
 
+    roi_results = list(roi_results_dict.values())
+    
+    for roi_result in roi_results:
         partial_result = {
             "schema_version": PIPELINE_SCHEMA_VERSION,
             "artifact_type": "component_summary",
@@ -666,7 +728,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "is_complete": False,
         }
         write_json(component_summary_path, partial_result)
-        print(f"[MiniMax] Saved partial results for ROI {roi_index}", flush=True)
+        print(f"[MiniMax] Saved partial results for ROI {roi_result['roi_index']}", flush=True)
 
     total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
 
@@ -791,17 +853,32 @@ def run_real_ocr_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, sl
 def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict, component_summary: dict) -> None:
     """Generate Excel from pipeline results using MiniMax M3 component extraction data.
     
-    Excel field mapping based on user requirements:
-    - sequence_number: 仓位编号（id_text）
-    - line1: 英文名第一行（电流+极数+功能+设备类型）
-    - line2: 英文名第二行（设备对象，FOR/FROM等）
-    - line3: 中文名第一行（中文名前缀）
-    - line4: 中文名第二行（中文设备对象）
-    - top_left_corner: 左上角仓号标识
-    - top_right_corner: 右上角线路名
-    - review_reason: 审核原因
+    Note: This function now prioritizes reading corrected_component_summary.json if it exists,
+    so that user-edited changes are reflected in the exported Excel.
     """
-    from ..core.utils import write_simple_xlsx, write_json
+    from ..core.utils import write_simple_xlsx, write_json, read_json
+
+    component_yolo_dir = ctx.artifact_dir(job_row, "component_yolo")
+    corrected_path = component_yolo_dir / "corrected_component_summary.json"
+    
+    if corrected_path.exists():
+        print(f"[Excel] Using corrected component summary: {corrected_path}", flush=True)
+        try:
+            component_summary = read_json(corrected_path)
+        except Exception as exc:
+            print(f"[Excel] Failed to read corrected component summary: {exc}", flush=True)
+    
+    """
+    Excel field mapping based on user requirements:
+    - sequence_number: slot number (id_text)
+    - line1: English name line 1
+    - line2: English name line 2
+    - line3: Chinese name line 1
+    - line4: Chinese name line 2
+    - top_left_corner: top-left corner slot number
+    - top_right_corner: top-right corner line name
+    - review_reason: review reason
+    """
 
     excel_dir = ctx.artifact_dir(job_row, "excel")
     excel_path = excel_dir / ctx.config["pipeline"]["excel_filename"]
@@ -813,10 +890,10 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     for roi_entry in component_summary.get("roi_results", []):
         for slot_result in roi_entry.get("slot_results", []):
             for detection in slot_result.get("detections", []):
-                line1_en = detection.get("line1_en", "").strip()
-                line2_en = detection.get("line2_en", "").strip()
-                line3_zh = detection.get("line3_zh", "").strip()
-                line4_zh = detection.get("line4_zh", "").strip()
+                line1 = detection.get("line1", "").strip()
+                line2 = detection.get("line2", "").strip()
+                line3 = detection.get("line3", "").strip()
+                line4 = detection.get("line4", "").strip()
                 top_left_corner = detection.get("top_left_corner", "").strip()
                 top_right_corner = detection.get("top_right_corner", "").strip()
                 review_reason = detection.get("review_reason", "").strip()
@@ -826,10 +903,10 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
 
                 excel_rows.append({
                     "sequence_number": sequence_counter,
-                    "line1": line1_en,
-                    "line2": line2_en,
-                    "line3": line3_zh,
-                    "line4": line4_zh,
+                    "line1": line1,
+                    "line2": line2,
+                    "line3": line3,
+                    "line4": line4,
                     "top_left_corner": top_left_corner,
                     "top_right_corner": top_right_corner,
                     "review_reason": review_reason,
@@ -1128,10 +1205,10 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
                 if bbox_px[2] <= bbox_px[0] or bbox_px[3] <= bbox_px[1]:
                     continue
                 detections.append({
-                    "label": str(names.get(cls_idx, cls_idx)),
                     "score": score,
                     "bbox_px": bbox_px,
                     "class_index": cls_idx,
+                    "label": str(names.get(cls_idx, cls_idx)),
                 })
 
             candidate_count_raw = len(detections)

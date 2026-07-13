@@ -44,7 +44,13 @@ export const reviewApi = {
   
   getComponentReview: (jobId) => api.get(`/jobs/${jobId}/component-review`),
   
-  saveComponentReview: (jobId, data) => api.post(`/jobs/${jobId}/component-review`, data)
+  saveComponentReview: (jobId, data) => api.post(`/jobs/${jobId}/component-review`, data),
+  
+  getSlotResult: (jobId) => api.get(`/jobs/${jobId}/slot-result`),
+  
+  getComponentResult: (jobId) => api.get(`/jobs/${jobId}/component-result`),
+  
+  detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data)
 }
 
 // Pipeline

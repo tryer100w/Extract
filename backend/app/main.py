@@ -6,7 +6,15 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 try:
     from dotenv import load_dotenv
-    load_dotenv()
+    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    env_path = os.path.join(base_dir, ".env")
+    print(f"[startup] Looking for .env at: {env_path}", flush=True)
+    if os.path.exists(env_path):
+        load_dotenv(dotenv_path=env_path)
+        print(f"[startup] Loaded .env from: {env_path}", flush=True)
+    else:
+        load_dotenv()
+        print(f"[startup] Loaded .env from current directory", flush=True)
 except ImportError:
     pass
 

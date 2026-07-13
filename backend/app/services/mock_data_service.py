@@ -1070,7 +1070,6 @@ def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
                     "detection_id": det.detection_id,
                     "bbox_2d": [float(v) for v in det.bbox_px],
                     "bbox_px": list(det.bbox_px),
-                    "label": det.label,
                     "score": det.score,
                 })
 

@@ -91,3 +91,4 @@ test_*.pdf
 
 # Restart scripts
 restart_services.bat
+restart_services.ps1

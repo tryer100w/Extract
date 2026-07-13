@@ -8,7 +8,7 @@ app:
   job_poll_interval_ms: 1800
 
 storage:
-  root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/backend/data/runtime_data"
+  root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/data/runtime_data"
   database_path: "C:/Users/sesa849613/ui_extract_roi_data/ui_extract_roi.db"
   job_prefix: "job"
   source_pdf_name: "source.pdf"

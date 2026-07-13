@@ -29,65 +29,35 @@
         </template>
       </el-result>
 
-      <div v-for="roi in componentData.rois" :key="roi.roi_id" class="roi-section">
-          <h3>ROI区域 {{ roi.roi_index }} - {{ roi.slots.length }} 个仓位 / {{ getComponentCount(roi) }} 个元件</h3>
-          <div class="preview-scroll">
-            <div class="stage" :style="getStageStyle(roi)">
-              <div class="rotation-wrapper" :style="getRotationWrapperStyle(roi.roi_index)">
-                <img
-                  :src="roi.image_url"
-                  class="roi-image"
-                  :ref="el => setImageRef(el, roi.roi_index)"
-                  @load="onImageLoad(roi.roi_index)" />
-                <div class="overlay">
-                  <div
-                    v-for="slot in roi.slots"
-                    :key="slot.slot_id"
-                    class="slot-box"
-                    :style="getSlotStyle(slot, roi.roi_index)">
-                    <span class="slot-tag">{{ slot.slot_index }}</span>
-                  </div>
-                  <div
-                    v-for="slot in roi.slots"
-                    :key="'comp-' + slot.slot_id">
-                    <div
-                      v-for="(comp, idx) in slot.components"
-                      :key="idx"
-                      class="component-box"
-                      :style="getComponentStyle(comp, roi.roi_index)">
-                      <span class="component-label" :style="{ background: getComponentColor(comp.label) }">
-                        {{ comp.label }}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
+      <div v-for="(roi, roiIndex) in componentData.rois" :key="roi.roi_id" class="details-section">
+        <h3>ROI区域 {{ roi.roi_index }}</h3>
+        <div v-for="(slot, slotIndex) in roi.slots" :key="slot.slot_id" class="slot-detail">
+          <div class="slot-header">
+            <span class="slot-title">仓位 #{{ slot.slot_index }}</span>
+            <div class="slot-actions">
+              <span class="slot-count">{{ slot.components?.length || 0 }} 个元件</span>
+              <el-button type="primary" size="small" icon="Plus" @click="addComponent(roiIndex, slotIndex)">添加元件</el-button>
+              <el-button type="success" size="small" icon="Search" @click="detectSlot(roi.roi_index, slot.slot_index)" :loading="detectingSlots[`${roi.roi_index}-${slot.slot_index}`]">检测元件</el-button>
             </div>
           </div>
-        </div>
 
-        <div v-for="(roi, roiIndex) in componentData.rois" :key="roi.roi_id" class="details-section">
-          <h3>ROI区域 {{ roi.roi_index }}</h3>
-          <div v-for="(slot, slotIndex) in roi.slots" :key="slot.slot_id" class="slot-detail">
-            <div class="slot-header">
-              <span class="slot-title">仓位 #{{ slot.slot_index }}</span>
-              <div class="slot-actions">
-                <span class="slot-count">{{ slot.components?.length || 0 }} 个元件</span>
-                <el-button type="primary" size="small" icon="Plus" @click="addComponent(roiIndex, slotIndex)">添加元件</el-button>
+          <div class="slot-content">
+            <div v-if="slot.slot_image_url" class="slot-image-container">
+              <div class="slot-image-wrapper">
+                <img
+                  :src="slot.slot_image_url"
+                  class="slot-image"
+                  :style="slotImageStyles[`${roiIndex}-${slotIndex}`]"
+                  @load="onSlotImageLoad($event, roiIndex, slotIndex)" />
               </div>
             </div>
+
             <el-table v-if="slot.components && slot.components.length > 0" :data="getSlotComponents(slot)" border style="width: 100%" max-height="300">
-              <el-table-column prop="label" label="元件类型" width="120">
-                <template #default="scope">
-                  <span :style="{ background: getComponentColor(scope.row.label), padding: '2px 8px', borderRadius: '4px', color: '#fff', fontSize: '12px' }">
-                    {{ scope.row.label }}
-                  </span>
-                </template>
-              </el-table-column>
-              <el-table-column prop="line1_en" label="line1" min-width="120" />
-              <el-table-column prop="line2_en" label="line2" min-width="120" />
-              <el-table-column prop="line3_zh" label="line3" min-width="120" />
-              <el-table-column prop="line4_zh" label="line4" min-width="120" />
+              <el-table-column prop="specification" label="文字检测结果" min-width="140" />
+              <el-table-column prop="line1" label="line1" min-width="120" />
+              <el-table-column prop="line2" label="line2" min-width="120" />
+              <el-table-column prop="line3" label="line3" min-width="120" />
+              <el-table-column prop="line4" label="line4" min-width="120" />
               <el-table-column prop="top_left_corner" label="仓号" width="80" />
               <el-table-column prop="top_right_corner" label="右上角" width="80" />
               <el-table-column prop="review_reason" label="审核备注" min-width="200" />
@@ -101,65 +71,32 @@
             <div v-else class="empty-slot">
               <el-empty description="该仓位未识别到元件" />
               <el-button type="primary" size="small" style="margin-top: 16px" @click="addComponent(roiIndex, slotIndex)">添加元件</el-button>
+              <el-button type="success" size="small" style="margin-top: 16px; margin-left: 8px" @click="detectSlot(roi.roi_index, slot.slot_index)" :loading="detectingSlots[`${roi.roi_index}-${slot.slot_index}`]">检测元件</el-button>
             </div>
           </div>
         </div>
+      </div>
 
-        <div class="actions">
-          <el-button type="primary" @click="goBack">返回仓位审核</el-button>
-          <el-button type="success" @click="confirmAndExport" :disabled="isProcessing">确认并导出</el-button>
-          <el-button type="warning" @click="skipToResult" :disabled="isProcessing">跳过并查看结果</el-button>
-        </div>
+      <div class="actions">
+        <el-button type="primary" @click="goBack">返回仓位审核</el-button>
+        <el-button type="success" @click="confirmAndExport" :disabled="isProcessing">确认并导出</el-button>
+        <el-button type="warning" @click="skipToResult" :disabled="isProcessing">跳过并查看结果</el-button>
+      </div>
     </el-card>
 
     <el-dialog title="编辑元件信息" v-model="showEditForm" width="600px">
       <el-form :model="editComponentForm" label-width="100px">
-        <el-form-item label="元件类型">
-          <el-select v-model="editComponentForm.label" placeholder="请选择元件类型">
-            <el-option label="ACB" value="ACB" />
-            <el-option label="MCCB" value="MCCB" />
-            <el-option label="DPR" value="DPR" />
-            <el-option label="TPN" value="TPN" />
-            <el-option label="KWH" value="KWH" />
-            <el-option label="CVM" value="CVM" />
-            <el-option label="DMM" value="DMM" />
-            <el-option label="MPA" value="MPA" />
-            <el-option label="SPACE" value="SPACE" />
-            <el-option label="DUMMY" value="DUMMY" />
-            <el-option label="L1_B" value="L1_B" />
-            <el-option label="L2_B" value="L2_B" />
-            <el-option label="L3_B" value="L3_B" />
-            <el-option label="L1_A" value="L1_A" />
-            <el-option label="L2_A" value="L2_A" />
-            <el-option label="L3_A" value="L3_A" />
-            <el-option label="1_ON" value="1_ON" />
-            <el-option label="2_OFF" value="2_OFF" />
-            <el-option label="3_TRIP" value="3_TRIP" />
-            <el-option label="4_RESET" value="4_RESET" />
-            <el-option label="L_T" value="L_T" />
-            <el-option label="H" value="H" />
-            <el-option label="T" value="T" />
-            <el-option label="CABLE_COMPARTMENT" value="CABLE_COMPARTMENT" />
-            <el-option label="BUSDUCT_COMPARTMENT" value="BUSDUCT_COMPARTMENT" />
-            <el-option label="CONTROL_COMPARTMENT" value="CONTROL_COMPARTMENT" />
-            <el-option label="CDG11" value="CDG11" />
-            <el-option label="CDG31" value="CDG31" />
-            <el-option label="C_T" value="C_T" />
-            <el-option label="30V_DC" value="30V_DC" />
-            <el-option label="其他" value="OTHER" />
-          </el-select>
+        <el-form-item label="line1 (工牌第一行)">
+          <el-input v-model="editComponentForm.line1" placeholder="工牌第一行文字" />
         </el-form-item>
-        <el-form-item label="line1 (英文名第一行)">
-          <el-input v-model="editComponentForm.line1_en" placeholder="电流+极数+功能+设备类型" />
+        <el-form-item label="line2 (工牌第二行)">
+          <el-input v-model="editComponentForm.line2" placeholder="工牌第二行文字" />
         </el-form-item>
-        <el-form-item label="line2 (英文名第二行)">
-          <el-input v-model="editComponentForm.line2_en" placeholder="设备对象，FOR/FROM等" />
+        <el-form-item label="line3 (工牌第三行)">
+          <el-input v-model="editComponentForm.line3" placeholder="工牌第三行文字" />
         </el-form-item>
-        <el-form-item label="line3 (中文名第一行)">
-          <el-input v-model="editComponentForm.line3_zh" placeholder="中文名前缀" />
-        </el-form-item>
-        <el-form-item label="line4 (中文名第二行)">
-          <el-input v-model="editComponentForm.line4_zh" placeholder="中文设备对象" />
+        <el-form-item label="line4 (工牌第四行)">
+          <el-input v-model="editComponentForm.line4" placeholder="工牌第四行文字" />
         </el-form-item>
         <el-form-item label="仓号">
           <el-input v-model="editComponentForm.top_left_corner" placeholder="如 #1H" />
@@ -197,18 +134,16 @@ const componentData = ref({ rois: [] })
 const isProcessing = ref(true)
 let pollTimer = null
 
-const imageRefs = ref([])
-const scaleValues = ref([])
-const naturalWidths = ref([])
-const naturalHeights = ref([])
+
+
+const detectingSlots = reactive({})
 
 const showEditForm = ref(false)
 const editComponentForm = reactive({
-  label: '',
-  line1_en: '',
-  line2_en: '',
-  line3_zh: '',
-  line4_zh: '',
+  line1: '',
+  line2: '',
+  line3: '',
+  line4: '',
   top_left_corner: '',
   top_right_corner: '',
   review_reason: '',
@@ -220,6 +155,21 @@ const editingCompIndex = ref(-1)
 
 const MIN_SCALE = 0.1
 const MAX_SCALE = 3
+
+const slotImageStyles = reactive({})
+
+const onSlotImageLoad = (event, roiIndex, slotIndex) => {
+  const img = event.target
+  const containerWidth = 200
+  const containerHeight = 200
+  
+  const scale = Math.min(containerWidth / img.naturalHeight, containerHeight / img.naturalWidth, 1)
+  
+  slotImageStyles[`${roiIndex}-${slotIndex}`] = {
+    width: `${img.naturalWidth * scale}px`,
+    height: `${img.naturalHeight * scale}px`,
+  }
+}
 
 const canConfirm = computed(() => {
   return !isProcessing.value && componentData.value.rois.length > 0
@@ -237,18 +187,13 @@ const processingDesc = computed(() => {
   return '处理结果将实时更新，请稍候...'
 })
 
-const extraActions = ref([
-  { key: 'refresh', label: '刷新数据', type: 'primary', action: 'refresh' },
-  { key: 'back', label: '返回仓位审核', type: '', action: 'back' }
-])
-
 const getSlotComponents = (slot) => {
   return (slot.components || []).map(comp => ({
-    label: comp.label || '',
-    line1_en: comp.line1_en || '',
-    line2_en: comp.line2_en || '',
-    line3_zh: comp.line3_zh || '',
-    line4_zh: comp.line4_zh || '',
+    specification: comp.specification || '',
+    line1: comp.line1 || '',
+    line2: comp.line2 || '',
+    line3: comp.line3 || '',
+    line4: comp.line4 || '',
     top_left_corner: comp.top_left_corner || '',
     top_right_corner: comp.top_right_corner || '',
     review_reason: comp.review_reason || '',
@@ -269,153 +214,17 @@ const getCurrentStatusText = () => {
   return getStatusText(job.value?.status)
 }
 
-const getComponentColor = (label) => {
-  const colors = {
-    'TPN': '#409eff',
-    'DPR': '#67c23a',
-    'ACB': '#e6a23c',
-    'MCCB': '#f56c6c',
-    'Components': '#909399',
-    '2_OFF': '#c0c4cc',
-    'KWH': '#9b59b6',
-    'CVM': '#1abc9c',
-    'DMM': '#3498db',
-    'MPA': '#e74c3c',
-    'SPACE': '#95a5a6',
-    'DUMMY': '#bdc3c7',
-    'L1_B': '#16a085',
-    'L2_B': '#27ae60',
-    'L3_B': '#2ecc71',
-    'L1_A': '#f39c12',
-    'L2_A': '#d35400',
-    'L3_A': '#e67e22',
-    '1_ON': '#34495e',
-    '3_TRIP': '#c0392b',
-    '4_RESET': '#17a2b8',
-    'L_T': '#8e44ad',
-    'H': '#00b894',
-    'T': '#fdcb6e',
-    'CABLE_COMPARTMENT': '#0984e3',
-    'BUSDUCT_COMPARTMENT': '#6c5ce7',
-    'CONTROL_COMPARTMENT': '#a29bfe',
-    'CDG11': '#fd79a8',
-    'CDG31': '#fab1a0',
-    'C_T': '#ffeaa7',
-    '30V_DC': '#dfe6e9',
-  }
-  return colors[label] || '#909399'
-}
 
-const setImageRef = (el, index) => {
-  imageRefs.value[index] = el
-}
-
-const clamp = (value, min, max) => {
-  return Math.max(min, Math.min(max, value))
-}
-
-const getStageStyle = (roi) => {
-  const naturalWidth = naturalWidths.value[roi.roi_index] || 0
-  const naturalHeight = naturalHeights.value[roi.roi_index] || 0
-  const scale = scaleValues.value[roi.roi_index] || 1
-  if (!naturalWidth || !naturalHeight) {
-    return {
-      width: '800px',
-      height: '600px',
-      minHeight: '400px',
-    }
-  }
-  const width = Math.round(naturalHeight * scale)
-  const height = Math.round(naturalWidth * scale)
-  return {
-    width: `${width}px`,
-    height: `${height}px`,
-  }
-}
-
-const getRotationWrapperStyle = (roiIndex) => {
-  const naturalWidth = naturalWidths.value[roiIndex] || 0
-  const naturalHeight = naturalHeights.value[roiIndex] || 0
-  const scale = scaleValues.value[roiIndex] || 1
-  if (!naturalWidth || !naturalHeight) {
-    return {
-      width: '600px',
-      height: '800px',
-      transform: 'rotate(-90deg)',
-      transformOrigin: 'top left',
-      marginTop: '600px',
-      position: 'absolute',
-      top: 0,
-      left: 0,
-    }
-  }
-  return {
-    width: `${naturalWidth * scale}px`,
-    height: `${naturalHeight * scale}px`,
-    transform: 'rotate(-90deg)',
-    transformOrigin: 'top left',
-    marginTop: `${naturalWidth * scale}px`,
-    position: 'absolute',
-    top: 0,
-    left: 0,
-  }
-}
-
-const getSlotStyle = (slot, roiIndex) => {
-  const scale = scaleValues.value[roiIndex] || 1
-  const [x0, y0, x1, y1] = slot.bbox_px || [0, 0, 0, 0]
-  
-  return {
-    left: `${x0 * scale}px`,
-    top: `${y0 * scale}px`,
-    width: `${Math.max(1, (x1 - x0) * scale)}px`,
-    height: `${Math.max(1, (y1 - y0) * scale)}px`,
-  }
-}
-
-const getComponentStyle = (comp, roiIndex) => {
-  const scale = scaleValues.value[roiIndex] || 1
-  const [x0, y0, x1, y1] = comp.bbox_px || [0, 0, 0, 0]
-  
-  return {
-    left: `${x0 * scale}px`,
-    top: `${y0 * scale}px`,
-    width: `${Math.max(1, (x1 - x0) * scale)}px`,
-    height: `${Math.max(1, (y1 - y0) * scale)}px`,
-  }
-}
-
-const onImageLoad = (roiIndex) => {
-  nextTick(() => {
-    const image = imageRefs.value[roiIndex]
-    if (!image) return
-    
-    naturalWidths.value[roiIndex] = image.naturalWidth
-    naturalHeights.value[roiIndex] = image.naturalHeight
-    
-    const container = document.querySelector('.preview-scroll')
-    if (container) {
-      const availableWidth = Math.max(120, container.getBoundingClientRect().width - 24)
-      const scale = clamp(availableWidth / image.naturalHeight, MIN_SCALE, MAX_SCALE)
-      scaleValues.value[roiIndex] = scale
-    }
-  })
-}
-
-const getComponentCount = (roi) => {
-  return roi.slots.reduce((sum, slot) => sum + (slot.components?.length || 0), 0)
-}
 
 const addComponent = (roiIndex, slotIndex) => {
   editingRoiIndex.value = roiIndex
   editingSlotIndex.value = slotIndex
   editingCompIndex.value = -1
   
-  editComponentForm.label = ''
-  editComponentForm.line1_en = ''
-  editComponentForm.line2_en = ''
-  editComponentForm.line3_zh = ''
-  editComponentForm.line4_zh = ''
+  editComponentForm.line1 = ''
+  editComponentForm.line2 = ''
+  editComponentForm.line3 = ''
+  editComponentForm.line4 = ''
   editComponentForm.top_left_corner = ''
   editComponentForm.top_right_corner = ''
   editComponentForm.review_reason = ''
@@ -432,11 +241,10 @@ const editComponent = (roiIndex, slotIndex, compIndex) => {
   editingSlotIndex.value = slotIndex
   editingCompIndex.value = compIndex
   
-  editComponentForm.label = comp.label || ''
-  editComponentForm.line1_en = comp.line1_en || ''
-  editComponentForm.line2_en = comp.line2_en || ''
-  editComponentForm.line3_zh = comp.line3_zh || ''
-  editComponentForm.line4_zh = comp.line4_zh || ''
+  editComponentForm.line1 = comp.line1 || ''
+  editComponentForm.line2 = comp.line2 || ''
+  editComponentForm.line3 = comp.line3 || ''
+  editComponentForm.line4 = comp.line4 || ''
   editComponentForm.top_left_corner = comp.top_left_corner || ''
   editComponentForm.top_right_corner = comp.top_right_corner || ''
   editComponentForm.review_reason = comp.review_reason || ''
@@ -456,22 +264,20 @@ const saveComponentEdit = () => {
   
   if (editingCompIndex.value >= 0) {
     const comp = slot.components[editingCompIndex.value]
-    comp.label = editComponentForm.label
-    comp.line1_en = editComponentForm.line1_en
-    comp.line2_en = editComponentForm.line2_en
-    comp.line3_zh = editComponentForm.line3_zh
-    comp.line4_zh = editComponentForm.line4_zh
+    comp.line1 = editComponentForm.line1
+    comp.line2 = editComponentForm.line2
+    comp.line3 = editComponentForm.line3
+    comp.line4 = editComponentForm.line4
     comp.top_left_corner = editComponentForm.top_left_corner
     comp.top_right_corner = editComponentForm.top_right_corner
     comp.review_reason = editComponentForm.review_reason
     ElMessage.success('元件信息已更新')
   } else {
     const newComp = {
-      label: editComponentForm.label,
-      line1_en: editComponentForm.line1_en,
-      line2_en: editComponentForm.line2_en,
-      line3_zh: editComponentForm.line3_zh,
-      line4_zh: editComponentForm.line4_zh,
+      line1: editComponentForm.line1,
+      line2: editComponentForm.line2,
+      line3: editComponentForm.line3,
+      line4: editComponentForm.line4,
       top_left_corner: editComponentForm.top_left_corner,
       top_right_corner: editComponentForm.top_right_corner,
       review_reason: editComponentForm.review_reason,
@@ -485,6 +291,40 @@ const saveComponentEdit = () => {
   
   setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
   showEditForm.value = false
+}
+
+const detectSlot = async (roiIndex, slotIndex) => {
+  const key = `${roiIndex}-${slotIndex}`
+  if (detectingSlots[key]) return
+  
+  detectingSlots[key] = true
+  
+  try {
+    const response = await reviewApi.detectSlot(jobId, {
+      roi_index: roiIndex,
+      slot_index: slotIndex,
+    })
+    
+    if (response.data.error) {
+      ElMessage.error(`检测失败：${response.data.error}`)
+      return
+    }
+    
+    const components = response.data.components || []
+    if (components.length === 0) {
+      ElMessage.info('未检测到元件')
+      return
+    }
+    
+    componentData.value.rois[roiIndex].slots[slotIndex].components = components
+    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+    ElMessage.success(`成功检测到 ${components.length} 个元件`)
+  } catch (error) {
+    console.error('检测元件失败', error)
+    ElMessage.error('检测元件失败')
+  } finally {
+    detectingSlots[key] = false
+  }
 }
 
 const loadJob = async () => {
@@ -614,93 +454,6 @@ onUnmounted(() => {
   margin-left: 16px;
 }
 
-.roi-section {
-  margin-bottom: 32px;
-}
-
-.roi-section h3 {
-  margin: 0 0 16px 0;
-  font-size: 16px;
-  color: #303133;
-}
-
-.preview-scroll {
-  overflow: auto;
-  max-height: 700px;
-  border: 1px solid #dcdfe6;
-  border-radius: 8px;
-  background: #fff;
-}
-
-.stage {
-  position: relative;
-}
-
-.roi-image {
-  display: block;
-  width: 100%;
-  height: 100%;
-}
-
-.rotation-wrapper {
-  overflow: hidden;
-}
-
-.overlay {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-}
-
-.slot-box {
-  position: absolute;
-  border: 3px solid #409eff;
-  background: rgba(64, 158, 255, 0.08);
-  box-shadow:
-    0 0 0 1px #fff,
-    0 0 0 4px rgba(64, 158, 255, 0.36);
-  pointer-events: none;
-}
-
-.component-box {
-  position: absolute;
-  border: 2px dashed #e6a23c;
-  background: rgba(230, 162, 60, 0.1);
-  pointer-events: none;
-}
-
-.slot-tag {
-  position: absolute;
-  top: 4px;
-  left: 4px;
-  min-width: 24px;
-  min-height: 24px;
-  padding: 0 7px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border: 2px solid #fff;
-  background: #409eff;
-  color: #fff;
-  font-size: 13px;
-  font-weight: 800;
-  line-height: 1;
-  box-shadow: 0 1px 5px rgba(31, 28, 24, 0.42);
-}
-
-.component-label {
-  position: absolute;
-  top: -20px;
-  left: 0;
-  color: #fff;
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 2px;
-  font-weight: 600;
-}
-
 .details-section {
   margin-bottom: 32px;
 }
@@ -742,6 +495,40 @@ onUnmounted(() => {
 .slot-count {
   font-size: 12px;
   color: #909399;
+}
+
+.slot-content {
+  padding: 16px;
+}
+
+.slot-image-container {
+  float: right;
+  margin-left: 16px;
+  margin-bottom: 16px;
+  width: 200px;
+  height: 200px;
+  overflow: hidden;
+  border: 1px solid #e4e7ed;
+  border-radius: 4px;
+  background: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.slot-image-wrapper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+}
+
+.slot-image {
+  display: block;
+  object-fit: contain;
+  transform: rotate(-90deg);
+  transform-origin: center center;
 }
 
 .empty-slot {
