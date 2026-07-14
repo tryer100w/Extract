@@ -8,9 +8,8 @@
 
 - **后端**：FastAPI (Python 3.10+) + PostgreSQL
 - **前端**：Vue 3 + Vite + Element Plus + Pinia
-- **AI 模型**：YOLOv8 (仓位/元件检测) + MiniMax M3 API (元件识别)
+- **AI 模型**：YOLOv8 (仓位/元件检测) + Doubao Seed 2.0 Mini API (元件识别)
 - **PDF 处理**：PyMuPDF
-- **部署**：Docker + Nginx
 
 ---
 
@@ -35,7 +34,7 @@
 │                 业务逻辑层 (Services)                    │
 │  pipeline_service.py (管道处理)                          │
 │  roi_service.py (ROI 业务逻辑)                           │
-│  minimax_api_service.py (MiniMax API调用)                │
+│  doubao_api_service.py (Doubao API调用)                  │
 │  mock_data_service.py (模拟数据)                         │
 └──────────────────────┬──────────────────────────────────┘
                        │
@@ -87,9 +86,9 @@ ui-extract-roi-3/
 │   │   │   ├── rois.py               # ROI 相关 API（预览、保存、审核）
 │   │   │   └── health.py             # 健康检查 API
 │   │   ├── services/                 # 业务逻辑层
-│   │   │   ├── pipeline_service.py   # 管道处理逻辑（YOLO + MiniMax）
+│   │   │   ├── pipeline_service.py   # 管道处理逻辑（YOLO + Doubao）
 │   │   │   ├── roi_service.py        # ROI 业务逻辑（渲染、保存）
-│   │   │   ├── minimax_api_service.py # MiniMax API 封装
+│   │   │   ├── doubao_api_service.py # Doubao API 封装
 │   │   │   └── mock_data_service.py  # Mock 数据服务
 │   │   └── repositories/             # 数据访问层
 │   │       ├── job_repository.py     # 任务数据 CRUD
@@ -130,9 +129,7 @@ ui-extract-roi-3/
 ├── config/                           # 配置文件
 │   ├── config.yaml                   # 主配置文件（real 版本）
 │   ├── config.mock.yaml              # Mock 模式配置（测试用）
-│   ├── 元件映射表.md                  # 元件名称映射规则（71条）
-│   ├── 电子元件映射表.md              # 电子元件映射表
-│   └── 电气元件映射表.md              # 电气元件映射表
+│   └── 元件映射表.md                  # 元件名称映射规则（71条）
 │
 ├── data/                             # 运行时数据（git忽略）
 │   └── runtime_data/                 # 运行时数据目录
@@ -151,8 +148,7 @@ ui-extract-roi-3/
 ├── .gitignore                        # Git 忽略规则
 ├── README.md                         # 项目说明
 ├── PROJECT_STRUCTURE.md              # 项目结构说明
-├── DEPLOYMENT.md                     # 部署说明
-└── requirements.txt                  # 全局 Python 依赖（已迁移至 backend/requirements.txt）
+└── DEPLOYMENT.md                     # 部署说明
 ```
 
 ---
@@ -179,11 +175,11 @@ ui-extract-roi-3/
 
 #### 业务逻辑层 (Services)
 - **职责**：实现核心业务逻辑，协调数据访问和外部服务
-- **文件**：`pipeline_service.py`, `roi_service.py`, `minimax_api_service.py`, `mock_data_service.py`
+- **文件**：`pipeline_service.py`, `roi_service.py`, `doubao_api_service.py`, `mock_data_service.py`
 - **核心流程**：
   1. **ROI 导出**：从数据库读取 ROI，裁剪 PDF 生成图片
   2. **仓位检测**：YOLO 模型识别 ROI 中的仓位编号
-  3. **元件检测**：调用 MiniMax M3 API 识别元件信息
+  3. **元件检测**：调用 Doubao Seed 2.0 Mini API 识别元件信息
   4. **规则绑定**：将识别结果与标准元件映射表匹配
   5. **Excel 导出**：生成结构化数据表格
 
@@ -285,8 +281,8 @@ CREATE TABLE cabinet_extra.rois (
 └──────────────────┬──────────────────────┘
                    ↓
 ┌─────────────────────────────────────────┐
-│ 4. 元件识别 (MiniMax API)               │
-│    - 调用 MiniMax M3 API                │
+│ 4. 元件识别 (Doubao API)                │
+│    - 调用 Doubao Seed 2.0 Mini API      │
 │    - 通过代理服务器访问外部 API          │
 │    - 输出：元件信息列表                 │
 └──────────────────┬──────────────────────┘
@@ -371,7 +367,7 @@ HistoryView (历史记录)
   - 确认或重新检测
 
 #### ComponentReviewView.vue
-- **功能**：审核 MiniMax API 识别的元件结果
+- **功能**：审核 Doubao API 识别的元件结果
 - **操作**：
   - 查看每个仓位的元件识别结果
   - 手动修正错误识别
@@ -425,7 +421,7 @@ app:
   export_dpi: 450                 # ROI 导出分辨率
 
 storage:
-  root_dir: "backend/data/runtime_data"  # 运行时数据根目录
+  root_dir: "data/runtime_data"   # 运行时数据根目录
 
 pipeline:
   slot_confidence: 0.25           # 仓位检测置信度阈值
@@ -435,12 +431,10 @@ models:
   slot_yolo_model: "models/slot_yolo/best.pt"
   component_yolo_model: "models/component_yolo/best.pt"
 
-minimax:
-  api_key: "${MINIMAX_API_KEY}"   # MiniMax API 密钥（环境变量）
-  group_id: "${MINIMAX_GROUP_ID}" # MiniMax Group ID（环境变量）
-  api_endpoint: "https://api.minimax.chat/v1/text/chatcompletion"
-  timeout: 60                     # 请求超时时间（秒）
-  retry_max: 3                    # 最大重试次数
+doubao:
+  api_key: "ark-e3f8c4e3-6d09-4a11-9a45-85aa8492efbd-b9ab3"
+  base_url: "https://ark.cn-beijing.volces.com/api/v3"
+  model: "doubao-seed-2-0-mini-260215"
 
 proxy:
   http_proxy: "http://58.220.95.32:80"
@@ -460,7 +454,7 @@ proxy:
 ### 7.1 文件存储结构
 
 ```
-backend/data/runtime_data/
+data/runtime_data/
 └── {employee_id}/                # 按工号组织
     └── {date}/                   # 按日期组织
         └── {job_id}/             # 任务目录
@@ -503,15 +497,14 @@ npm run dev
 ```
 
 **访问地址**：
-- 前端：http://localhost:3000
+- 前端：http://localhost:5173
 - 后端 API：http://localhost:8000
 - API 文档：http://localhost:8000/docs
 
 ### 8.2 关键配置
 
 **环境变量**：
-- `MINIMAX_API_KEY`: MiniMax API 密钥
-- `MINIMAX_GROUP_ID`: MiniMax Group ID
+- `ARK_API_KEY`: Doubao API 密钥
 - `DB_HOST`: 数据库主机（默认：10.231.52.140）
 - `DB_PORT`: 数据库端口（默认：15432）
 - `FORCE_CPU`: 强制使用 CPU（默认：1）
@@ -526,23 +519,23 @@ A: ROI（感兴趣区域）用于告诉系统"看哪里"。不同 PDF 图纸结�
 ### Q2: 模型检测的是什么？
 A: 
 - **Slot YOLO**：检测仓位编号（如 01, 02, 03...）
-- **MiniMax API**：识别元件详细信息（类型、参数等）
+- **Doubao API**：识别元件详细信息（类型、参数等）
 
 ### Q3: 数据持久化在哪里？
 A: 
 - **数据库**：PostgreSQL (`FSLSystem_dev`)
-- **文件**：`backend/data/runtime_data/{employee_id}/{date}/{job_id}/`
+- **文件**：`data/runtime_data/{employee_id}/{date}/{job_id}/`
 
 ### Q4: 如何切换 Mock/Real 模式？
 A: 修改 `config/config.yaml` 中的 `app.pipeline_mode`：
 - `mock`：使用模拟数据，不加载真实模型
 - `real`：使用真实模型进行检测
 
-### Q5: MiniMax API 调用失败怎么办？
-A: 检查代理配置是否正确，确保网络可以访问 MiniMax API 服务器。
+### Q5: Doubao API 调用失败怎么办？
+A: 检查代理配置是否正确，确保网络可以访问 Doubao API 服务器。
 
 ---
 
 ## 十、总结
 
-本项目采用前后端分离架构，后端遵循分层设计（表示层、业务逻辑层、数据访问层），前端使用 Vue 3 组合式 API。核心流程是：人工标注 ROI → YOLO 仓位检测 → 人工审核 → MiniMax 元件识别 → 人工审核 → Excel 导出。系统支持网络代理访问外部 API，具有良好的可扩展性和维护性。
+本项目采用前后端分离架构，后端遵循分层设计（表示层、业务逻辑层、数据访问层），前端使用 Vue 3 组合式 API。核心流程是：人工标注 ROI → YOLO 仓位检测 → 人工审核 → Doubao 元件识别 → 人工审核 → Excel 导出。系统支持网络代理访问外部 API，具有良好的可扩展性和维护性。

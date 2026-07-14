@@ -1,6 +1,6 @@
 # UI ROI Extraction System
 
-基于YOLO和MiniMax大模型API的电气设备UI区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
+基于YOLO和Doubao大模型API的电气设备UI区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
 
 ## 技术栈
 
@@ -8,7 +8,7 @@
 - **框架**: FastAPI
 - **语言**: Python 3.10+
 - **模型**: YOLOv8 (Ultralytics)
-- **大模型**: MiniMax M3 API
+- **大模型**: Doubao Seed 2.0 Mini API
 - **数据库**: PostgreSQL
 - **Excel导出**: openpyxl
 
@@ -22,7 +22,7 @@
 ## 功能特性
 
 - **仓位检测**: 使用YOLO模型自动检测电气设备中的仓位区域
-- **元件识别**: 调用MiniMax大模型API识别仓位内的电气元件（断路器、隔离开关等）
+- **元件识别**: 调用Doubao大模型API识别仓位内的电气元件（断路器、隔离开关等）
 - **元件映射表**: 支持通过映射表自动匹配元件参数，line1-line4自动填充
 - **智能匹配**: 大模型返回matched_mapping_key，后端优先使用该key查表
 - **人工审核**: 支持人工审核和修正识别结果
@@ -46,7 +46,7 @@
 │   │   ├── repositories/      # 数据访问层
 │   │   ├── routers/           # API路由
 │   │   ├── services/          # 业务服务
-│   │   │   └── minimax_api_service.py  # MiniMax API调用
+│   │   │   └── doubao_api_service.py   # Doubao API调用
 │   │   └── main.py            # 入口文件
 │   ├── data/                  # 运行数据（git忽略）
 │   │   └── runtime_data/      # 任务运行时数据
@@ -119,8 +119,7 @@ DB_NAME=FSLSystem_dev
 DB_USER=FSL_user
 DB_PASSWORD=your_password
 
-MINIMAX_API_KEY=your_minimax_api_key
-MINIMAX_GROUP_ID=your_minimax_group_id
+ARK_API_KEY=your_doubao_api_key
 ```
 
 ### 运行服务
@@ -183,8 +182,7 @@ uploaded → processing_slot_yolo → waiting_slot_review → processing_compone
 | `DB_NAME` | 数据库名称 | FSLSystem_dev |
 | `DB_USER` | 数据库用户名 | FSL_user |
 | `DB_PASSWORD` | 数据库密码 | (空) |
-| `MINIMAX_API_KEY` | MiniMax API密钥 | (空) |
-| `MINIMAX_GROUP_ID` | MiniMax Group ID | (空) |
+| `ARK_API_KEY` | Doubao API密钥 | (空) |
 | `FORCE_CPU` | 强制使用CPU | 1 |
 
 ### 配置文件
@@ -194,16 +192,16 @@ uploaded → processing_slot_yolo → waiting_slot_review → processing_compone
 - **模型路径**: YOLO模型文件路径
 - **数据存储路径**: 上传文件和处理结果存储路径
 - **应用配置**: 预览/导出DPI、流水线模式等
-- **MiniMax API配置**: API端点和超时设置
+- **Doubao API配置**: API端点和超时设置
 - **代理配置**: 网络代理服务器设置
 
 ## 注意事项
 
-1. 需要配置MiniMax API密钥才能使用元件识别功能
+1. 需要配置Doubao API密钥才能使用元件识别功能
 2. YOLO模型权重文件较大，需单独下载放置到 `models/slot_yolo/` 和 `models/component_yolo/` 目录
 3. 首次运行需确保数据库已配置且权限正确
 4. 数据库需创建 `cabinet_extra.jobs` 和 `cabinet_extra.rois` 表
-5. 调用MiniMax API需要配置网络代理
+5. 调用Doubao API需要配置网络代理
 
 ## License
 

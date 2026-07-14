@@ -1,57 +1,49 @@
-# Python
-.venv/
-**/__pycache__/
-**/*.pyc
-**/*.pyo
-**/.pytest_cache/
-**/.tox/
-**/dist/
-**/build/
-
-# Node.js
-frontend/node_modules/
-frontend/dist/
-frontend/.vite/
-frontend/package-lock.json
-
-# Environment variables
-.env
-.env.local
-
-# Configuration files
-config/local.yaml
-config/local.yml
-
-# Model weights
-/models/
-backend/models/
-**/*.pt
-**/*.pth
-**/*.onnx
-**/*.engine
-**/inference.pdiparams
-**/inference.pdiparams.info
-**/inference.pdmodel
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+lerna-debug.log*
 
 # Runtime data
 data/
 backend/data/
-**/data/
 
-# Logs
-*.log
-**/logs/
+# Runtime images and temp files
+runtime_images/
+temp/
 
-# Archives
-*.zip
-*.7z
-*.rar
-*.tar
-*.tar.gz
+# Node.js
+node_modules/
 
-# IDE
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Virtual environment
+.venv/
+venv/
+ENV/
+
+# Database
+*.db
+*.sqlite
+
+# Config
+.env
+.env.local
+.env.*.local
+
+# Models
+models/
+
+# VS Code
 .vscode/
-.idea/
 *.swp
 *.swo
 *~
@@ -60,35 +52,22 @@ backend/data/
 .DS_Store
 Thumbs.db
 
-# Docker
-.dockerignore
-Dockerfile
-Dockerfile.*
-docker-compose*.yml
+# Build
+dist/
+build/
 
-# Test artifacts
-test_mock_data_output/
+# IDE
+.idea/
+*.iml
 
 # Test scripts
-scripts/
-**/test_*.py
+test_doubao_api.py
+test_minimax_api.py
+test_*.py
 
-# Test result files
-result*.xlsx
-~$*.xlsx
-
-# Pip config
-pip_config.ini
-
-# Temporary docs
-job.md
-
-# Trae IDE
-.trae/
-
-# Test PDFs
-test_*.pdf
-
-# Restart scripts
+# Service scripts
 restart_services.bat
 restart_services.ps1
+
+# Docker
+docker-compose.override.yml

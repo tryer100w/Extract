@@ -437,8 +437,9 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
 
 
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
-    """Run component detection pipeline using MiniMax M3."""
+    """Run component detection pipeline using Doubao Seed 1.6 Vision (default) or MiniMax M3."""
     from .minimax_api_service import create_minimax_service, load_component_mapping
+    from .doubao_api_service import create_doubao_service
 
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
@@ -469,14 +470,26 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         print(f"[Mapping] Error: Failed to load component mapping: {exc}", flush=True)
         runtime_notes.append(f"Failed to load component mapping: {exc}")
 
+    api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
+
     try:
-        print(f"[MiniMax] Creating MiniMax API service...", flush=True)
-        minimax_service = create_minimax_service(ctx.config)
-        print(f"[MiniMax] MiniMax API service created successfully", flush=True)
-        runtime_notes.append("Using MiniMax M3 for component extraction")
+        if api_provider == "minimax":
+            print(f"[MiniMax] Creating MiniMax API service...", flush=True)
+            api_service = create_minimax_service(ctx.config)
+            print(f"[MiniMax] MiniMax API service created successfully", flush=True)
+            runtime_notes.append("Using MiniMax M3 for component extraction")
+        else:
+            print(f"[Doubao] Creating Doubao Seed 1.6 Vision API service...", flush=True)
+            api_service = create_doubao_service(ctx.config)
+            print(f"[Doubao] Doubao API service created successfully", flush=True)
+            runtime_notes.append("Using Doubao Seed 1.6 Vision for component extraction")
     except Exception as exc:
-        component_backend_error = f"MiniMax service initialization failed: {exc}"
-        print(f"[MiniMax] Error: {component_backend_error}", flush=True)
+        if api_provider == "minimax":
+            component_backend_error = f"MiniMax service initialization failed: {exc}"
+            print(f"[MiniMax] Error: {component_backend_error}", flush=True)
+        else:
+            component_backend_error = f"Doubao service initialization failed: {exc}"
+            print(f"[Doubao] Error: {component_backend_error}", flush=True)
         runtime_notes.append(component_backend_error)
         return {
             "schema_version": PIPELINE_SCHEMA_VERSION,
@@ -519,10 +532,11 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         "crop_abs_path": crop_abs_path,
                     })
     
-    print(f"[MiniMax] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
+    provider_name = "MiniMax" if api_provider == "minimax" else "Doubao"
+    print(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
     
     image_paths = [task["crop_abs_path"] for task in slot_tasks]
-    results = minimax_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
+    results = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
     
     roi_results_dict = {}
     
@@ -667,6 +681,11 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
                     if not top_left_corner:
                         top_left_corner = id_text
+
+                    has_valid_text = any([specification, id_text, line_name, line1, line2, line3, line4])
+                    if not has_valid_text:
+                        print(f"[Filter] Skipping component with no valid text: id_text='{id_text}', specification='{specification}'", flush=True)
+                        continue
 
                     component_detections.append({
                         "detection_id": f"{slot_id}_det_{idx:03d}",

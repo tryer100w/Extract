@@ -1,0 +1,36 @@
+# Version control
+.git
+.gitignore
+
+# Python
+.venv/
+**/__pycache__/
+**/*.pyc
+**/.pytest_cache/
+
+# Node
+frontend/node_modules/
+
+# Runtime data
+data/
+
+# Secrets
+.env
+
+# Logs
+*.log
+
+# Archives
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/
+
+# Docs (not needed in image)
+PROJECT_STRUCTURE.md
+config.mock.yaml

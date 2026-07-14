@@ -1,0 +1,46 @@
+services:
+  # 后端API服务
+  ui-extract-roi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: ui-extract-roi
+    expose:
+      - "8018"
+    volumes:
+      - ./models:/models
+      - ./config:/app/config
+      - runtime_data:/app/data/runtime_data
+    env_file:
+      - .env
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    networks:
+      - app-network
+
+  # 前端Vue3服务（内置Nginx，同时服务静态文件和反向代理API）
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    container_name: ui-extract-roi-frontend
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    restart: unless-stopped
+    networks:
+      - app-network
+    depends_on:
+      - ui-extract-roi
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+volumes:
+  runtime_data:
+
+networks:
+  app-network:
+    driver: bridge

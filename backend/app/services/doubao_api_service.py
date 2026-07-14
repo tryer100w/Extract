@@ -1,0 +1,236 @@
+"""Doubao Seed 1.6 Vision API service for component extraction from slot images."""
+from __future__ import annotations
+
+import base64
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import ssl
+
+import httpx
+from openai import OpenAI
+
+
+class DoubaoAPIError(Exception):
+    """Raised when Doubao API call fails."""
+    pass
+
+
+class DoubaoAPIService:
+    """Service for calling Doubao Seed 1.6 Vision API to extract component information."""
+
+    def __init__(self, api_key: str, base_url: str = "https://ark.cn-beijing.volces.com/api/v3"):
+        self.api_key = api_key
+        self.base_url = base_url
+        ssl._create_default_https_context = ssl._create_unverified_context
+        self.client = OpenAI(
+            base_url=base_url,
+            api_key=api_key,
+            http_client=httpx.Client(
+                proxy="http://58.220.95.32:80",
+                timeout=httpx.Timeout(120.0, read=120.0),
+                verify=False,
+            ),
+        )
+
+    def extract_components_from_image(self, image_path: Path, component_mapping: Dict[str, Dict[str, str]] = None) -> Dict[str, Any]:
+        """Extract component information from a slot image using Doubao Seed 1.6 Vision.
+
+        Args:
+            image_path: Path to the slot crop image.
+            component_mapping: Optional component mapping dictionary for reference.
+
+        Returns:
+            Dictionary containing extracted component information in JSON format.
+        """
+        if not image_path.exists():
+            return {"error": "Image file not found", "components": []}
+
+        try:
+            with open(image_path, "rb") as f:
+                image_bytes = f.read()
+            image_base64 = base64.b64encode(image_bytes).decode("utf-8")
+        except Exception as exc:
+            return {"error": f"Failed to read image: {str(exc)}", "components": []}
+
+        mapping_text = ""
+        if component_mapping:
+            mapping_text = "\n参考元件映射表格式（识别时请匹配文字信息和备注）：\n"
+            for idx, (text_info, entry) in enumerate(component_mapping.items(), 1):
+                mapping_text += f"{idx}. 文字信息：{text_info}\n"
+                mapping_text += f"   line1：{entry.get('line1', '').replace('null', '')}\n"
+                mapping_text += f"   line2：{entry.get('line2', '').replace('null', '')}\n"
+                mapping_text += f"   line3：{entry.get('line3', '').replace('null', '')}\n"
+                mapping_text += f"   line4：{entry.get('line4', '').replace('null', '')}\n"
+                mapping_text += f"   备注：{entry.get('note', '').replace('null', '')}\n"
+
+        prompt = f"""你是一个电气柜图纸分析专家。请分析这张电气柜仓位图片，提取其中的元件信息。
+
+重要规则：
+1. top_left_corner为仓号，一般在该仓位图片的右下角
+2. top_right_corner为线号，一般在该仓位图片的右上角（如T1N1、TX.D3等）
+3. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
+4. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
+5. 优先在参考元件映射表里找到匹配：如果能找到匹配，line1-line4直接从映射表获取；如果找不到精确匹配，也返回识别到的内容
+6. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
+7. 识别必须完整准确：仔细查看图片中的每个角落，不要遗漏任何元件，特别是像L1、L2、L3、H、T、1、2、3、4、L.T等小型元件或单字符元件
+8. 对于L1、L2、L3等小型元件，必须仔细区分它们的特征（如BEFORE SW.实心黑色圆形、AFTER SW.空心白色圆形等），并在映射表中找到精确匹配
+9. 对于指示灯类元件（1、2、3、4、N、E、H、T、PO、RUN、STOP等），必须仔细查看图片中的文字标识
+10. 如果在映射表中找到了匹配，line1-line4直接使用映射表中的值；如果没有匹配，根据图片内容自行填写
+11. 电流数值匹配规则：对于800A、630A、400A、160A等电流数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流数值不同，则视为匹配成功，使用图片中识别到的实际电流数值替换映射表中的数值
+
+{mapping_text}
+
+请严格按照以下JSON格式返回结果，不要包含任何额外的解释或markdown格式：
+
+{{
+  "components": [
+    {{
+      "id_text": "仓位编号/元件编号（如#1H、#2A）",
+      "line_name": "线路名称（如MAIN、LINE-A、CLP等）",
+      "specification": "规格参数（如630A 4 POLE、160A TPN等）",
+      "line1": "工牌第一行文字（从映射表获取）",
+      "line2": "工牌第二行文字（从映射表获取）",
+      "line3": "工牌第三行文字（从映射表获取）",
+      "line4": "工牌第四行文字（从映射表获取）",
+      "matched_mapping_key": "匹配到的映射表文字信息（如'630A 4 POLE MCCB'，未匹配则为空字符串）",
+      "top_left_corner": "仓号，一般在图片右下角（如#1H）",
+      "top_right_corner": "线号，一般在图片右上角（如T1N1）",
+      "confidence": 置信度(0-1),
+      "review_reason": "说明该元件是否在元件映射表中找到匹配，如'已在元件映射表中找到匹配（文字信息：xxx）'或'未在元件映射表中找到匹配'"
+    }}
+  ],
+  "total_components": 元件总数,
+  "recognized": true/false
+}}
+
+字段说明：
+- id_text: 仓位编号，通常格式为#数字+字母，如#1H、#2A
+- line_name: 线路名称，如MAIN、LINE-A、CLP、SWITCHGEAR等
+- specification: 电气规格，包含电流、极数等，如630A 4 POLE MCCB、160A TPN F/SW等
+- line1: 工牌第一行文字，直接从映射表的line1字段获取
+- line2: 工牌第二行文字，直接从映射表的line2字段获取
+- line3: 工牌第三行文字，直接从映射表的line3字段获取
+- line4: 工牌第四行文字，直接从映射表的line4字段获取
+- matched_mapping_key: 匹配到的映射表文字信息，必须与映射表中的文字信息完全一致，未匹配则返回空字符串
+- top_left_corner: 仓号标识，一般在图片右下角，如#1H
+- top_right_corner: 线号标识，一般在图片右上角，如T1N1、TX.D3等
+- review_reason: 审核原因，匹配到映射表则说明匹配信息，未匹配到则设为"未匹配到"
+
+如果图片中没有可识别的元件，返回空的components数组。
+"""
+
+        max_retries = 3
+        retry_delay = 2
+        last_error = None
+
+        for attempt in range(max_retries):
+            try:
+                response = self.client.responses.create(
+                    model="doubao-seed-2-0-mini-260215",
+                    input=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": f"data:image/png;base64,{image_base64}",
+                                },
+                                {
+                                    "type": "input_text",
+                                    "text": prompt,
+                                },
+                            ],
+                        }
+                    ],
+                )
+
+                content = response.output_text if hasattr(response, 'output_text') and response.output_text else ""
+                if not content and hasattr(response, 'output') and response.output:
+                    for item in response.output:
+                        if hasattr(item, 'content') and item.content:
+                            for content_item in item.content:
+                                if hasattr(content_item, 'text'):
+                                    content += content_item.text
+                                    break
+                            break
+
+                start_idx = content.find("{")
+                end_idx = content.rfind("}") + 1
+                if start_idx >= 0 and end_idx > start_idx:
+                    json_str = content[start_idx:end_idx]
+                    parsed_result = json.loads(json_str)
+                    if attempt > 0:
+                        print(f"[Doubao] Retry succeeded on attempt {attempt + 1}", flush=True)
+                    return parsed_result
+
+                return {
+                    "error": "Failed to extract JSON from response",
+                    "raw_content": content,
+                    "components": [],
+                }
+
+            except Exception as exc:
+                last_error = exc
+                if attempt < max_retries - 1:
+                    print(f"[Doubao] API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...", flush=True)
+                    time.sleep(retry_delay)
+                    retry_delay *= 2
+                continue
+
+        return {"error": f"API request failed after {max_retries} attempts: {str(last_error)}", "components": []}
+
+    def extract_components_batch(self, image_paths: List[Path], component_mapping: Dict[str, Dict[str, str]] = None, delay_ms: int = 0, max_workers: int = 4) -> List[Dict[str, Any]]:
+        """Extract components from multiple images in batch.
+
+        Args:
+            image_paths: List of paths to slot crop images.
+            component_mapping: Component mapping table for intelligent matching.
+            delay_ms: Delay between API calls in milliseconds (serial mode only).
+            max_workers: Maximum number of parallel workers (0 for serial mode).
+
+        Returns:
+            List of results for each image, in the same order as input.
+        """
+        if max_workers <= 1 or len(image_paths) <= 1:
+            results = []
+            for image_path in image_paths:
+                result = self.extract_components_from_image(image_path, component_mapping)
+                results.append(result)
+                if delay_ms > 0 and image_path != image_paths[-1]:
+                    time.sleep(delay_ms / 1000.0)
+            return results
+
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        results = [None] * len(image_paths)
+
+        def process_image(index: int, image_path: Path) -> tuple:
+            try:
+                result = self.extract_components_from_image(image_path, component_mapping)
+                return (index, result)
+            except Exception as e:
+                return (index, {"error": str(e), "components": []})
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = {executor.submit(process_image, i, path): i for i, path in enumerate(image_paths)}
+
+            for future in as_completed(futures):
+                index, result = future.result()
+                results[index] = result
+                print(f"[Doubao] Parallel completed {index + 1}/{len(image_paths)}", flush=True)
+
+        return results
+
+
+def create_doubao_service(config: Dict[str, Any]) -> DoubaoAPIService:
+    """Create Doubao API service from configuration."""
+    api_key = config.get("doubao", {}).get("api_key", "")
+    base_url = config.get("doubao", {}).get("base_url", "https://ark.cn-beijing.volces.com/api/v3")
+
+    if not api_key:
+        raise ValueError("Doubao API key is not configured")
+
+    return DoubaoAPIService(api_key, base_url)

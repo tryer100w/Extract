@@ -40,6 +40,7 @@ pipeline:
   enable_ocr_rule_binding: true               #whether启用ocr
   allow_real_pipeline_placeholder: true
   component_mapping_path: "config/元件映射表.md"
+  component_api_provider: "doubao"            # doubao 或 minimax
 
 models:
   slot_yolo_model: "models/slot_yolo/best.pt"
@@ -58,6 +59,11 @@ minimax:
   base_url: "https://api.minimax.chat/v1/chat/completions"
   model: "minimax-m3"
   batch_delay_ms: 1000
+
+doubao:
+  api_key: "ark-e3f8c4e3-6d09-4a11-9a45-85aa8492efbd-b9ab3"
+  base_url: "https://ark.cn-beijing.volces.com/api/v3"
+  model: "doubao-seed-2-0-mini-260215"
 
 dedup:
   slot:

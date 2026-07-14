@@ -53,7 +53,6 @@
             </div>
 
             <el-table v-if="slot.components && slot.components.length > 0" :data="getSlotComponents(slot)" border style="width: 100%" max-height="300">
-              <el-table-column prop="specification" label="文字检测结果" min-width="140" />
               <el-table-column prop="line1" label="line1" min-width="120" />
               <el-table-column prop="line2" label="line2" min-width="120" />
               <el-table-column prop="line3" label="line3" min-width="120" />
@@ -502,9 +501,7 @@ onUnmounted(() => {
 }
 
 .slot-image-container {
-  float: right;
-  margin-left: 16px;
-  margin-bottom: 16px;
+  margin: 0 auto 16px;
   width: 200px;
   height: 200px;
   overflow: hidden;
