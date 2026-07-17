@@ -23,7 +23,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from .routers import jobs, rois, health
+from .routers import jobs, rois, health, component_mapping
 from .models.schemas import AppContext
 
 import yaml
@@ -147,6 +147,7 @@ async def startup_event():
 app.include_router(health.router)
 app.include_router(jobs.router)
 app.include_router(rois.router)
+app.include_router(component_mapping.router)
 
 frontend_dist = Path(__file__).parent.parent.parent / "frontend" / "dist"
 if frontend_dist.exists():

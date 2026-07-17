@@ -7,6 +7,7 @@
           <el-menu mode="horizontal" :default-active="currentRoute" router>
             <el-menu-item index="/">上传</el-menu-item>
             <el-menu-item index="/history">历史</el-menu-item>
+            <el-menu-item index="/mapping">映射管理</el-menu-item>
           </el-menu>
         </div>
       </el-header>

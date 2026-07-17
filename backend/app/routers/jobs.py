@@ -49,17 +49,45 @@ class JobResponse(BaseModel):
     cabinet_name: Optional[str] = ""
 
 @router.get("", response_model=List[JobResponse])
-async def list_jobs(request: Request):
+async def list_jobs(
+    request: Request,
+    employee_id: Optional[str] = None,
+    status: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None
+):
     try:
         ctx = request.app.state.ctx
         with ctx.connect() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            
+            query = """
                 SELECT job_id, employee_id, source_pdf_name, status,
                        created_at, updated_at, page_count, project_number, cabinet_name
                 FROM cabinet_extra.jobs
-                ORDER BY created_at DESC
-            """)
+                WHERE 1=1
+            """
+            params = []
+            
+            if employee_id:
+                query += " AND employee_id = %s"
+                params.append(employee_id)
+            
+            if status:
+                query += " AND status = %s"
+                params.append(status)
+            
+            if start_date:
+                query += " AND created_at >= %s"
+                params.append(f"{start_date}T00:00:00")
+            
+            if end_date:
+                query += " AND created_at <= %s"
+                params.append(f"{end_date}T23:59:59")
+            
+            query += " ORDER BY created_at DESC"
+            
+            cur.execute(query, tuple(params))
             rows = cur.fetchall()
             jobs = []
             for row in rows:
@@ -856,13 +884,14 @@ async def save_component_review(request: Request, job_id: str):
         ctx = request.app.state.ctx
         with ctx.connect() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT employee_id, component_summary_path, created_at FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
+            cur.execute("SELECT job_id, employee_id, component_summary_path, slot_summary_path, created_at, pipeline_mode, page_count FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Job not found")
             
             employee_id = row["employee_id"]
             component_path = row["component_summary_path"]
+            slot_path = row["slot_summary_path"]
             created_at = row["created_at"]
             storage_root = _get_storage_root(request)
             if isinstance(created_at, str):
@@ -936,6 +965,27 @@ async def save_component_review(request: Request, job_id: str):
         corrected_path = component_summary_dir / "corrected_component_summary.json"
         with open(corrected_path, "w", encoding="utf-8") as f:
             json.dump(component_summary, f, ensure_ascii=False, indent=2)
+        
+        slot_summary = {}
+        slot_summary_dir = job_root / "slot_yolo"
+        if slot_path:
+            slot_summary_path = Path(slot_path)
+            if not slot_summary_path.is_absolute():
+                slot_summary_path = slot_summary_dir / "slot_summary.json"
+        else:
+            slot_summary_path = slot_summary_dir / "slot_summary.json"
+        
+        if slot_summary_path.exists():
+            with open(slot_summary_path, "r", encoding="utf-8") as f:
+                slot_summary = json.load(f)
+        else:
+            corrected_slot_path = slot_summary_dir / "corrected_slot_summary.json"
+            if corrected_slot_path.exists():
+                with open(corrected_slot_path, "r", encoding="utf-8") as f:
+                    slot_summary = json.load(f)
+        
+        from ..services.pipeline_service import generate_excel
+        generate_excel(ctx, row, job_root / "manifest.json", slot_summary, component_summary)
         
         with ctx.connect() as conn:
             cur = conn.cursor()

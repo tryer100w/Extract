@@ -65,4 +65,12 @@ export const downloadApi = {
   getPdf: (jobId) => `/api/jobs/${jobId}/artifacts/input/source.pdf`
 }
 
+// 元件映射表管理
+export const componentMappingApi = {
+  list: (params) => api.get('/component-mapping', { params }),
+  create: (data) => api.post('/component-mapping', data),
+  update: (id, data) => api.put(`/component-mapping/${id}`, data),
+  delete: (id) => api.delete(`/component-mapping/${id}`)
+}
+
 export default api

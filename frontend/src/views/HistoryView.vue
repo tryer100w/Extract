@@ -12,6 +12,24 @@
         <el-form-item label="工号">
           <el-input v-model="filters.employeeId" placeholder="工号" clearable />
         </el-form-item>
+        <el-form-item label="开始日期">
+          <el-date-picker
+            v-model="filters.startDate"
+            type="date"
+            placeholder="开始日期"
+            value-format="YYYY-MM-DD"
+            clearable
+          />
+        </el-form-item>
+        <el-form-item label="结束日期">
+          <el-date-picker
+            v-model="filters.endDate"
+            type="date"
+            placeholder="结束日期"
+            value-format="YYYY-MM-DD"
+            clearable
+          />
+        </el-form-item>
         <el-form-item label="状态">
           <el-select v-model="filters.status" placeholder="全部" clearable>
             <el-option label="已上传" value="uploaded" />
@@ -29,6 +47,7 @@
         </el-form-item>
         <el-form-item>
           <el-button type="primary" native-type="submit">查询</el-button>
+          <el-button @click="resetFilters">重置</el-button>
         </el-form-item>
       </el-form>
 
@@ -75,24 +94,35 @@ const loading = ref(false)
 const jobs = ref([])
 const filters = reactive({
   employeeId: '',
+  startDate: '',
+  endDate: '',
   status: ''
 })
-
-
 
 const loadJobs = async () => {
   loading.value = true
   try {
-    const response = await jobApi.list({
-      employee_id: filters.employeeId,
-      status: filters.status
-    })
+    const params = {}
+    if (filters.employeeId) params.employee_id = filters.employeeId
+    if (filters.startDate) params.start_date = filters.startDate
+    if (filters.endDate) params.end_date = filters.endDate
+    if (filters.status) params.status = filters.status
+    
+    const response = await jobApi.list(params)
     jobs.value = Array.isArray(response.data) ? response.data : (response.data.jobs || [])
   } catch (error) {
     console.error('加载失败', error)
   } finally {
     loading.value = false
   }
+}
+
+const resetFilters = () => {
+  filters.employeeId = ''
+  filters.startDate = ''
+  filters.endDate = ''
+  filters.status = ''
+  loadJobs()
 }
 
 const getStatusType = (status) => {

@@ -40,7 +40,7 @@ pipeline:
   enable_ocr_rule_binding: true               #whether启用ocr
   allow_real_pipeline_placeholder: true
   component_mapping_path: "config/元件映射表.md"
-  component_api_provider: "doubao"            # doubao 或 minimax
+  component_api_provider: "doubao"            # doubao, minimax, 或 local_glm
 
 models:
   slot_yolo_model: "models/slot_yolo/best.pt"
@@ -161,3 +161,9 @@ hard_case_export:
 review:
   enabled: true
   training_data_root: "/data/training_data"
+
+local_glm:
+  model_path: "C:/models/glm/GLM-4.6V-Flash-IQ4_NL.gguf"
+  server_port: 8080
+  n_ctx: 8192
+  n_threads: 8

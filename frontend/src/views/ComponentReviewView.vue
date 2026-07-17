@@ -24,7 +24,6 @@
         title="暂无元件数据"
         sub-title="元件检测尚未完成，请等待处理...">
         <template #extra>
-          <el-button type="primary" @click="loadComponentData">刷新数据</el-button>
           <el-button @click="goBack">返回仓位审核</el-button>
         </template>
       </el-result>
@@ -83,8 +82,33 @@
       </div>
     </el-card>
 
-    <el-dialog title="编辑元件信息" v-model="showEditForm" width="600px">
-      <el-form :model="editComponentForm" label-width="100px">
+    <el-dialog :title="editingCompIndex >= 0 ? '编辑元件信息' : '添加元件'" v-model="showEditForm" width="700px">
+      <div v-if="showMappingSelector">
+        <div class="mapping-search">
+          <el-input 
+            v-model="mappingSearchKeyword" 
+            placeholder="搜索元件映射项..." 
+            @input="loadMappingItems"
+            style="margin-bottom: 16px" />
+        </div>
+        <el-table :data="mappingItems" border style="width: 100%" max-height="400">
+          <el-table-column prop="text_info" label="元件名称" min-width="150" />
+          <el-table-column prop="feature" label="特征" min-width="120" />
+          <el-table-column prop="line1" label="line1" min-width="100" />
+          <el-table-column prop="line2" label="line2" min-width="100" />
+          <el-table-column label="操作" width="80">
+            <template #default="scope">
+              <el-button size="small" type="primary" @click="selectMappingItem(scope.row)">选择</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div v-if="mappingItems.length === 0" class="empty-mapping">
+          <el-empty description="暂无映射项" />
+        </div>
+      </div>
+      
+      <el-form v-else :model="editComponentForm" label-width="100px">
+        <el-button size="small" type="info" @click="backToMappingSelector" style="margin-bottom: 12px">← 返回选择映射项</el-button>
         <el-form-item label="line1 (工牌第一行)">
           <el-input v-model="editComponentForm.line1" placeholder="工牌第一行文字" />
         </el-form-item>
@@ -107,9 +131,10 @@
           <el-input v-model="editComponentForm.review_reason" type="textarea" rows="3" />
         </el-form-item>
       </el-form>
+      
       <template #footer>
         <el-button @click="showEditForm = false">取消</el-button>
-        <el-button type="primary" @click="saveComponentEdit">保存</el-button>
+        <el-button type="primary" @click="saveComponentEdit" :disabled="showMappingSelector">保存</el-button>
       </template>
     </el-dialog>
   </div>
@@ -119,7 +144,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { jobApi, reviewApi } from '@/api'
+import { jobApi, reviewApi, componentMappingApi } from '@/api'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 
 const route = useRoute()
@@ -152,6 +177,11 @@ const editingRoiIndex = ref(-1)
 const editingSlotIndex = ref(-1)
 const editingCompIndex = ref(-1)
 
+const mappingItems = ref([])
+const mappingSearchKeyword = ref('')
+const selectedMappingId = ref(null)
+const showMappingSelector = ref(true)
+
 const MIN_SCALE = 0.1
 const MAX_SCALE = 3
 
@@ -181,13 +211,16 @@ const processingTitle = computed(() => {
 })
 
 const processingDesc = computed(() => {
-  if (job.value?.status === 'processing_component_yolo') return '正在调用MiniMax API检测每个仓位中的元件，请稍候...'
+  if (job.value?.status === 'processing_component_yolo') return '正在调用大语言模型检测每个仓位中的元件，请稍候...'
   if (job.value?.status === 'processing_excel') return '正在生成最终Excel报告，请稍候...'
   return '处理结果将实时更新，请稍候...'
 })
 
 const getSlotComponents = (slot) => {
-  return (slot.components || []).map(comp => ({
+  return (slot.components || []).filter(comp => {
+    const reviewReason = comp.review_reason || ''
+    return !reviewReason.includes('未匹配到')
+  }).map(comp => ({
     specification: comp.specification || '',
     line1: comp.line1 || '',
     line2: comp.line2 || '',
@@ -228,6 +261,11 @@ const addComponent = (roiIndex, slotIndex) => {
   editComponentForm.top_right_corner = ''
   editComponentForm.review_reason = ''
   
+  selectedMappingId.value = null
+  showMappingSelector.value = true
+  mappingSearchKeyword.value = ''
+  
+  loadMappingItems()
   showEditForm.value = true
 }
 
@@ -248,16 +286,38 @@ const editComponent = (roiIndex, slotIndex, compIndex) => {
   editComponentForm.top_right_corner = comp.top_right_corner || ''
   editComponentForm.review_reason = comp.review_reason || ''
   
+  showMappingSelector.value = false
   showEditForm.value = true
 }
 
-const deleteComponent = (roiIndex, slotIndex, compIndex) => {
-  componentData.value.rois[roiIndex].slots[slotIndex].components.splice(compIndex, 1)
-  setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
-  ElMessage.success('元件已删除')
+const selectMappingItem = (item) => {
+  selectedMappingId.value = item.id
+  editComponentForm.line1 = item.line1 || ''
+  editComponentForm.line2 = item.line2 || ''
+  editComponentForm.line3 = item.line3 || ''
+  editComponentForm.line4 = item.line4 || ''
+  showMappingSelector.value = false
 }
 
-const saveComponentEdit = () => {
+const backToMappingSelector = () => {
+  showMappingSelector.value = true
+  selectedMappingId.value = null
+}
+
+const deleteComponent = async (roiIndex, slotIndex, compIndex) => {
+  componentData.value.rois[roiIndex].slots[slotIndex].components.splice(compIndex, 1)
+  setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+  
+  try {
+    await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
+    ElMessage.success('元件已删除')
+  } catch (error) {
+    console.error('删除元件失败:', error)
+    ElMessage.error('删除元件失败')
+  }
+}
+
+const saveComponentEdit = async () => {
   const roi = componentData.value.rois[editingRoiIndex.value]
   const slot = roi.slots[editingSlotIndex.value]
   
@@ -270,7 +330,6 @@ const saveComponentEdit = () => {
     comp.top_left_corner = editComponentForm.top_left_corner
     comp.top_right_corner = editComponentForm.top_right_corner
     comp.review_reason = editComponentForm.review_reason
-    ElMessage.success('元件信息已更新')
   } else {
     const newComp = {
       line1: editComponentForm.line1,
@@ -285,10 +344,18 @@ const saveComponentEdit = () => {
       ocr_text: '',
     }
     slot.components.push(newComp)
-    ElMessage.success('元件已添加')
   }
   
   setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+  
+  try {
+    await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
+    ElMessage.success('元件信息已保存')
+  } catch (error) {
+    console.error('保存元件信息失败:', error)
+    ElMessage.error('保存元件信息失败')
+  }
+  
   showEditForm.value = false
 }
 
@@ -359,6 +426,22 @@ const loadComponentData = async (forceRefresh = false) => {
   } catch (error) {
     console.error('加载元件数据失败', error)
   }
+}
+
+let searchTimeout = null
+const loadMappingItems = async () => {
+  if (searchTimeout) {
+    clearTimeout(searchTimeout)
+  }
+  searchTimeout = setTimeout(async () => {
+    try {
+      const response = await componentMappingApi.list({ keyword: mappingSearchKeyword.value })
+      mappingItems.value = response.data
+    } catch (error) {
+      console.error('加载元件映射表失败', error)
+      ElMessage.error('加载元件映射表失败')
+    }
+  }, 300)
 }
 
 const checkProcessing = async () => {
@@ -531,6 +614,16 @@ onUnmounted(() => {
 .empty-slot {
   padding: 40px;
   text-align: center;
+}
+
+.empty-mapping {
+  padding: 40px;
+  text-align: center;
+}
+
+.mapping-search {
+  display: flex;
+  align-items: center;
 }
 
 .actions {

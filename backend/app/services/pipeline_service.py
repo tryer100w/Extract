@@ -437,9 +437,10 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
 
 
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
-    """Run component detection pipeline using Doubao Seed 1.6 Vision (default) or MiniMax M3."""
+    """Run component detection pipeline using Doubao Seed 1.6 Vision (default), MiniMax M3, or Local GLM-4.6V-Flash."""
     from .minimax_api_service import create_minimax_service, load_component_mapping
     from .doubao_api_service import create_doubao_service
+    from .local_glm_service import create_local_glm_service
 
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
@@ -478,6 +479,11 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             api_service = create_minimax_service(ctx.config)
             print(f"[MiniMax] MiniMax API service created successfully", flush=True)
             runtime_notes.append("Using MiniMax M3 for component extraction")
+        elif api_provider == "local_glm":
+            print(f"[LocalGLM] Creating Local GLM-4.6V-Flash service...", flush=True)
+            api_service = create_local_glm_service(ctx.config)
+            print(f"[LocalGLM] Local GLM service created successfully", flush=True)
+            runtime_notes.append("Using Local GLM-4.6V-Flash for component extraction")
         else:
             print(f"[Doubao] Creating Doubao Seed 1.6 Vision API service...", flush=True)
             api_service = create_doubao_service(ctx.config)
@@ -487,6 +493,9 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         if api_provider == "minimax":
             component_backend_error = f"MiniMax service initialization failed: {exc}"
             print(f"[MiniMax] Error: {component_backend_error}", flush=True)
+        elif api_provider == "local_glm":
+            component_backend_error = f"Local GLM service initialization failed: {exc}"
+            print(f"[LocalGLM] Error: {component_backend_error}", flush=True)
         else:
             component_backend_error = f"Doubao service initialization failed: {exc}"
             print(f"[Doubao] Error: {component_backend_error}", flush=True)
@@ -533,14 +542,25 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     })
     
     provider_name = "MiniMax" if api_provider == "minimax" else "Doubao"
-    print(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
     
     image_paths = [task["crop_abs_path"] for task in slot_tasks]
-    results = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
+    slot_ids = [task["slot_id"] for task in slot_tasks]
+    
+    if api_provider == "doubao":
+        print(f"[Doubao] Using multi-slot API for {len(slot_tasks)} slots (keys-only mapping)...", flush=True)
+        results = api_service.extract_components_multi_slot(
+            image_paths, slot_ids, component_mapping=component_mapping, max_images_per_request=4
+        )
+        print(f"[Doubao] Multi-slot API completed, filling mapping details...", flush=True)
+        results = api_service.fill_mapping_details(results, component_mapping)
+    else:
+        print(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
+        results_list = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
+        results = {slot_ids[i]: {"slot_id": slot_ids[i], **results_list[i]} for i in range(len(slot_ids))}
     
     roi_results_dict = {}
     
-    for task, result in zip(slot_tasks, results):
+    for task in slot_tasks:
         roi_id = task["roi_id"]
         roi_png_path = task["roi_png_path"]
         roi_index = task["roi_index"]
@@ -550,13 +570,22 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         component_detections = []
         
         try:
-            print(f"[MiniMax] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
+            print(f"[{provider_name}] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
+            
+            if slot_id not in results:
+                print(f"[{provider_name}] No result for {slot_id}", flush=True)
+                processed_slots += 1
+                continue
+                
+            result = results[slot_id]
+            
             if "error" in result:
-                print(f"[MiniMax] Error for {slot_id}: {result['error']}", flush=True)
-                runtime_notes.append(f"MiniMax failed for {slot_id}: {result['error']}")
+                print(f"[{provider_name}] Error for {slot_id}: {result['error']}", flush=True)
+                runtime_notes.append(f"{provider_name} failed for {slot_id}: {result['error']}")
             else:
                 components = result.get("components", [])
-                print(f"[MiniMax] Success for {slot_id}: detected {len(components)} components", flush=True)
+                print(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components", flush=True)
+                
                 for idx, comp in enumerate(components):
                     id_text = comp.get("id_text", "").strip()
                     line_name = comp.get("line_name", "").strip()
@@ -570,111 +599,112 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     top_right_corner = comp.get("top_right_corner", "").strip()
                     review_reason = comp.get("review_reason", "").strip()
 
-                    matched_key = None
-                    best_score = 0
-                    
-                    if component_mapping and matched_mapping_key:
-                        if matched_mapping_key in component_mapping:
-                            matched_key = matched_mapping_key
-                            print(f"[Mapping Match] LLM returned matched_key='{matched_key}', using it directly", flush=True)
-                        else:
-                            normalized_llm_key = matched_mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
-                            matched_key = None
-                            for mapping_key in component_mapping:
-                                normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
-                                if normalized_llm_key == normalized_map_key:
-                                    matched_key = mapping_key
-                                    break
-                            if matched_key:
-                                print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'", flush=True)
+                    if api_provider != "doubao":
+                        matched_key = None
+                        best_score = 0
+                        
+                        if component_mapping and matched_mapping_key:
+                            if matched_mapping_key in component_mapping:
+                                matched_key = matched_mapping_key
+                                print(f"[Mapping Match] LLM returned matched_key='{matched_key}', using it directly", flush=True)
                             else:
-                                print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}' but not found in mapping table", flush=True)
-                    
-                    if component_mapping and not matched_key:
-                        all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
-                        all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
+                                normalized_llm_key = matched_mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
+                                matched_key = None
+                                for mapping_key in component_mapping:
+                                    normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
+                                    if normalized_llm_key == normalized_map_key:
+                                        matched_key = mapping_key
+                                        break
+                                if matched_key:
+                                    print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'", flush=True)
+                                else:
+                                    print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}' but not found in mapping table", flush=True)
                         
-                        synonym_map = {
-                            '三极': '三相',
-                            '四极': '四相',
-                            'TPN': '三相',
-                            'POLE': '相',
-                        }
-                        
-                        def normalize_text(text):
-                            result = text.strip().upper()
-                            for old, new in synonym_map.items():
-                                result = result.replace(old.upper(), new.upper())
-                            return result
-                        
-                        for mapping_key in component_mapping:
-                            normalized_key = normalize_text(mapping_key)
-                            key_words = set(normalized_key.split())
+                        if component_mapping and not matched_key:
+                            all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
+                            all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
                             
-                            score = 0
-                            matched_texts = []
+                            synonym_map = {
+                                '三极': '三相',
+                                '四极': '四相',
+                                'TPN': '三相',
+                                'POLE': '相',
+                            }
                             
-                            for text in all_texts:
-                                normalized_text = normalize_text(text)
-                                text_words = set(normalized_text.split())
-                                
-                                common_words = key_words & text_words
-                                if common_words:
-                                    score += len(common_words) * 2
-                                    matched_texts.append(text)
-                                
-                                if len(normalized_key) >= 3:
-                                    if normalized_text in normalized_key:
-                                        score += 5
-                                    if normalized_key in normalized_text:
-                                        score += 5
-                                elif normalized_text == normalized_key:
-                                    score += 10
-                                
-                                if id_text and text == id_text.upper():
-                                    score += 8
-                                
-                                if specification and text == specification.upper():
-                                    score += 6
+                            def normalize_text(text):
+                                result = text.strip().upper()
+                                for old, new in synonym_map.items():
+                                    result = result.replace(old.upper(), new.upper())
+                                return result
                             
-                            entry = component_mapping[mapping_key]
-                            for field in ['line1', 'line2', 'line3', 'line4']:
-                                field_value = entry.get(field, '').upper()
-                                if field_value:
-                                    for text in all_texts:
-                                        normalized_text = normalize_text(text)
-                                        if normalized_text in field_value or field_value in normalized_text:
-                                            score += 3
-                            
-                            if score > best_score and score >= 6:
-                                best_score = score
-                                matched_key = mapping_key
+                            for mapping_key in component_mapping:
+                                normalized_key = normalize_text(mapping_key)
+                                key_words = set(normalized_key.split())
+                                
+                                score = 0
+                                matched_texts = []
+                                
+                                for text in all_texts:
+                                    normalized_text = normalize_text(text)
+                                    text_words = set(normalized_text.split())
+                                    
+                                    common_words = key_words & text_words
+                                    if common_words:
+                                        score += len(common_words) * 2
+                                        matched_texts.append(text)
+                                    
+                                    if len(normalized_key) >= 3:
+                                        if normalized_text in normalized_key:
+                                            score += 5
+                                        if normalized_key in normalized_text:
+                                            score += 5
+                                    elif normalized_text == normalized_key:
+                                        score += 10
+                                    
+                                    if id_text and text == id_text.upper():
+                                        score += 8
+                                    
+                                    if specification and text == specification.upper():
+                                        score += 6
+                                
+                                entry = component_mapping[mapping_key]
+                                for field in ['line1', 'line2', 'line3', 'line4']:
+                                    field_value = entry.get(field, '').upper()
+                                    if field_value:
+                                        for text in all_texts:
+                                            normalized_text = normalize_text(text)
+                                            if normalized_text in field_value or field_value in normalized_text:
+                                                score += 3
+                                
+                                if score > best_score and score >= 6:
+                                    best_score = score
+                                    matched_key = mapping_key
 
-                    if matched_key:
-                        mapping_entry = component_mapping[matched_key]
-                        map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                        map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                        map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                        map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                        print(f"[Mapping Match] Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
-                        
-                        import re
-                        current_match = re.search(r'(\d+A)', specification)
-                        if current_match:
-                            actual_current = current_match.group(1)
-                            map_line1 = re.sub(r'\d+A', actual_current, map_line1)
-                            map_line3 = re.sub(r'\d+A', actual_current, map_line3)
-                        
-                        line1 = map_line1
-                        line2 = map_line2
-                        line3 = map_line3
-                        line4 = map_line4
-                        if not review_reason:
-                            review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
-                    else:
-                        print(f"[Mapping Match] No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
-                        if not review_reason:
-                            review_reason = "未匹配到"
+                        if matched_key:
+                            mapping_entry = component_mapping[matched_key]
+                            map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+                            map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+                            map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+                            map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+                            print(f"[Mapping Match] Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
+                            
+                            import re
+                            current_match = re.search(r'(\d+A)', specification)
+                            if current_match:
+                                actual_current = current_match.group(1)
+                                map_line1 = re.sub(r'\d+A', actual_current, map_line1)
+                                map_line3 = re.sub(r'\d+A', actual_current, map_line3)
+                            
+                            line1 = map_line1
+                            line2 = map_line2
+                            line3 = map_line3
+                            line4 = map_line4
+                            if not review_reason:
+                                review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                        else:
+                            print(f"[Mapping Match] No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
+                            if not review_reason:
+                                review_reason = "未匹配到"
 
                     if specification and not line1:
                         line1 = specification
@@ -705,7 +735,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         "review_reason": review_reason,
                     })
         except Exception as exc:
-            print(f"[MiniMax] Exception for {slot_id}: {exc}", flush=True)
+            print(f"[{provider_name}] Exception for {slot_id}: {exc}", flush=True)
             runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
         
         processed_slots += 1
