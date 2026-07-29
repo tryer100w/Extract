@@ -15,9 +15,9 @@ def create_job_from_upload(
     project_number: str = "",
     cabinet_name: str = "",
 ) -> str:
-    """Create a new job from PDF upload."""
+    """从 PDF 上传创建新任务."""
     try:
-        import fitz  # PyMuPDF
+        import fitz  # PyMuPDF 库
     except ImportError:
         raise RuntimeError("PyMuPDF is required. Install pymupdf before running the service.")
 
@@ -45,9 +45,8 @@ def create_job_from_upload(
             """
             INSERT INTO cabinet_extra.jobs (
                 job_id, employee_id, source_pdf_name, source_pdf_path, created_at, updated_at,
-                status, page_count, pipeline_mode, preview_dpi, export_dpi,
-                project_number, cabinet_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                status, page_count, preview_dpi, export_dpi, project_number, cabinet_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 job_id,
@@ -58,9 +57,7 @@ def create_job_from_upload(
                 created_at,
                 "uploaded",
                 page_count,
-                ctx.pipeline_mode,
-                ctx.preview_dpi,
-                ctx.export_dpi,
+                120, 450,
                 project_number.strip(),
                 cabinet_name.strip(),
             ),
@@ -114,7 +111,7 @@ def list_jobs(
     if where_clauses:
         query += " WHERE " + " AND ".join(where_clauses)
 
-    query += " GROUP BY j.job_id, j.employee_id, j.source_pdf_name, j.source_pdf_path, j.created_at, j.updated_at, j.status, j.page_count, j.pipeline_mode, j.manifest_path, j.slot_summary_path, j.component_summary_path, j.ocr_summary_path, j.excel_path, j.error_message, j.preview_dpi, j.export_dpi, j.project_number, j.cabinet_name ORDER BY j.created_at DESC "
+    query += " GROUP BY j.job_id, j.employee_id, j.source_pdf_name, j.source_pdf_path, j.created_at, j.updated_at, j.status, j.page_count, j.manifest_path, j.slot_summary_path, j.component_summary_path, j.ocr_summary_path, j.excel_path, j.error_message, j.project_number, j.cabinet_name ORDER BY j.created_at DESC "
 
     with ctx.connect() as conn:
         rows = conn.execute(query, args).fetchall()
@@ -126,6 +123,9 @@ def update_job(ctx: AppContext, job_id: str, **fields: Any) -> None:
     if not fields:
         return
     fields["updated_at"] = now_iso()
+    fields = {k: v for k, v in fields.items() if v is not None}
+    if not fields:
+        return
     assignments = ", ".join(f"{key} = ?" for key in fields)
     args = list(fields.values()) + [job_id]
     with ctx.connect() as conn:

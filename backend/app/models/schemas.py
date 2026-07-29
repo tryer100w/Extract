@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import datetime
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -193,7 +194,10 @@ class AppContext:
     def job_root(self, employee_id: str, created_at: str, job_id: str) -> Path:
         """Get job root directory."""
         from ..core.utils import sanitize_token
-        date_part = created_at[:10]
+        if isinstance(created_at, datetime.datetime):
+            date_part = created_at.strftime("%Y-%m-%d")
+        else:
+            date_part = str(created_at)[:10]
         return self.storage_root / sanitize_token(employee_id) / date_part / job_id
 
     def resolve_job_root(self, job_row: dict[str, Any]) -> Path:
@@ -221,11 +225,14 @@ def artifact_relpath(ctx: AppContext, job_row: dict[str, Any], path: Path | str)
 
 def contract_job_meta(job_row: dict[str, Any]) -> dict[str, Any]:
     """Extract job metadata."""
+    created_at = job_row["created_at"]
+    if isinstance(created_at, datetime.datetime):
+        created_at = created_at.isoformat()
     return {
         "job_id": job_row["job_id"],
         "employee_id": job_row["employee_id"],
-        "created_at": job_row["created_at"],
-        "pipeline_mode": job_row["pipeline_mode"],
+        "created_at": created_at,
+        "pipeline_mode": job_row.get("pipeline_mode", "real"),
         "page_count": int(job_row["page_count"]),
     }
 

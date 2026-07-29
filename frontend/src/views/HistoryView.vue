@@ -39,7 +39,6 @@
             <el-option label="等待仓位审核" value="waiting_slot_review" />
             <el-option label="正在检测元件" value="processing_component_yolo" />
             <el-option label="等待元件审核" value="waiting_component_review" />
-            <el-option label="正在OCR识别" value="processing_ocr" />
             <el-option label="正在生成Excel" value="processing_excel" />
             <el-option label="已完成" value="completed" />
             <el-option label="失败" value="failed" />
@@ -139,7 +138,6 @@ const getActionText = (status) => {
     annotating: '标注',
     processing_slot_yolo: '查看',
     processing_component_yolo: '查看',
-    processing_ocr: '查看',
     processing_excel: '查看',
     pending_slot_detection: '仓位检测',
     waiting_slot_review: '仓位审核',
@@ -157,7 +155,6 @@ const goToAnnotate = (job) => {
     router.push(`/slot-review/${job.job_id}`)
   } else if (job.status === 'waiting_component_review' || 
              job.status === 'processing_component_yolo' || 
-             job.status === 'processing_ocr' || 
              job.status === 'processing_excel') {
     router.push(`/component-review/${job.job_id}`)
   } else if (job.status === 'completed') {

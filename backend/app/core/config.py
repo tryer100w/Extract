@@ -1,4 +1,4 @@
-"""Application configuration management - load config from YAML file."""
+"""应用配置管理 - 从 YAML 文件加载配置."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -6,7 +6,7 @@ from typing import Any
 
 
 class ConfigError(Exception):
-    """Base exception for configuration errors."""
+    """配置错误基础异常类."""
 
     def __init__(self, message: str, error_type: str, solution: str):
         super().__init__(message)
@@ -15,89 +15,89 @@ class ConfigError(Exception):
 
 
 class ConfigFileNotFoundError(ConfigError):
-    """Raised when config file does not exist."""
+    """配置文件不存在时抛出."""
 
     def __init__(self, config_path: Path):
-        message = f"Configuration file not found: {config_path}"
+        message = f"配置文件未找到: {config_path}"
         error_type = "CONFIG_FILE_NOT_FOUND"
-        solution = f"Please check if the config file exists at: {config_path}\n" \
-                   f"You can create it by copying from a template or running the setup script."
+        solution = f"请检查配置文件是否存在于: {config_path}\n" \
+                   f"可以通过复制模板或运行初始化脚本来创建."
         super().__init__(message, error_type, solution)
 
 
 class ConfigFileReadError(ConfigError):
-    """Raised when config file cannot be read."""
+    """配置文件无法读取时抛出."""
 
     def __init__(self, config_path: Path, cause: Exception):
-        message = f"Failed to read configuration file: {config_path}\n" \
-                  f"Cause: {str(cause)}"
+        message = f"读取配置文件失败: {config_path}\n" \
+                  f"原因: {str(cause)}"
         error_type = "CONFIG_FILE_READ_ERROR"
-        solution = f"Please check the file permissions and ensure the file is readable.\n" \
-                   f"File path: {config_path}"
+        solution = f"请检查文件权限，确保文件可读.\n" \
+                   f"文件路径: {config_path}"
         super().__init__(message, error_type, solution)
 
 
 class ConfigParseError(ConfigError):
-    """Raised when config file has invalid YAML format."""
+    """配置文件 YAML 格式无效时抛出."""
 
     def __init__(self, config_path: Path, cause: Exception):
-        message = f"Failed to parse configuration file: {config_path}\n" \
-                  f"Cause: {str(cause)}"
+        message = f"解析配置文件失败: {config_path}\n" \
+                  f"原因: {str(cause)}"
         error_type = "CONFIG_PARSE_ERROR"
-        solution = f"Please check the YAML syntax in the config file.\n" \
-                   f"Common issues: missing colons, incorrect indentation, invalid special characters.\n" \
-                   f"File path: {config_path}"
+        solution = f"请检查配置文件中的 YAML 语法.\n" \
+                   f"常见问题: 缺少冒号、缩进不正确、无效的特殊字符.\n" \
+                   f"文件路径: {config_path}"
         super().__init__(message, error_type, solution)
 
 
 class ConfigDependencyError(ConfigError):
-    """Raised when required dependency is missing."""
+    """缺少必要依赖时抛出."""
 
     def __init__(self, dependency: str):
-        message = f"Required dependency '{dependency}' is not installed."
+        message = f"缺少必要的依赖 '{dependency}'."
         error_type = "CONFIG_DEPENDENCY_ERROR"
-        solution = f"Please install the required dependency:\n" \
+        solution = f"请安装必要的依赖:\n" \
                    f"pip install {dependency}"
         super().__init__(message, error_type, solution)
 
 
 class ConfigKeyError(ConfigError):
-    """Raised when a required configuration key is missing."""
+    """缺少必要配置项时抛出."""
 
     def __init__(self, key_path: str):
-        message = f"Missing required configuration key: {key_path}"
+        message = f"缺少必要的配置项: {key_path}"
         error_type = "CONFIG_KEY_ERROR"
-        solution = f"Please add the missing configuration key to config.yaml:\n" \
+        solution = f"请在 config.yaml 中添加缺失的配置项:\n" \
                    f"  {key_path.replace('.', ': ')}"
         super().__init__(message, error_type, solution)
 
 
 class ConfigTypeError(ConfigError):
-    """Raised when a configuration value has incorrect type."""
+    """配置值类型错误时抛出."""
 
     def __init__(self, key_path: str, expected_type: str, actual_value: Any):
-        message = f"Configuration key '{key_path}' has incorrect type.\n" \
-                  f"Expected: {expected_type}, Got: {type(actual_value).__name__} ({actual_value!r})"
+        message = f"配置项 '{key_path}' 的类型不正确.\n" \
+                  f"期望类型: {expected_type}, 实际类型: {type(actual_value).__name__} ({actual_value!r})"
         error_type = "CONFIG_TYPE_ERROR"
-        solution = f"Please correct the value type in config.yaml:\n" \
+        solution = f"请修正 config.yaml 中的值类型:\n" \
                    f"  {key_path.replace('.', ': ')}: <{expected_type}>"
         super().__init__(message, error_type, solution)
 
 
 def load_config(config_path: Path) -> dict[str, Any]:
-    """Load configuration from YAML file.
+    """从 YAML 文件加载配置.
 
-    Args:
-        config_path: Path to the YAML configuration file.
+    参数:
+        config_path: YAML 配置文件路径.
 
-    Returns:
-        Dictionary containing the configuration.
+    返回:
+        包含配置的字典.
 
-    Raises:
-        ConfigFileNotFoundError: If the config file does not exist.
-        ConfigFileReadError: If the config file cannot be read.
-        ConfigParseError: If the config file has invalid YAML format.
-        ConfigDependencyError: If required dependencies (PyYAML) are missing.
+    异常:
+        ConfigFileNotFoundError: 配置文件不存在时抛出.
+        ConfigFileReadError: 配置文件无法读取时抛出.
+        ConfigParseError: 配置文件 YAML 格式无效时抛出.
+        ConfigDependencyError: 缺少必要依赖（PyYAML）时抛出.
     """
     if not config_path.exists():
         raise ConfigFileNotFoundError(config_path)
@@ -117,7 +117,7 @@ def load_config(config_path: Path) -> dict[str, Any]:
         if config is None:
             return {}
         if not isinstance(config, dict):
-            raise ConfigParseError(config_path, ValueError("Config file must contain a YAML dictionary"))
+            raise ConfigParseError(config_path, ValueError("配置文件必须包含 YAML 字典"))
         return config
     except yaml.YAMLError as exc:
         raise ConfigParseError(config_path, exc) from exc
@@ -126,14 +126,14 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 
 def resolve_config_path(base_dir: Path, raw_path: str) -> Path:
-    """Resolve a config path relative to base directory if not absolute.
+    """如果路径不是绝对路径，则相对于基础目录解析.
 
-    Args:
-        base_dir: Base directory for resolving relative paths.
-        raw_path: Path string to resolve.
+    参数:
+        base_dir: 解析相对路径的基础目录.
+        raw_path: 要解析的路径字符串.
 
-    Returns:
-        Resolved absolute path.
+    返回:
+        解析后的绝对路径.
     """
     path = Path(raw_path)
     if not path.is_absolute():
@@ -142,18 +142,18 @@ def resolve_config_path(base_dir: Path, raw_path: str) -> Path:
 
 
 def get_config_value(config: dict[str, Any], key_path: str, required: bool = True) -> Any:
-    """Get a config value using dot-separated key path.
+    """使用点分隔的键路径获取配置值.
 
-    Args:
-        config: Configuration dictionary.
-        key_path: Dot-separated key path (e.g., "app.port").
-        required: Whether the key is required.
+    参数:
+        config: 配置字典.
+        key_path: 点分隔的键路径（例如 "app.port"）.
+        required: 键是否为必需项.
 
-    Returns:
-        The configuration value.
+    返回:
+        配置值.
 
-    Raises:
-        ConfigKeyError: If the key is required but not found.
+    异常:
+        ConfigKeyError: 键为必需项但未找到时抛出.
     """
     keys = key_path.split(".")
     value: Any = config
@@ -170,19 +170,19 @@ def get_config_value(config: dict[str, Any], key_path: str, required: bool = Tru
 
 
 def get_config_int(config: dict[str, Any], key_path: str, required: bool = True) -> int:
-    """Get a config value as integer.
+    """获取配置值并转换为整数.
 
-    Args:
-        config: Configuration dictionary.
-        key_path: Dot-separated key path.
-        required: Whether the key is required.
+    参数:
+        config: 配置字典.
+        key_path: 点分隔的键路径.
+        required: 键是否为必需项.
 
-    Returns:
-        The configuration value as integer.
+    返回:
+        配置值的整数形式.
 
-    Raises:
-        ConfigKeyError: If the key is required but not found.
-        ConfigTypeError: If the value is not an integer.
+    异常:
+        ConfigKeyError: 键为必需项但未找到时抛出.
+        ConfigTypeError: 值不是整数时抛出.
     """
     value = get_config_value(config, key_path, required)
     if value is None:
@@ -195,19 +195,19 @@ def get_config_int(config: dict[str, Any], key_path: str, required: bool = True)
 
 
 def get_config_str(config: dict[str, Any], key_path: str, required: bool = True) -> str:
-    """Get a config value as string.
+    """获取配置值并转换为字符串.
 
-    Args:
-        config: Configuration dictionary.
-        key_path: Dot-separated key path.
-        required: Whether the key is required.
+    参数:
+        config: 配置字典.
+        key_path: 点分隔的键路径.
+        required: 键是否为必需项.
 
-    Returns:
-        The configuration value as string.
+    返回:
+        配置值的字符串形式.
 
-    Raises:
-        ConfigKeyError: If the key is required but not found.
-        ConfigTypeError: If the value is not a string.
+    异常:
+        ConfigKeyError: 键为必需项但未找到时抛出.
+        ConfigTypeError: 值不是字符串时抛出.
     """
     value = get_config_value(config, key_path, required)
     if value is None:

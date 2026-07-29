@@ -50,7 +50,9 @@ export const reviewApi = {
   
   getComponentResult: (jobId) => api.get(`/jobs/${jobId}/component-result`),
   
-  detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data)
+  detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
+    timeout: 300000
+  })
 }
 
 // Pipeline

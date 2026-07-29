@@ -1,4 +1,4 @@
-"""Jobs router."""
+"""任务路由."""
 import os
 import json
 from pathlib import Path
@@ -12,12 +12,12 @@ router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
 def _get_storage_root(request: Request) -> Path:
-    """Resolve storage root from the AppContext (single source of truth).
+    """从 AppContext 解析存储根目录（单一数据源）.
 
-    Using request.app.state.ctx.storage_root guarantees the same absolute
-    path used at startup (main.py:48) instead of re-deriving it via
-    Path(__file__).parent.parent... which is one level too shallow when
-    the caller is in backend/app/routers/.
+    使用 request.app.state.ctx.storage_root 确保使用与启动时
+    （main.py:48）相同的绝对路径，而不是通过
+    Path(__file__).parent.parent... 重新推导，因为当调用方在
+    backend/app/routers/ 中时，该路径会浅一层.
     """
     return Path(request.app.state.ctx.storage_root)
 
@@ -36,6 +36,15 @@ def get_db():
 class JobCreate(BaseModel):
     employee_id: str
     source_pdf_name: str
+
+def _format_dt(val):
+    """将datetime对象转为ISO格式字符串."""
+    if val is None:
+        return ""
+    if isinstance(val, datetime):
+        return val.isoformat()
+    return str(val)
+
 
 class JobResponse(BaseModel):
     job_id: str
@@ -96,8 +105,8 @@ async def list_jobs(
                     "employee_id": row["employee_id"],
                     "source_pdf_name": row["source_pdf_name"],
                     "status": row["status"],
-                    "created_at": row["created_at"] or "",
-                    "updated_at": row["updated_at"] or "",
+                    "created_at": _format_dt(row["created_at"]),
+                    "updated_at": _format_dt(row["updated_at"]),
                     "page_count": row["page_count"] or 0,
                     "project_number": row["project_number"] or "",
                     "cabinet_name": row["cabinet_name"] or ""
@@ -143,7 +152,6 @@ async def create_job(
         f.write(payload)
 
     now_str = datetime.now().isoformat()
-    pipeline_mode = os.getenv("PIPELINE_MODE", "real")
     
     try:
         ctx = request.app.state.ctx
@@ -153,24 +161,22 @@ async def create_job(
                 INSERT INTO cabinet_extra.jobs
                 (job_id, employee_id, source_pdf_name, status, created_at, updated_at,
                  page_count, project_number, cabinet_name, source_pdf_path,
-                 pipeline_mode, preview_dpi, export_dpi)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 preview_dpi, export_dpi)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING created_at, updated_at
             """, (job_id, employee_id, pdf_file.filename, "uploaded",
                   now_str, now_str, page_count,
                   project_number, cabinet_name, str(file_path),
-                  pipeline_mode, 120, 450))
+                  120, 450))
             row = cur.fetchone()
-            created_at = row["created_at"]
-            updated_at = row["updated_at"]
             conn.commit()
             return {
                 "job_id": job_id,
                 "employee_id": employee_id,
                 "source_pdf_name": pdf_file.filename,
                 "status": "uploaded",
-                "created_at": created_at,
-                "updated_at": updated_at,
+                "created_at": now_str,
+                "updated_at": now_str,
                 "page_count": page_count,
                 "project_number": project_number,
                 "cabinet_name": cabinet_name
@@ -198,8 +204,8 @@ async def get_job(request: Request, job_id: str):
                 "employee_id": row["employee_id"],
                 "source_pdf_name": row["source_pdf_name"],
                 "status": row["status"],
-                "created_at": row["created_at"] or "",
-                "updated_at": row["updated_at"] or "",
+                "created_at": _format_dt(row["created_at"]),
+                "updated_at": _format_dt(row["updated_at"]),
                 "page_count": row["page_count"] or 0,
                 "project_number": row["project_number"] or "",
                 "cabinet_name": row["cabinet_name"] or ""
@@ -250,7 +256,7 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
 
 @router.post("/{job_id}/process")
 async def process_job(request: Request, job_id: str, background_tasks: BackgroundTasks):
-    """Process a job through the pipeline (slot detection, OCR, component detection, fusion)."""
+    """通过管道处理任务（仓位检测、OCR、元件检测、融合）."""
     from ..services.pipeline_service import process_job_pipeline
     
     try:
@@ -721,26 +727,50 @@ async def detect_single_slot(request: Request, job_id: str):
         if not crop_abs_path.exists():
             raise HTTPException(status_code=404, detail="Slot crop image not found")
         
-        from ..services.minimax_api_service import create_minimax_service, load_component_mapping
-        import os
+        from ..services.pipeline_service import _get_component_api_service
         
+        api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
+        
+        api_service = None
         try:
-            minimax_service = create_minimax_service(ctx.config)
+            api_service = _get_component_api_service(ctx.config, api_provider)
         except Exception as exc:
-            return {"error": f"MiniMax service initialization failed: {exc}", "components": []}
+            return {"error": f"API service initialization failed: {exc}", "components": []}
+        
+        from ..services.minimax_api_service import load_component_mapping
         
         mapping_path = Path(os.getenv("COMPONENT_MAPPING_PATH", "./config/元件映射表.md"))
+        if not mapping_path.is_absolute():
+            mapping_path = ctx.base_dir / mapping_path
         component_mapping = load_component_mapping(mapping_path)
         
-        result = minimax_service.extract_components_from_image(crop_abs_path, component_mapping)
-        
-        if "error" in result:
-            return {"error": result["error"], "components": []}
-        
-        components = result.get("components", [])
-        
+        slot_id = f"roi_{roi_index}_slot_{slot_index:03d}"
+        print(f"[detect_single_slot] 开始检测 {slot_id}, provider={api_provider}", flush=True)
+
+        if api_provider == "doubao":
+            # 与 pipeline 一致：use_keys_only=True 只发送映射表关键字，避免 prompt 过大
+            result = api_service.extract_components_from_image(
+                crop_abs_path, component_mapping=component_mapping, use_keys_only=True
+            )
+            if "error" in result:
+                print(f"[detect_single_slot] 检测失败: {result['error']}", flush=True)
+                return {"error": result["error"], "components": []}
+
+            # 使用 fill_mapping_details 填充 line1-line4（含模糊匹配）
+            slot_result = {"slot_id": slot_id, **result}
+            filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+            slot_result = filled.get(slot_id, slot_result)
+
+            components = slot_result.get("components", [])
+        else:
+            # 非 doubao provider：原有检测 + 自定义匹配逻辑
+            result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
+            if "error" in result:
+                return {"error": result["error"], "components": []}
+            components = result.get("components", [])
+
         processed_components = []
-        for idx, comp in enumerate(components):
+        for comp in components:
             id_text = comp.get("id_text", "").strip()
             line_name = comp.get("line_name", "").strip()
             specification = comp.get("specification", "").strip()
@@ -751,96 +781,118 @@ async def detect_single_slot(request: Request, job_id: str):
             top_left_corner = comp.get("top_left_corner", "").strip()
             top_right_corner = comp.get("top_right_corner", "").strip()
             review_reason = comp.get("review_reason", "").strip()
-            
-            matched_key = None
-            best_score = 0
-            if component_mapping:
-                all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
-                all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
-                
-                synonym_map = {
-                    '三极': '三相',
-                    '四极': '四相',
-                    'TPN': '三相',
-                    'POLE': '相',
-                }
-                
-                def normalize_text(text):
-                    result = text.strip().upper()
-                    for old, new in synonym_map.items():
-                        result = result.replace(old.upper(), new.upper())
-                    return result
-                
-                for mapping_key in component_mapping:
-                    normalized_key = normalize_text(mapping_key)
-                    key_words = set(normalized_key.split())
-                    
-                    score = 0
-                    for text in all_texts:
-                        normalized_text = normalize_text(text)
-                        text_words = set(normalized_text.split())
-                        
-                        common_words = key_words & text_words
-                        if common_words:
-                            score += len(common_words) * 2
-                        
-                        if normalized_text in normalized_key:
-                            score += 5
-                        if normalized_key in normalized_text:
-                            key_len = len(normalized_key)
-                            text_len = len(normalized_text)
-                            if key_len >= 3 or key_len == text_len:
+
+            # 非 doubao provider 使用自定义匹配逻辑（doubao 已由 fill_mapping_details 处理）
+            if api_provider != "doubao" and component_mapping:
+                matched_key = None
+                best_score = 0
+                matched_mapping_key = comp.get("matched_mapping_key", "").strip()
+                if matched_mapping_key and matched_mapping_key in component_mapping:
+                    matched_key = matched_mapping_key
+                elif matched_mapping_key:
+                    for mapping_key in component_mapping:
+                        if matched_mapping_key.strip().upper() == mapping_key.strip().upper():
+                            matched_key = mapping_key
+                            break
+
+                if not matched_key:
+                    all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
+                    all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
+
+                    synonym_map = {
+                        '三极': '三相',
+                        '四极': '四相',
+                        'TPN': '三相',
+                        'POLE': '相',
+                    }
+
+                    def normalize_text(text):
+                        result = text.strip().upper()
+                        for old, new in synonym_map.items():
+                            result = result.replace(old.upper(), new.upper())
+                        return result
+
+                    def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
+                        """检查是否存在至少min_len个连续相同的字符."""
+                        if len(s1) < min_len or len(s2) < min_len:
+                            return False
+                        for i in range(len(s1) - min_len + 1):
+                            substring = s1[i:i + min_len]
+                            if substring in s2:
+                                return True
+                        return False
+
+                    for mapping_key in component_mapping:
+                        normalized_key = normalize_text(mapping_key)
+                        key_words = set(normalized_key.split())
+
+                        score = 0
+                        for text in all_texts:
+                            normalized_text = normalize_text(text)
+                            text_words = set(normalized_text.split())
+
+                            common_words = key_words & text_words
+                            # 只统计长度>=3的单词作为有效匹配
+                            meaningful_words = {w for w in common_words if len(w) >= 3}
+                            if meaningful_words:
+                                score += len(meaningful_words) * 2
+
+                            if normalized_text == normalized_key:
+                                score += 10
+                            # 包含关系检查：要求至少3个连续字符匹配
+                            elif _has_consecutive_match(normalized_text, normalized_key):
                                 score += 5
-                        
-                        if id_text and text == id_text.upper():
-                            score += 8
-                        
-                        if specification and text == specification.upper():
-                            score += 6
-                    
-                    entry = component_mapping[mapping_key]
-                    for field in ['line1', 'line2', 'line3', 'line4']:
-                        field_value = entry.get(field, '').upper()
-                        if field_value:
-                            for text in all_texts:
-                                normalized_text = normalize_text(text)
-                                if normalized_text in field_value or field_value in normalized_text:
-                                    score += 3
-                    
-                    if score > best_score:
-                        best_score = score
-                        matched_key = mapping_key
-            
-            if matched_key:
-                mapping_entry = component_mapping[matched_key]
-                map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                
-                import re
-                current_match = re.search(r'(\d+A)', specification)
-                if current_match:
-                    actual_current = current_match.group(1)
-                    map_line1 = re.sub(r'\d+A', actual_current, map_line1)
-                    map_line3 = re.sub(r'\d+A', actual_current, map_line3)
-                
-                line1 = map_line1
-                line2 = map_line2
-                line3 = map_line3
-                line4 = map_line4
-                if not review_reason:
-                    review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
-            else:
-                if not review_reason:
-                    review_reason = "未匹配到"
-            
+
+                            if id_text and text == id_text.upper():
+                                score += 8
+
+                            if specification and text == specification.upper():
+                                score += 6
+
+                        entry = component_mapping[mapping_key]
+                        for field in ['line1', 'line2', 'line3', 'line4']:
+                            field_value = entry.get(field, '').upper()
+                            if field_value:
+                                for text in all_texts:
+                                    normalized_text = normalize_text(text)
+                                    # 字段包含检查：要求至少3个连续字符匹配
+                                    if _has_consecutive_match(normalized_text, field_value):
+                                        score += 3
+
+                        if score > best_score:
+                            best_score = score
+                            matched_key = mapping_key
+
+                if matched_key:
+                    mapping_entry = component_mapping[matched_key]
+                    map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+                    map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+                    map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+                    map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+
+                    import re
+                    current_match = re.search(r'(\d+A)', specification)
+                    if current_match:
+                        actual_current = current_match.group(1)
+                        map_line1 = re.sub(r'\d+A', actual_current, map_line1)
+                        map_line3 = re.sub(r'\d+A', actual_current, map_line3)
+
+                    line1 = map_line1
+                    line2 = map_line2
+                    line3 = map_line3
+                    line4 = map_line4
+                    if not review_reason:
+                        review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                else:
+                    if not review_reason:
+                        review_reason = "未匹配到"
+
             if specification and not line1:
                 line1 = specification
-            
+
             if not top_left_corner:
                 top_left_corner = id_text
-            
+
             processed_components.append({
                 "score": comp.get("confidence", 0.8),
                 "bbox_px": [0, 0, 0, 0],
@@ -855,6 +907,8 @@ async def detect_single_slot(request: Request, job_id: str):
                 "line_name": line_name,
                 "specification": specification,
             })
+
+        print(f"[detect_single_slot] 检测完成 {slot_id}, 共 {len(processed_components)} 个元件", flush=True)
         
         return {
             "status": "ok",
@@ -884,7 +938,7 @@ async def save_component_review(request: Request, job_id: str):
         ctx = request.app.state.ctx
         with ctx.connect() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT job_id, employee_id, component_summary_path, slot_summary_path, created_at, pipeline_mode, page_count FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
+            cur.execute("SELECT job_id, employee_id, component_summary_path, slot_summary_path, created_at, page_count FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="Job not found")

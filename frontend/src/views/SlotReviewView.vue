@@ -36,7 +36,6 @@
           </el-button>
           <el-button type="danger" size="small" @click="deleteSelectedSlot" :disabled="!selectedSlot">删除选中</el-button>
           <el-button type="info" size="small" @click="clearSelection">取消选择</el-button>
-          <el-button type="warning" size="small" @click="showEditForm = true" :disabled="!selectedSlot">修改坐标</el-button>
         </div>
 
         <div v-for="(roi, roiIndex) in slotData.rois" :key="roi.roi_id" class="roi-section">
@@ -44,7 +43,7 @@
           <div class="preview-scroll">
             <div class="canvas-container">
               <canvas
-                :ref="el => setCanvasRef(el, roiIndex)"
+                :ref="(el) => setCanvasRef(el, roiIndex)"
                 @mousedown="startDraw($event, roiIndex)"
                 @mousemove="drawing($event, roiIndex)"
                 @mouseup="endDraw($event, roiIndex)"
@@ -62,27 +61,6 @@
       </template>
     </el-card>
 
-    <el-dialog title="修改仓位坐标" v-model="showEditForm" width="400px">
-      <el-form :model="editSlotForm" label-width="80px">
-        <el-form-item label="X0">
-          <el-input-number v-model="editSlotForm.x0" :min="0" :max="10000" />
-        </el-form-item>
-        <el-form-item label="Y0">
-          <el-input-number v-model="editSlotForm.y0" :min="0" :max="10000" />
-        </el-form-item>
-        <el-form-item label="X1">
-          <el-input-number v-model="editSlotForm.x1" :min="0" :max="10000" />
-        </el-form-item>
-        <el-form-item label="Y1">
-          <el-input-number v-model="editSlotForm.y1" :min="0" :max="10000" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="showEditForm = false">取消</el-button>
-        <el-button type="primary" @click="saveSlotEdit">保存</el-button>
-      </template>
-    </el-dialog>
-
     <el-dialog title="确认添加仓位" v-model="showAddConfirm" width="350px">
       <div class="add-confirm-content">
         <p>确定要添加这个仓位吗？</p>
@@ -97,7 +75,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick, reactive, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi } from '@/api'
@@ -122,9 +100,7 @@ const isAddMode = ref(false)
 const selectedSlot = ref(null)
 const selectedRoiIndex = ref(-1)
 const selectedSlotIndex = ref(-1)
-const showEditForm = ref(false)
 const showAddConfirm = ref(false)
-const editSlotForm = reactive({ x0: 0, y0: 0, x1: 0, y1: 0 })
 
 const isDrawing = ref(false)
 const drawingStart = ref({ x: 0, y: 0 })
@@ -327,10 +303,6 @@ const selectSlot = (roi, slot, roiIndex, slotIndex) => {
     selectedSlot.value = slot
     selectedRoiIndex.value = roiIndex
     selectedSlotIndex.value = slotIndex
-    editSlotForm.x0 = slot.bbox_px[0]
-    editSlotForm.y0 = slot.bbox_px[1]
-    editSlotForm.x1 = slot.bbox_px[2]
-    editSlotForm.y1 = slot.bbox_px[3]
     drawAllSlots(roiIndex)
   }
 }
@@ -353,22 +325,6 @@ const deleteSelectedSlot = () => {
   ElMessage.success('仓位已删除')
   drawAllSlots(selectedRoiIndex.value)
   clearSelection()
-}
-
-const saveSlotEdit = () => {
-  if (!selectedSlot.value || selectedRoiIndex.value < 0) return
-  
-  const roi = slotData.value.rois[selectedRoiIndex.value]
-  const slot = roi.slots[selectedSlotIndex.value]
-  
-  const bbox = normalizeBBox([editSlotForm.x0, editSlotForm.y0, editSlotForm.x1, editSlotForm.y1], selectedRoiIndex.value)
-  slot.bbox_px = bbox
-  slot.source = 'manual'
-  
-  setSlotData(jobId, JSON.parse(JSON.stringify(slotData.value)))
-  ElMessage.success('仓位坐标已更新')
-  drawAllSlots(selectedRoiIndex.value)
-  showEditForm.value = false
 }
 
 const startDraw = (e, roiIndex) => {

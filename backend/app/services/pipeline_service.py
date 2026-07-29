@@ -51,14 +51,14 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
 
     current_status = job_row.get("status", "")
 
-    # Refuse to re-enter if a previous run is still in-flight
+    # 如果之前的任务仍在进行中，则拒绝重新进入
     in_flight_prefixes = ("processing_", "uploaded", "annotating", "queued")
     if current_status.startswith(in_flight_prefixes):
         print(f"[pipeline] {job_id} already in-flight (status={current_status}); skipping", flush=True)
         return
 
     try:
-        # Only mark as processing_export when starting from a fresh state
+        # 仅在新状态开始时标记为 processing_export
         if current_status not in ("waiting_slot_review", "waiting_component_review", "completed"):
             update_job(ctx, job_id, status="processing_export", error_message=None)
 
@@ -67,14 +67,14 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
         job_row = get_job(ctx, job_id)
         if job_row is None:
             return
-        if job_row["pipeline_mode"] == "mock":
+        if job_row.get("pipeline_mode", "real") == "mock":
             run_mock_pipeline(ctx, job_row, manifest_path)
         else:
             run_real_pipeline(ctx, job_row, manifest_path)
     except Exception as exc:
         tb = traceback.format_exc()
         print(tb, flush=True)
-        update_job(ctx, job_id, status="failed", error_message=tb)
+        update_job(ctx, job_id, status="failed")
 
 
 def run_mock_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> None:
@@ -436,11 +436,23 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
     )
 
 
-def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
-    """Run component detection pipeline using Doubao Seed 1.6 Vision (default), MiniMax M3, or Local GLM-4.6V-Flash."""
-    from .minimax_api_service import create_minimax_service, load_component_mapping
+def _get_component_api_service(config: dict, api_provider: str):
+    """根据配置创建元件检测API服务."""
+    from .minimax_api_service import create_minimax_service
     from .doubao_api_service import create_doubao_service
     from .local_glm_service import create_local_glm_service
+
+    if api_provider == "minimax":
+        return create_minimax_service(config)
+    elif api_provider == "local_glm":
+        return create_local_glm_service(config)
+    else:
+        return create_doubao_service(config)
+
+
+def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
+    """Run component detection pipeline using Doubao Seed 1.6 Vision (default), MiniMax M3, or Local GLM-4.6V-Flash."""
+    from .minimax_api_service import load_component_mapping
 
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
@@ -474,31 +486,13 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
 
     try:
-        if api_provider == "minimax":
-            print(f"[MiniMax] Creating MiniMax API service...", flush=True)
-            api_service = create_minimax_service(ctx.config)
-            print(f"[MiniMax] MiniMax API service created successfully", flush=True)
-            runtime_notes.append("Using MiniMax M3 for component extraction")
-        elif api_provider == "local_glm":
-            print(f"[LocalGLM] Creating Local GLM-4.6V-Flash service...", flush=True)
-            api_service = create_local_glm_service(ctx.config)
-            print(f"[LocalGLM] Local GLM service created successfully", flush=True)
-            runtime_notes.append("Using Local GLM-4.6V-Flash for component extraction")
-        else:
-            print(f"[Doubao] Creating Doubao Seed 1.6 Vision API service...", flush=True)
-            api_service = create_doubao_service(ctx.config)
-            print(f"[Doubao] Doubao API service created successfully", flush=True)
-            runtime_notes.append("Using Doubao Seed 1.6 Vision for component extraction")
+        print(f"[{api_provider.upper()}] Creating API service...", flush=True)
+        api_service = _get_component_api_service(ctx.config, api_provider)
+        print(f"[{api_provider.upper()}] API service created successfully", flush=True)
+        runtime_notes.append(f"Using {api_provider} for component extraction")
     except Exception as exc:
-        if api_provider == "minimax":
-            component_backend_error = f"MiniMax service initialization failed: {exc}"
-            print(f"[MiniMax] Error: {component_backend_error}", flush=True)
-        elif api_provider == "local_glm":
-            component_backend_error = f"Local GLM service initialization failed: {exc}"
-            print(f"[LocalGLM] Error: {component_backend_error}", flush=True)
-        else:
-            component_backend_error = f"Doubao service initialization failed: {exc}"
-            print(f"[Doubao] Error: {component_backend_error}", flush=True)
+        component_backend_error = f"{api_provider} service initialization failed: {exc}"
+        print(f"[{api_provider.upper()}] Error: {component_backend_error}", flush=True)
         runtime_notes.append(component_backend_error)
         return {
             "schema_version": PIPELINE_SCHEMA_VERSION,
@@ -543,17 +537,27 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     
     provider_name = "MiniMax" if api_provider == "minimax" else "Doubao"
     
-    image_paths = [task["crop_abs_path"] for task in slot_tasks]
-    slot_ids = [task["slot_id"] for task in slot_tasks]
+    results = {}
     
     if api_provider == "doubao":
-        print(f"[Doubao] Using multi-slot API for {len(slot_tasks)} slots (keys-only mapping)...", flush=True)
-        results = api_service.extract_components_multi_slot(
-            image_paths, slot_ids, component_mapping=component_mapping, max_images_per_request=4
-        )
-        print(f"[Doubao] Multi-slot API completed, filling mapping details...", flush=True)
-        results = api_service.fill_mapping_details(results, component_mapping)
+        total = len(slot_tasks)
+        for task_idx, task in enumerate(slot_tasks):
+            slot_id = task["slot_id"]
+            crop_path = task["crop_abs_path"]
+            print(f"[Doubao] 单个检测 {task_idx + 1}/{total}: {slot_id}", flush=True)
+            
+            result = api_service.extract_components_from_image(
+                crop_path, component_mapping=component_mapping, use_keys_only=True
+            )
+            
+            slot_result = {"slot_id": slot_id, **result}
+            filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+            slot_result = filled.get(slot_id, slot_result)
+            
+            results[slot_id] = slot_result
     else:
+        image_paths = [task["crop_abs_path"] for task in slot_tasks]
+        slot_ids = [task["slot_id"] for task in slot_tasks]
         print(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
         results_list = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
         results = {slot_ids[i]: {"slot_id": slot_ids[i], **results_list[i]} for i in range(len(slot_ids))}
@@ -637,6 +641,15 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                                     result = result.replace(old.upper(), new.upper())
                                 return result
                             
+                            def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
+                                """检查是否存在至少min_len个连续相同的字符."""
+                                if len(s1) < min_len or len(s2) < min_len:
+                                    return False
+                                for i in range(len(s1) - min_len + 1):
+                                    if s1[i:i + min_len] in s2:
+                                        return True
+                                return False
+                            
                             for mapping_key in component_mapping:
                                 normalized_key = normalize_text(mapping_key)
                                 key_words = set(normalized_key.split())
@@ -649,17 +662,18 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                                     text_words = set(normalized_text.split())
                                     
                                     common_words = key_words & text_words
-                                    if common_words:
-                                        score += len(common_words) * 2
+                                    # 只统计长度>=3的单词作为有效匹配
+                                    meaningful_words = {w for w in common_words if len(w) >= 3}
+                                    if meaningful_words:
+                                        score += len(meaningful_words) * 2
                                         matched_texts.append(text)
                                     
-                                    if len(normalized_key) >= 3:
-                                        if normalized_text in normalized_key:
+                                    # 包含关系检查：要求至少3个连续字符匹配
+                                    if _has_consecutive_match(normalized_text, normalized_key):
+                                        if len(normalized_text) <= len(normalized_key):
                                             score += 5
-                                        if normalized_key in normalized_text:
+                                        else:
                                             score += 5
-                                    elif normalized_text == normalized_key:
-                                        score += 10
                                     
                                     if id_text and text == id_text.upper():
                                         score += 8
@@ -673,7 +687,8 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                                     if field_value:
                                         for text in all_texts:
                                             normalized_text = normalize_text(text)
-                                            if normalized_text in field_value or field_value in normalized_text:
+                                            # 字段包含检查：要求至少3个连续字符匹配
+                                            if _has_consecutive_match(normalized_text, field_value):
                                                 score += 3
                                 
                                 if score > best_score and score >= 6:
@@ -712,9 +727,8 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     if not top_left_corner:
                         top_left_corner = id_text
 
-                    has_valid_text = any([specification, id_text, line_name, line1, line2, line3, line4])
-                    if not has_valid_text:
-                        print(f"[Filter] Skipping component with no valid text: id_text='{id_text}', specification='{specification}'", flush=True)
+                    if not specification and not id_text and not line1:
+                        print(f"[Filter] Skipping completely empty component", flush=True)
                         continue
 
                     component_detections.append({
@@ -1262,7 +1276,7 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
 
             candidate_count_raw = len(detections)
             
-            # Deduplication
+            # 去重处理
             slot_dedup_cfg = ((ctx.config.get("dedup") or {}).get("slot") or {})
             if bool(slot_dedup_cfg.get("enabled", True)):
                 from ..modules.fusion_ocr import deduplicate_slots

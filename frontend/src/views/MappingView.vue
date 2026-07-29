@@ -68,7 +68,7 @@
 <script setup>
 import { ref, reactive } from 'vue'
 import { componentMappingApi } from '@/api'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 
 const loading = ref(false)
 const mappings = ref([])
@@ -140,7 +140,7 @@ const saveMapping = async () => {
 }
 
 const deleteMapping = (row) => {
-  ElMessage.confirm('确定要删除该映射项吗？', '提示', {
+  ElMessageBox.confirm('确定要删除该映射项吗？', '提示', {
     type: 'warning'
   }).then(async () => {
     try {

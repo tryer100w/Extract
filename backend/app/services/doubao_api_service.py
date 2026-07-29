@@ -1,4 +1,4 @@
-"""Doubao Seed 1.6 Vision API service for component extraction from slot images."""
+"""豆包 Seed 1.6 视觉 API 服务，用于从仓位图片提取元件信息."""
 from __future__ import annotations
 
 import base64
@@ -14,12 +14,12 @@ from openai import OpenAI
 
 
 class DoubaoAPIError(Exception):
-    """Raised when Doubao API call fails."""
+    """豆包 API 调用失败时抛出."""
     pass
 
 
 class DoubaoAPIService:
-    """Service for calling Doubao Seed 1.6 Vision API to extract component information."""
+    """调用豆包 Seed 1.6 视觉 API 提取元件信息的服务."""
 
     def __init__(self, api_key: str, base_url: str = "https://ark.cn-beijing.volces.com/api/v3"):
         self.api_key = api_key
@@ -36,7 +36,7 @@ class DoubaoAPIService:
         )
 
     def _build_prompt_with_keys_only(self, component_mapping: Dict[str, Dict[str, str]]) -> str:
-        """Build prompt with only mapping keys (no line1-line4 details) for first phase."""
+        """构建仅包含映射键的提示词（第一阶段，不含 line1-line4 详情）."""
         if not component_mapping:
             return ""
         keys_text = "\n参考元件映射表关键字（仅用于匹配，匹配成功后后台填充详细信息）：\n"
@@ -45,7 +45,7 @@ class DoubaoAPIService:
         return keys_text
 
     def _build_prompt_full(self, component_mapping: Dict[str, Dict[str, str]], matched_keys: List[str] = None) -> str:
-        """Build prompt with full mapping entries for specified keys only."""
+        """为指定键构建包含完整映射条目的提示词."""
         if not component_mapping:
             return ""
         
@@ -72,7 +72,7 @@ class DoubaoAPIService:
         return mapping_text
 
     def _extract_json_from_response(self, content: str) -> Optional[Dict]:
-        """Extract JSON from API response."""
+        """从 API 响应中提取 JSON."""
         start_idx = content.find("{")
         end_idx = content.rfind("}") + 1
         if start_idx >= 0 and end_idx > start_idx:
@@ -85,16 +85,16 @@ class DoubaoAPIService:
 
     def extract_components_from_image(self, image_path: Path, component_mapping: Dict[str, Dict[str, str]] = None, 
                                      use_keys_only: bool = False, matched_keys: List[str] = None) -> Dict[str, Any]:
-        """Extract component information from a slot image using Doubao Seed 1.6 Vision.
+        """使用豆包 Seed 1.6 视觉 API 从仓位图片提取元件信息.
 
-        Args:
-            image_path: Path to the slot crop image.
-            component_mapping: Optional component mapping dictionary for reference.
-            use_keys_only: If True, only send mapping keys to reduce tokens.
-            matched_keys: If provided, only send full details for these keys.
+        参数:
+            image_path: 仓位裁剪图片的路径.
+            component_mapping: 可选的元件映射字典作为参考.
+            use_keys_only: 如果为 True，仅发送映射键以减少 token.
+            matched_keys: 如果提供，仅发送这些键的完整详情.
 
-        Returns:
-            Dictionary containing extracted component information in JSON format.
+        返回:
+            包含提取元件信息的 JSON 格式字典.
         """
         if not image_path.exists():
             return {"error": "Image file not found", "components": []}
@@ -130,6 +130,8 @@ class DoubaoAPIService:
 12. 不要返回不存在的元件信息
 13. 注意，仓号只能为'#'+数字的形式,如'#1H'、'#2A'等
 14. 被矩形包围的'A'和'V'不要识别为电流表和电压表。
+15. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
+16. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
 
 {mapping_text}
 
@@ -335,6 +337,8 @@ class DoubaoAPIService:
 9. 不要返回不存在的元件信息
 10. 电流电压数值匹配规则：对于800A、630A、400A、160A、100V、200V等电流电压数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流电压数值不同，则视为匹配成功，使用图片中识别到的实际电流电压数值替换映射表中的数值
 11. 注意，仓号只能为'#'+数字的形式,如'#1H'、'#2A'等
+12. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
+13. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
 {mapping_text}
 
 请严格按照以下JSON格式返回结果，不要包含任何额外的解释或markdown格式：
@@ -460,15 +464,48 @@ class DoubaoAPIService:
 
         for slot_id, result in results.items():
             components = result.get("components", [])
+            # 过滤后保留的组件
+            filtered_components = []
             for comp in components:
+                # 防御性过滤：只有当四个文字字段（specification / line_name / id_text / matched_mapping_key）
+                # 全部为空时，才视为"无文字标识的纯几何符号"，不是元件。
+                # 单字符如 T/N/E/H 也是有效元件标识（L1/L2/L3 中的 L.T 实际为 L 和 T 两个独立指示灯），
+                # 不能仅凭字段长度过短就过滤。
+                raw_texts = [
+                    (comp.get("specification") or "").strip(),
+                    (comp.get("line_name") or "").strip(),
+                    (comp.get("id_text") or "").strip(),
+                    (comp.get("matched_mapping_key") or "").strip(),
+                ]
+                if not any(raw_texts):
+                    comp["review_reason"] = "非元件标识"
+                    print(f"[fill_mapping_details] 过滤非元件（无文字标识）: spec='{comp.get('specification', '')}', line_name='{comp.get('line_name', '')}'", flush=True)
+                    # 仍然保留，作为已分类的"非元件标识"，便于前端过滤或展示
+                    filtered_components.append(comp)
+                    continue
+
                 matched_key = comp.get("matched_mapping_key", "").strip()
+                mapping_entry = None
+
                 if matched_key and matched_key in component_mapping:
                     mapping_entry = component_mapping[matched_key]
-                    comp["line1"] = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                    comp["line2"] = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                    comp["line3"] = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                    comp["line4"] = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                    
+                elif matched_key:
+                    for actual_key in component_mapping:
+                        if matched_key.strip().upper() == actual_key.strip().upper():
+                            mapping_entry = component_mapping[actual_key]
+                            matched_key = actual_key
+                            break
+
+                if not mapping_entry:
+                    fuzzy_key = self._find_mapping_key(comp, component_mapping)
+                    if fuzzy_key:
+                        mapping_entry = component_mapping[fuzzy_key]
+                        matched_key = fuzzy_key
+                        print(f"[fill_mapping_details] 类型模糊匹配: '{comp.get('specification', '')}' -> '{fuzzy_key}'", flush=True)
+
+                if mapping_entry:
+                    self._apply_mapping_entry(comp, mapping_entry, matched_key)
+
                     specification = comp.get("specification", "")
                     current_match = re.search(r'(\d+A)', specification)
                     if current_match:
@@ -477,7 +514,7 @@ class DoubaoAPIService:
                             line_value = comp.get(line_key, "")
                             if re.search(r'\d+A', line_value):
                                 comp[line_key] = re.sub(r'\d+A', actual_current, line_value)
-                    
+
                     voltage_match = re.search(r'(\d+V)', specification)
                     if voltage_match:
                         actual_voltage = voltage_match.group(1)
@@ -485,21 +522,195 @@ class DoubaoAPIService:
                             line_value = comp.get(line_key, "")
                             if re.search(r'\d+V', line_value):
                                 comp[line_key] = re.sub(r'\d+V', actual_voltage, line_value)
-                    
-                    if not comp.get("review_reason"):
-                        comp["review_reason"] = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+
+                    # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
+                    # 在备注中同时显示原始识别到的文字信息（如 L.T 等）
+                    original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""
+                    if original_text:
+                        comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{original_text}，匹配：{matched_key}）"
+                    else:
+                        comp["review_reason"] = f"已在元件映射表中找到匹配（匹配：{matched_key}）"
                 else:
                     if not comp.get("review_reason"):
                         comp["review_reason"] = "未匹配到"
-                    
+
                     if comp.get("specification") and not comp.get("line1"):
                         comp["line1"] = comp["specification"]
-                    
+
                     if not comp.get("top_left_corner"):
                         comp["top_left_corner"] = comp.get("id_text", "")
 
+                comp["top_right_corner"] = ""
+                filtered_components.append(comp)
+
+            result["components"] = filtered_components
+
         return results
 
+    def _find_mapping_key(self, comp: Dict[str, Any],
+                          component_mapping: Dict[str, Dict[str, str]]) -> Optional[str]:
+        """尝试通过元件类型匹配（忽略电流/电压参数）找到映射项.
+
+        模糊匹配规则：
+        1. 去除电流/电压数值后，按单词级别匹配
+        2. 要求至少有一个完整单词相同才触发模糊匹配
+        3. 中文字符要求至少2个连续字符相同
+        4. 英文子串匹配要求至少2个连续字符相同
+        """
+        import re as re_module
+
+        def _split_tokens(text: str) -> list:
+            """将文本拆分为token（英文单词 + 中文字符块）."""
+            text = text.strip().upper()
+            # 匹配英文单词（字母数字组合）或连续中文字符
+            tokens = re_module.findall(r'[A-Z][A-Z0-9/\-\.]*|[\u4e00-\u9fff]+', text)
+            return [t.strip() for t in tokens if t.strip()]
+
+        def _has_chinese_consecutive(s1: str, s2: str, min_len: int = 2) -> bool:
+            """检查中文字符部分是否存在至少min_len个连续相同字符."""
+            cn1 = re_module.sub(r'[^\u4e00-\u9fff]', '', s1)
+            cn2 = re_module.sub(r'[^\u4e00-\u9fff]', '', s2)
+            if len(cn1) < min_len or len(cn2) < min_len:
+                return False
+            for i in range(len(cn1) - min_len + 1):
+                if cn1[i:i + min_len] in cn2:
+                    return True
+            return False
+
+        def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
+            """检查是否存在至少min_len个连续相同的字符."""
+            if len(s1) < min_len or len(s2) < min_len:
+                return False
+            for i in range(len(s1) - min_len + 1):
+                if s1[i:i + min_len] in s2:
+                    return True
+            return False
+
+        for field in ["specification", "matched_mapping_key", "id_text"]:
+            field_value = comp.get(field, "").strip()
+            if not field_value:
+                continue
+
+            # 去除电流/电压数值
+            type_keywords = re_module.sub(r'\d+[AV]', '', field_value).strip().upper()
+            type_keywords = ' '.join(type_keywords.split())
+
+            if not type_keywords or len(type_keywords.replace(' ', '')) < 3:
+                continue
+
+            field_tokens = _split_tokens(type_keywords)
+            if not field_tokens:
+                continue
+
+            best_key = None
+            best_type_score = 0
+
+            for mapping_key in component_mapping:
+                normalized_map_key = mapping_key.strip().upper()
+                map_type_keywords = re_module.sub(r'\d+[AV]', '', normalized_map_key).strip()
+                map_type_keywords = ' '.join(map_type_keywords.split())
+
+                if not map_type_keywords:
+                    continue
+
+                # 完全相等直接返回
+                if type_keywords == map_type_keywords:
+                    return mapping_key
+
+                map_tokens = _split_tokens(map_type_keywords)
+                if not map_tokens:
+                    continue
+
+                # 计算共同token（完整单词匹配）
+                common_tokens = set(field_tokens) & set(map_tokens)
+                # 过滤掉过短的token（少于3个字符的不算有效匹配）
+                meaningful_common = {t for t in common_tokens if len(t) >= 3}
+
+                if not meaningful_common:
+                    # 检查中文部分是否有连续3字符匹配
+                    if _has_chinese_consecutive(type_keywords, map_type_keywords):
+                        cn_score = 3
+                        if cn_score > best_type_score:
+                            best_type_score = cn_score
+                            best_key = mapping_key
+                    # 检查是否有连续3个英文字符匹配
+                    elif _has_consecutive_match(type_keywords, map_type_keywords):
+                        en_score = 3
+                        if en_score > best_type_score:
+                            best_type_score = en_score
+                            best_key = mapping_key
+                    continue
+
+                # 有完整单词共同时，计算匹配分数
+                score = sum(len(t) for t in meaningful_common)
+
+                # 包含关系加分（要求至少3个连续字符匹配）
+                if _has_consecutive_match(type_keywords, map_type_keywords):
+                    score += 5
+
+                # 中文连续匹配加分
+                if _has_chinese_consecutive(type_keywords, map_type_keywords):
+                    score += 2
+
+                # 匹配率惩罚：如果共同token占field_tokens比例过低，降低分数
+                match_ratio = len(meaningful_common) / len(field_tokens) if field_tokens else 0
+                if match_ratio < 0.3:
+                    score = score // 2
+
+                if score > best_type_score:
+                    best_type_score = score
+                    best_key = mapping_key
+
+            # 要求至少匹配到一个3字符以上的完整单词，或中文连续3字符匹配
+            if best_key and best_type_score >= 3:
+                return best_key
+
+        return None
+
+    def _apply_mapping_entry(self, comp: Dict[str, Any],
+                             mapping_entry: Dict[str, str],
+                             matched_key: str,
+                             specification: str = "") -> Dict[str, Any]:
+        """应用映射表条目到元件数据."""
+        import re
+
+        map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+        map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+        map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+        map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+
+        spec = specification or comp.get("specification", "")
+        current_match = re.search(r'(\d+A)', spec)
+        if current_match:
+            actual_current = current_match.group(1)
+            for line in [map_line1, map_line2, map_line3, map_line4]:
+                if re.search(r'\d+A', line):
+                    map_line1 = re.sub(r'\d+A', actual_current, map_line1)
+                    map_line3 = re.sub(r'\d+A', actual_current, map_line3)
+                    break
+
+        voltage_match = re.search(r'(\d+V)', spec)
+        if voltage_match:
+            actual_voltage = voltage_match.group(1)
+            for line in [map_line1, map_line2, map_line3, map_line4]:
+                if re.search(r'\d+V', line):
+                    map_line1 = re.sub(r'\d+V', actual_voltage, map_line1)
+                    map_line3 = re.sub(r'\d+V', actual_voltage, map_line3)
+                    break
+
+        comp["line1"] = map_line1
+        comp["line2"] = map_line2
+        comp["line3"] = map_line3
+        comp["line4"] = map_line4
+        comp["top_right_corner"] = ""
+        # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
+        # 在备注中同时显示原始识别到的文字信息（如 L.T 等）
+        original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""
+        if original_text:
+            comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{original_text}，匹配：{matched_key}）"
+        else:
+            comp["review_reason"] = f"已在元件映射表中找到匹配（匹配：{matched_key}）"
+        return comp
 
 def create_doubao_service(config: Dict[str, Any]) -> DoubaoAPIService:
     """Create Doubao API service from configuration."""

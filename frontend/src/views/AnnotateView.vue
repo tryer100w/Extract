@@ -30,36 +30,24 @@
           class="delete-popup"
           :style="{ left: popupPos.x + 'px', top: popupPos.y + 'px' }"
         >
-          <el-button type="danger" size="small" @click.stop="deleteAnnotation">删除此标注</el-button>
+          <el-button type="danger" size="small" @click.stop="deleteAnnotationByIndex(selectedAnnotation)">删除此标注</el-button>
         </div>
       </div>
 
       <div class="toolbar">
-        <el-form inline>
-          <el-form-item label="标注类型">
-            <el-select v-model="currentLabel" style="width: 150px">
-              <el-option label="ID" value="ID" />
-              <el-option label="LineName" value="LineName" />
-              <el-option label="ACB" value="ACB" />
-              <el-option label="MCCB" value="MCCB" />
-              <el-option label="Component" value="Component" />
-            </el-select>
-          </el-form-item>
-        </el-form>
         <div class="shortcuts-hint">
           <span>快捷键：Delete 删除选中标注 | Ctrl+Z 撤销 | Ctrl+Y 恢复</span>
         </div>
       </div>
 
       <div class="annotation-list">
-        <el-table :data="annotations" border style="width: 100%" max-height="200">
-          <el-table-column prop="roi_index" label="序号" width="60" />
-          <el-table-column prop="label" label="类型" width="100" />
-          <el-table-column prop="x0" label="X0" width="70" />
-          <el-table-column prop="y0" label="Y0" width="70" />
-          <el-table-column prop="x1" label="X1" width="70" />
-          <el-table-column prop="y1" label="Y1" width="70" />
-          <el-table-column label="操作" width="120">
+        <el-table :data="annotations" border style="width: 100%" max-height="200" fit>
+          <el-table-column prop="roi_index" label="序号" width="80" align="center" />
+          <el-table-column prop="x0" label="X0" min-width="100" align="center" />
+          <el-table-column prop="y0" label="Y0" min-width="100" align="center" />
+          <el-table-column prop="x1" label="X1" min-width="100" align="center" />
+          <el-table-column prop="y1" label="Y1" min-width="100" align="center" />
+          <el-table-column label="操作" width="120" align="center" fixed="right">
             <template #default="scope">
               <el-button size="small" type="danger" @click="deleteAnnotationByIndex(scope.$index)">删除</el-button>
             </template>
@@ -99,7 +87,7 @@
         placement="top"
         :open-delay="1000"
       >
-        <el-button type="success" disabled style="visibility: hidden; position: absolute;">提示</el-button>
+        <span class="disabled-tip" aria-hidden="true"></span>
       </el-tooltip>
     </el-card>
 
@@ -124,7 +112,6 @@ const { setJob, getJob, setAnnotations, getAnnotations } = useJobStore()
 const job = ref(null)
 const loading = ref(true)
 const pageIndex = ref(0)
-const currentLabel = ref('Component')
 const processing = ref(false)
 const hasSaved = ref(false)
 const rotation = ref(3)
@@ -451,7 +438,7 @@ const endDraw = (e) => {
   annotations.value.push({
     page_index: pageIndex.value,
     roi_index: annotations.value.length,
-    label: currentLabel.value,
+    label: 'Component',
     x0: Math.min(startX, orig.x),
     y0: Math.min(startY, orig.y),
     x1: Math.max(startX, orig.x),
@@ -468,30 +455,20 @@ const endDraw = (e) => {
   saveHistory()
   setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
   drawAllAnnotations()
-  ElMessage.success(`已添加 ${currentLabel.value} 标注`)
-}
-
-const deleteAnnotation = () => {
-  if (selectedAnnotation.value !== null) {
-    annotations.value.splice(selectedAnnotation.value, 1)
-    annotations.value.forEach((ann, idx) => {
-      ann.roi_index = idx
-    })
-    selectedAnnotation.value = null
-    hasSaved.value = false
-    saveHistory()
-    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
-    drawAllAnnotations()
-    ElMessage.success('标注已删除')
-  }
+  ElMessage.success('已添加 Component 标注')
 }
 
 const deleteAnnotationByIndex = (index) => {
+  if (index < 0 || index >= annotations.value.length) return
   annotations.value.splice(index, 1)
   annotations.value.forEach((ann, idx) => {
     ann.roi_index = idx
   })
-  selectedAnnotation.value = null
+  if (selectedAnnotation.value === index) {
+    selectedAnnotation.value = null
+  } else if (selectedAnnotation.value !== null && selectedAnnotation.value > index) {
+    selectedAnnotation.value--
+  }
   hasSaved.value = false
   saveHistory()
   setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
@@ -522,11 +499,6 @@ const runModelExtract = async () => {
         const response = await jobApi.get(jobId)
         const currentStatus = response.data.status
         setJob(response.data)
-        
-        console.log(`[轮询] 第 ${attempts} 次，响应数据:`, JSON.stringify(response.data, null, 2))
-        console.log(`[轮询] 当前状态: ${currentStatus}`)
-        console.log(`[轮询] 目标路由: /slot-review/${jobId}`)
-        console.log(`[轮询] 状态匹配: ${currentStatus === 'waiting_slot_review'}`)
         
         if (currentStatus === 'waiting_slot_review') {
           ElMessage.success('模型提取完成')
@@ -593,7 +565,7 @@ const handleKeydown = (e) => {
     }
   } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedAnnotation.value !== null) {
     e.preventDefault()
-    deleteAnnotation()
+    deleteAnnotationByIndex(selectedAnnotation.value)
   }
 }
 
@@ -678,5 +650,11 @@ onUnmounted(() => {
 
 .actions button {
   margin-left: 8px;
+}
+
+.disabled-tip {
+  display: inline-block;
+  width: 1px;
+  height: 1px;
 }
 </style>

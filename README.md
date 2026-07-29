@@ -206,3 +206,20 @@ uploaded → processing_slot_yolo → waiting_slot_review → processing_compone
 ## License
 
 MIT License
+
+## 更新日志
+
+### 2026-07-29
+
+- **18:30** - 删除智能填充功能：所有未匹配映射表的元件不再调用智能填充 API，直接保留原始识别结果（未匹配到的元件不会在前端展示，智能填充无实际意义）
+- **18:00** - 非元件标识过滤优化：在 `fill_mapping_details` 中对四个文字字段全空的元件标记为"非元件标识"，前端 `ComponentReviewView` 过滤不展示
+- **17:30** - 数据库自增 ID 修复：`replace_page_rois` 改为手动分配 ID，解决 SERIAL 序列不同步导致的主键冲突（`psycopg2.errors.UniqueViolation`）
+- **17:00** - 前端超时修复：`detectSlot` API 接口超时从 60s 延长至 300s（5分钟），解决豆包 Seed 1.6 视觉 API 检测耗时导致的 `timeout60000ms` 错误
+- **16:00** - 元件审核备注优化：匹配成功时显示原始识别文字和匹配项（格式：`已在元件映射表中找到匹配（识别文字：L.T.，匹配：LAMP TEST）`）
+- **15:30** - 模糊匹配规则调整：连续匹配字符数从 3 个改为 2 个（`_has_consecutive_match` 和 `_has_chinese_consecutive` 的默认 `min_len` 参数改为 2）
+- **15:00** - Prompt 优化：新增规则 `15. 被矩形包围的'A'和'V'不要识别为电流表和电压表`，防止误导
+- **14:00** - 标注功能简化：移除标注类型下拉框，所有标注统一使用 `Component` 类型
+- **13:00** - 坐标修改按钮移除：删除 `SlotReviewView` 中的"修改坐标"按钮及相关模态框和逻辑
+- **12:00** - 代码审查修复：删除所有 `console.log` 调试语句（`AnnotateView`/`SlotReviewView`/`ComponentReviewView`），合并 `deleteAnnotation` 重复函数，移除未使用的导入
+- **11:00** - 映射管理入口调整：`App.vue` 中"映射管理"移至顶栏按钮，不再放在下拉菜单中
+- **10:00** - UI 优化：`ComponentReviewView` 空状态提示改为"正在调用LLM进行检测，请稍后......"，移除"跳过并查看结果"按钮

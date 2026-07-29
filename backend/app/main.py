@@ -1,4 +1,4 @@
-"""Main FastAPI application."""
+"""主 FastAPI 应用程序."""
 import os
 import sys
 
@@ -34,7 +34,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# CORS middleware
+# 跨域中间件配置
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -43,11 +43,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# On Windows, the Intel MKL runtime DLLs (mkl_intel_thread.1.dll, mkl_core.1.dll, etc.)
-# are installed by the `mkl` package into .venv\Library\bin, which is NOT on the
-# default DLL search path. PyTorch CPU build links against these and fails to load
-# with "WinError 126" if they cannot be found. Prepend that directory to PATH
-# before any torch import happens.
+# Windows 平台下，Intel MKL 运行时 DLL（mkl_intel_thread.1.dll, mkl_core.1.dll 等）
+# 由 `mkl` 包安装到 .venv\Library\bin 目录，但该目录不在默认的
+# DLL 搜索路径中。PyTorch CPU 版本依赖这些 DLL，如果找不到会导致
+# "WinError 126" 错误。在导入 torch 之前，将该目录添加到 PATH
 if sys.platform == "win32":
     _base_dir = Path(__file__).resolve().parent.parent.parent
     _mkl_bin = _base_dir / ".venv" / "Library" / "bin"
@@ -64,14 +63,14 @@ if sys.platform == "win32":
             print(f"[startup] Added MKL bin to PATH: {_mkl_bin_str}", flush=True)
 
 def load_config(config_path: Path) -> dict[str, Any]:
-    """Load configuration from YAML file."""
+    """从 YAML 文件加载配置."""
     if config_path.exists():
         with open(config_path, "r", encoding="utf-8") as f:
             return yaml.safe_load(f)
-    raise FileNotFoundError(f"Config file not found: {config_path}")
+    raise FileNotFoundError(f"配置文件未找到: {config_path}")
 
 def init_app_context():
-    """Initialize application context from config.yaml."""
+    """从 config.yaml 初始化应用上下文."""
     print(f"[startup] __file__: {__file__}", flush=True)
     print(f"[startup] os.getcwd(): {os.getcwd()}", flush=True)
     base_dir = Path(__file__).parent.parent.parent
@@ -143,7 +142,7 @@ def init_app_context():
 async def startup_event():
     app.state.ctx = init_app_context()
 
-# Include routers
+# 包含路由模块
 app.include_router(health.router)
 app.include_router(jobs.router)
 app.include_router(rois.router)

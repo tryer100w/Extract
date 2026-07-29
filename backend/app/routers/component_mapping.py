@@ -1,4 +1,4 @@
-"""Component Mapping router."""
+"""元件映射路由."""
 import os
 import re
 from pathlib import Path
@@ -203,13 +203,13 @@ async def create_mapping(item: MappingItemCreate):
         raise HTTPException(status_code=400, detail="文字信息不能为空")
     
     mapping = _load_mapping()
-    
+
     for key in mapping:
         if mapping[key].get("text_info") == item.text_info:
             raise HTTPException(status_code=400, detail="该文字信息已存在")
-    
+
     new_id = len(mapping)
-    
+
     mapping[item.text_info] = {
         "text_info": item.text_info,
         "feature": item.feature,
@@ -218,9 +218,9 @@ async def create_mapping(item: MappingItemCreate):
         "line3": item.line3,
         "line4": item.line4
     }
-    
+
     _save_mapping(mapping)
-    
+
     return MappingItem(
         id=str(new_id),
         text_info=item.text_info,
@@ -234,19 +234,19 @@ async def create_mapping(item: MappingItemCreate):
 @router.put("/{item_id}", response_model=MappingItem)
 async def update_mapping(item_id: str, item: MappingItemUpdate):
     mapping = _load_mapping()
-    
+
     target_key = None
     keys = list(mapping.keys())
     for idx, key in enumerate(keys):
         if str(idx) == item_id:
             target_key = key
             break
-    
+
     if not target_key:
         raise HTTPException(status_code=404, detail="映射项不存在")
-    
+
     current_item = mapping[target_key]
-    
+
     if item.text_info is not None and item.text_info != current_item["text_info"]:
         for key in mapping:
             if key != target_key and mapping[key].get("text_info") == item.text_info:
@@ -256,7 +256,7 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
         current_item["text_info"] = item.text_info
         mapping[target_key] = current_item
         del mapping[old_key]
-    
+
     if item.feature is not None:
         current_item["feature"] = item.feature
     if item.line1 is not None:
@@ -267,9 +267,9 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
         current_item["line3"] = item.line3
     if item.line4 is not None:
         current_item["line4"] = item.line4
-    
+
     _save_mapping(mapping)
-    
+
     return MappingItem(
         id=item_id,
         text_info=current_item["text_info"],
@@ -283,18 +283,18 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
 @router.delete("/{item_id}")
 async def delete_mapping(item_id: str):
     mapping = _load_mapping()
-    
+
     target_key = None
     keys = list(mapping.keys())
     for idx, key in enumerate(keys):
         if str(idx) == item_id:
             target_key = key
             break
-    
+
     if not target_key:
         raise HTTPException(status_code=404, detail="映射项不存在")
-    
+
     del mapping[target_key]
     _save_mapping(mapping)
-    
+
     return {"status": "ok", "message": "删除成功"}

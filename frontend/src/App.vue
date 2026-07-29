@@ -48,6 +48,7 @@ body {
   align-items: center;
   height: 100%;
   padding: 0 24px;
+  width: 100%;
 }
 
 .logo {
@@ -55,6 +56,18 @@ body {
   font-weight: 600;
   color: #409eff;
   margin-right: 40px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.el-menu {
+  border-bottom: none;
+  flex: 1;
+  min-width: 0;
+}
+
+.el-menu :deep(.el-menu-item) {
+  padding: 0 20px;
 }
 
 .el-main {

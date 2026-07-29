@@ -109,20 +109,42 @@ def replace_page_rois(
         )
 
     with ctx.connect() as conn:
-        conn.execute("DELETE FROM cabinet_extra.rois WHERE job_id = ? AND page_index = ?", (job_row["job_id"], page_index))
-        if normalized_rows:
-            conn.executemany(
-                """
-                INSERT INTO cabinet_extra.rois (
-                    job_id, page_index, roi_index, label,
-                    x0, y0, x1, y1,
-                    preview_w, preview_h,
-                    pdf_x0, pdf_y0, pdf_x1, pdf_y1,
-                    artifact_path, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                normalized_rows,
-            )
+        # 查询当前最大 id，手动分配新 id（绕过 SERIAL 序列不同步的问题）
+        cur = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM cabinet_extra.rois")
+        next_id = cur.fetchone()["max_id"] + 1
+        
+        for attempt in range(3):
+            try:
+                conn.execute("DELETE FROM cabinet_extra.rois WHERE job_id = ? AND page_index = ?",
+                             (job_row["job_id"], page_index))
+                if normalized_rows:
+                    # 为每行数据分配递增的 id
+                    rows_with_id = []
+                    for row in normalized_rows:
+                        rows_with_id.append((next_id,) + row)
+                        next_id += 1
+                    conn.executemany(
+                        """
+                        INSERT INTO cabinet_extra.rois (
+                            id, job_id, page_index, roi_index, label,
+                            x0, y0, x1, y1,
+                            preview_w, preview_h,
+                            pdf_x0, pdf_y0, pdf_x1, pdf_y1,
+                            artifact_path, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows_with_id,
+                    )
+                conn.commit()
+                break
+            except Exception:
+                conn.rollback()
+                if attempt == 2:
+                    raise
+                # 重试时重新查询最大 id，避免并发导致的冲突
+                cur = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM cabinet_extra.rois")
+                next_id = cur.fetchone()["max_id"] + 1
+                print(f"[ROI] Retry {attempt + 1}/3 after conflict", flush=True)
 
     from .job_repository import update_job
     update_job(ctx, job_row["job_id"], status="annotating")

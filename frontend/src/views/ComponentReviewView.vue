@@ -20,9 +20,8 @@
 
       <el-result
         v-else-if="componentData.rois.length === 0"
-        icon="warning"
-        title="暂无元件数据"
-        sub-title="元件检测尚未完成，请等待处理...">
+        icon="loading"
+        title="正在调用LLM进行检测，请稍后......">
         <template #extra>
           <el-button @click="goBack">返回仓位审核</el-button>
         </template>
@@ -34,7 +33,7 @@
           <div class="slot-header">
             <span class="slot-title">仓位 #{{ slot.slot_index }}</span>
             <div class="slot-actions">
-              <span class="slot-count">{{ slot.components?.length || 0 }} 个元件</span>
+              <span class="slot-count">{{ getSlotComponents(slot).length }} 个元件</span>
               <el-button type="primary" size="small" icon="Plus" @click="addComponent(roiIndex, slotIndex)">添加元件</el-button>
               <el-button type="success" size="small" icon="Search" @click="detectSlot(roi.roi_index, slot.slot_index)" :loading="detectingSlots[`${roi.roi_index}-${slot.slot_index}`]">检测元件</el-button>
             </div>
@@ -78,11 +77,10 @@
       <div class="actions">
         <el-button type="primary" @click="goBack">返回仓位审核</el-button>
         <el-button type="success" @click="confirmAndExport" :disabled="isProcessing">确认并导出</el-button>
-        <el-button type="warning" @click="skipToResult" :disabled="isProcessing">跳过并查看结果</el-button>
       </div>
     </el-card>
 
-    <el-dialog :title="editingCompIndex >= 0 ? '编辑元件信息' : '添加元件'" v-model="showEditForm" width="700px">
+    <el-dialog :title="editingCompIndex >= 0 ? '编辑元件信息' : '添加元件'" v-model="showEditForm" width="700px" draggable>
       <div v-if="showMappingSelector">
         <div class="mapping-search">
           <el-input 
@@ -141,7 +139,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick, reactive } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, reactive, triggerRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi, componentMappingApi } from '@/api'
@@ -219,7 +217,10 @@ const processingDesc = computed(() => {
 const getSlotComponents = (slot) => {
   return (slot.components || []).filter(comp => {
     const reviewReason = comp.review_reason || ''
-    return !reviewReason.includes('未匹配到')
+    // 过滤掉未匹配到映射表和明确标注为非元件标识的元件
+    if (reviewReason.includes('未匹配到')) return false
+    if (reviewReason.includes('非元件标识')) return false
+    return true
   }).map(comp => ({
     specification: comp.specification || '',
     line1: comp.line1 || '',
@@ -382,12 +383,34 @@ const detectSlot = async (roiIndex, slotIndex) => {
       return
     }
     
-    componentData.value.rois[roiIndex].slots[slotIndex].components = components
-    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+    // 通过 roi_index/slot_index 查找正确的数组索引
+    const roiIdx = componentData.value.rois.findIndex(r => r.roi_index === roiIndex)
+    if (roiIdx < 0) {
+      ElMessage.error('未找到对应的ROI区域')
+      return
+    }
+    const slotIdx = componentData.value.rois[roiIdx].slots.findIndex(s => s.slot_index === slotIndex)
+    if (slotIdx < 0) {
+      ElMessage.error('未找到对应的仓位')
+      return
+    }
+    
+    componentData.value.rois[roiIdx].slots[slotIdx].components = components
+    triggerRef(componentData)
+    
+    // 保存检测结果到后端
+    try {
+      await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
+    } catch (saveErr) {
+      console.error('[detectSlot] 保存失败:', saveErr)
+    }
+    
     ElMessage.success(`成功检测到 ${components.length} 个元件`)
   } catch (error) {
-    console.error('检测元件失败', error)
-    ElMessage.error('检测元件失败')
+    if (error?.response) {
+      console.error(`检测元件失败: HTTP ${error.response.status}`, error.response.data)
+    }
+    ElMessage.error(`检测元件失败: ${error?.message || '未知错误'}`)
   } finally {
     detectingSlots[key] = false
   }
@@ -448,8 +471,6 @@ const checkProcessing = async () => {
   await loadJob()
   const cachedProcessing = getProcessingState(jobId)
   
-  console.log(`[组件审核轮询] 当前状态: ${job.value?.status}`)
-  
   if (job.value?.status === 'completed') {
     if (isProcessing.value) {
       isProcessing.value = false
@@ -496,14 +517,6 @@ const confirmAndExport = async () => {
   } catch (error) {
     ElMessage.error('保存审核结果失败')
   }
-}
-
-const skipToResult = () => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
-  router.push(`/result/${jobId}`)
 }
 
 onMounted(() => {
