@@ -20,13 +20,20 @@ except ImportError:
 
 from pathlib import Path
 from typing import Any
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from .routers import jobs, rois, health, component_mapping
 from .models.schemas import AppContext
 
 import yaml
+
+from app.core.logger import get_logger
+from app.core.exceptions import AppException
+from app.core.response import ErrorCode
+
+logger = get_logger(__name__)
 
 app = FastAPI(
     title="UI Extract ROI API",
@@ -42,6 +49,25 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# 异常处理器
+@app.exception_handler(AppException)
+async def app_exception_handler(request: Request, exc: AppException):
+    """统一处理业务异常，返回标准错误响应。"""
+    status_code = ErrorCode.get_http_status(exc.code)
+    return JSONResponse(
+        status_code=status_code,
+        content={"code": exc.code, "message": exc.message, "data": exc.data},
+    )
+
+@app.exception_handler(Exception)
+async def general_exception_handler(request: Request, exc: Exception):
+    """兜底异常处理器，捕获所有未处理的异常。"""
+    logger.error("Unhandled exception: %s", str(exc), exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"code": ErrorCode.INTERNAL_ERROR, "message": "服务器内部错误", "data": None},
+    )
 
 # Windows 平台下，Intel MKL 运行时 DLL（mkl_intel_thread.1.dll, mkl_core.1.dll 等）
 # 由 `mkl` 包安装到 .venv\Library\bin 目录，但该目录不在默认的
@@ -60,7 +86,7 @@ if sys.platform == "win32":
                     os.add_dll_directory(_mkl_bin_str)
                 except Exception:
                     pass
-            print(f"[startup] Added MKL bin to PATH: {_mkl_bin_str}", flush=True)
+            logger.info(f"startup Added MKL bin to PATH: {_mkl_bin_str}")
 
 def load_config(config_path: Path) -> dict[str, Any]:
     """从 YAML 文件加载配置."""
@@ -71,13 +97,13 @@ def load_config(config_path: Path) -> dict[str, Any]:
 
 def init_app_context():
     """从 config.yaml 初始化应用上下文."""
-    print(f"[startup] __file__: {__file__}", flush=True)
-    print(f"[startup] os.getcwd(): {os.getcwd()}", flush=True)
+    logger.info(f"startup __file__: {__file__}")
+    logger.info(f"startup os.getcwd(): {os.getcwd()}")
     base_dir = Path(__file__).parent.parent.parent
-    print(f"[startup] base_dir: {base_dir}", flush=True)
+    logger.info(f"startup base_dir: {base_dir}")
     config_path = base_dir / "config" / "config.yaml"
     
-    print(f"[startup] Loading config from: {config_path}", flush=True)
+    logger.info(f"startup Loading config from: {config_path}")
     config = load_config(config_path)
     
     config_storage_root = config.get("storage", {}).get("root_dir")
@@ -93,7 +119,7 @@ def init_app_context():
     storage_root = storage_root.resolve()
     storage_root.mkdir(parents=True, exist_ok=True)
     
-    print(f"[startup] Storage root: {storage_root}", flush=True)
+    logger.info(f"startup Storage root: {storage_root}")
 
     db_config = {
         "host": os.getenv("DB_HOST"),
@@ -122,19 +148,19 @@ def init_app_context():
     if force_cpu:
         os.environ["FORCE_CPU"] = "1"
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
-        print("[startup] FORCE_CPU=1 -> YOLO/OCR will run on CPU", flush=True)
+        logger.info("startup FORCE_CPU=1 -> YOLO/OCR will run on CPU")
     else:
         try:
             import torch
             if torch.cuda.is_available():
-                print(f"[startup] CUDA available: {torch.cuda.get_device_name(0)}", flush=True)
+                logger.info(f"startup CUDA available: {torch.cuda.get_device_name(0)}")
             else:
-                print("[startup] CUDA not available, models will fall back to CPU", flush=True)
+                logger.info("startup CUDA not available, models will fall back to CPU")
         except Exception as exc:
-            print(f"[startup] torch check failed: {exc}, models will run on CPU", flush=True)
+            logger.error(f"startup torch check failed: {exc}, models will run on CPU")
 
-    print(f"[startup] OCR det model: {config.get('models', {}).get('ocr_det_model', 'N/A')}", flush=True)
-    print(f"[startup] OCR rec model: {config.get('models', {}).get('ocr_rec_model', 'N/A')}", flush=True)
+    logger.info(f"startup OCR det model: {config.get('models', {}).get('ocr_det_model', 'N/A')}")
+    logger.info(f"startup OCR rec model: {config.get('models', {}).get('ocr_rec_model', 'N/A')}")
     
     return ctx
 
@@ -151,9 +177,9 @@ app.include_router(component_mapping.router)
 frontend_dist = Path(__file__).parent.parent.parent / "frontend" / "dist"
 if frontend_dist.exists():
     app.mount("/", StaticFiles(directory=str(frontend_dist), html=True), name="static")
-    print(f"[startup] Serving static files from: {frontend_dist}", flush=True)
+    logger.info(f"startup Serving static files from: {frontend_dist}")
 else:
-    print(f"[startup] Frontend dist not found: {frontend_dist}", flush=True)
+    logger.info(f"startup Frontend dist not found: {frontend_dist}")
 
 @app.get("/")
 async def root():

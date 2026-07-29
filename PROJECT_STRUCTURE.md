@@ -498,8 +498,8 @@ npm run dev
 
 **访问地址**：
 - 前端：http://localhost:5173
-- 后端 API：http://localhost:8000
-- API 文档：http://localhost:8000/docs
+- 后端 API：http://localhost:8018
+- API 文档：http://localhost:8018/docs
 
 ### 8.2 关键配置
 

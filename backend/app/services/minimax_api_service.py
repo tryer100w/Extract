@@ -10,6 +10,10 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from app.core.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class MiniMaxAPIError(Exception):
     """Raised when MiniMax API call fails."""
@@ -161,7 +165,7 @@ class MiniMaxAPIService:
                     json_str = content[start_idx:end_idx]
                     parsed_result = json.loads(json_str)
                     if attempt > 0:
-                        print(f"[MiniMax] Retry succeeded on attempt {attempt + 1}", flush=True)
+                        logger.info(f"MiniMax Retry succeeded on attempt {attempt + 1}")
                     return parsed_result
                 
                 return {
@@ -173,7 +177,7 @@ class MiniMaxAPIService:
             except requests.exceptions.RequestException as exc:
                 last_error = exc
                 if attempt < max_retries - 1:
-                    print(f"[MiniMax] API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...", flush=True)
+                    logger.warning(f"MiniMax API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...")
                     time.sleep(retry_delay)
                     retry_delay *= 2
                 continue
@@ -220,7 +224,7 @@ class MiniMaxAPIService:
             for future in as_completed(futures):
                 index, result = future.result()
                 results[index] = result
-                print(f"[MiniMax] Parallel completed {index + 1}/{len(image_paths)}", flush=True)
+                logger.info(f"MiniMax Parallel completed {index + 1}/{len(image_paths)}")
         
         return results
 
@@ -326,9 +330,9 @@ def _load_mapping_from_table(content: str) -> Dict[str, Dict[str, str]]:
             key = key.strip()
             if key:
                 mapping[key] = entry
-                print(f"[Mapping] Loaded table entry: key='{key[:50]}', line1='{entry['line1'][:30]}'", flush=True)
+                logger.info(f"Mapping Loaded table entry: key='{key[:50]}', line1='{entry['line1'][:30]}'")
     
-    print(f"[Mapping] Loaded {len(mapping)} entries from table format", flush=True)
+    logger.info(f"Mapping Loaded {len(mapping)} entries from table format")
     return mapping
 
 
@@ -346,17 +350,17 @@ def load_component_mapping(mapping_path: Path) -> Dict[str, Dict[str, str]]:
     """
     mapping = {}
     
-    print(f"[Mapping] Loading component mapping from: {mapping_path}", flush=True)
+    logger.info(f"Mapping Loading component mapping from: {mapping_path}")
     
     if not mapping_path.exists():
-        print(f"[Mapping] Error: Component mapping file not found: {mapping_path}", flush=True)
+        logger.error(f"Mapping Component mapping file not found: {mapping_path}")
         return mapping
     
     try:
         content = mapping_path.read_text(encoding="utf-8")
-        print(f"[Mapping] Component mapping content loaded, length: {len(content)}", flush=True)
+        logger.info(f"Mapping Component mapping content loaded, length: {len(content)}")
     except Exception as exc:
-        print(f"[Mapping] Error: Failed to read component mapping: {exc}", flush=True)
+        logger.error(f"Mapping Failed to read component mapping: {exc}")
         return mapping
     
     if "|" in content and "key（文字信息）" in content:
@@ -457,12 +461,12 @@ def load_component_mapping(mapping_path: Path) -> Dict[str, Dict[str, str]]:
             if text_info.startswith("# ") or text_info.startswith("## "):
                 continue
             mapping[text_info] = entry
-            print(f"[Mapping] Added entry: '{text_info}' -> line1='{entry['line1']}', line3='{entry['line3']}'", flush=True)
+            logger.info(f"Mapping Added entry: '{text_info}' -> line1='{entry['line1']}', line3='{entry['line3']}'")
     
-    print(f"[Mapping] Component mapping loaded successfully, total entries: {len(mapping)}", flush=True)
+    logger.info(f"Mapping Component mapping loaded successfully, total entries: {len(mapping)}")
     if mapping:
         first_key = next(iter(mapping.keys()))
-        print(f"[Mapping] First entry key: '{first_key}'", flush=True)
+        logger.info(f"Mapping First entry key: '{first_key}'")
     return mapping
 
 

@@ -59,7 +59,7 @@ const job = ref(null)
 const loadJob = async () => {
   try {
     const response = await jobApi.get(jobId)
-    job.value = response.data
+    job.value = response.data.data
   } catch (error) {
     ElMessage.error('加载任务失败')
   }

@@ -8,7 +8,10 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from app.core.logger import get_logger
 from ..core.config import resolve_config_path
+
+logger = get_logger(__name__)
 from ..core.utils import ensure_dir, read_json, write_json
 from ..models.schemas import (
     AppContext,
@@ -54,7 +57,7 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
     # 如果之前的任务仍在进行中，则拒绝重新进入
     in_flight_prefixes = ("processing_", "uploaded", "annotating", "queued")
     if current_status.startswith(in_flight_prefixes):
-        print(f"[pipeline] {job_id} already in-flight (status={current_status}); skipping", flush=True)
+        logger.info(f"pipeline {job_id} already in-flight (status={current_status}); skipping")
         return
 
     try:
@@ -73,7 +76,7 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
             run_real_pipeline(ctx, job_row, manifest_path)
     except Exception as exc:
         tb = traceback.format_exc()
-        print(tb, flush=True)
+        logger.error(tb)
         update_job(ctx, job_id, status="failed")
 
 
@@ -463,36 +466,36 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
     component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / ctx.config["pipeline"]["component_summary_filename"]
     
-    print(f"[MiniMax] Starting component detection pipeline for job: {job_row['job_id']}", flush=True)
+    logger.info(f"MiniMax Starting component detection pipeline for job: {job_row['job_id']}")
 
     component_mapping = {}
     try:
         mapping_path = Path(ctx.config.get("pipeline", {}).get("component_mapping_path", "config/元件映射表.md"))
-        print(f"[Mapping] Component mapping config path: {mapping_path}", flush=True)
+        logger.info(f"Mapping Component mapping config path: {mapping_path}")
         if not mapping_path.is_absolute():
             mapping_path = ctx.base_dir / mapping_path
-        print(f"[Mapping] Component mapping absolute path: {mapping_path}", flush=True)
-        print(f"[Mapping] Component mapping path exists: {mapping_path.exists()}", flush=True)
+        logger.info(f"Mapping Component mapping absolute path: {mapping_path}")
+        logger.info(f"Mapping Component mapping path exists: {mapping_path.exists()}")
         component_mapping = load_component_mapping(mapping_path)
-        print(f"[Mapping] Loaded {len(component_mapping)} component mapping entries", flush=True)
+        logger.info(f"Mapping Loaded {len(component_mapping)} component mapping entries")
         runtime_notes.append(f"Loaded {len(component_mapping)} component mapping entries")
         if component_mapping:
             first_entry = list(component_mapping.keys())[0]
-            print(f"[Mapping] First mapping entry: {first_entry}", flush=True)
+            logger.info(f"Mapping First mapping entry: {first_entry}")
     except Exception as exc:
-        print(f"[Mapping] Error: Failed to load component mapping: {exc}", flush=True)
+        logger.error(f"Mapping Failed to load component mapping: {exc}")
         runtime_notes.append(f"Failed to load component mapping: {exc}")
 
     api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
 
     try:
-        print(f"[{api_provider.upper()}] Creating API service...", flush=True)
+        logger.info(f"[{api_provider.upper()}] Creating API service...")
         api_service = _get_component_api_service(ctx.config, api_provider)
-        print(f"[{api_provider.upper()}] API service created successfully", flush=True)
+        logger.info(f"[{api_provider.upper()}] API service created successfully")
         runtime_notes.append(f"Using {api_provider} for component extraction")
     except Exception as exc:
         component_backend_error = f"{api_provider} service initialization failed: {exc}"
-        print(f"[{api_provider.upper()}] Error: {component_backend_error}", flush=True)
+        logger.error(f"[{api_provider.upper()}] Error: {component_backend_error}")
         runtime_notes.append(component_backend_error)
         return {
             "schema_version": PIPELINE_SCHEMA_VERSION,
@@ -544,7 +547,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         for task_idx, task in enumerate(slot_tasks):
             slot_id = task["slot_id"]
             crop_path = task["crop_abs_path"]
-            print(f"[Doubao] 单个检测 {task_idx + 1}/{total}: {slot_id}", flush=True)
+            logger.info(f"Doubao 单个检测 {task_idx + 1}/{total}: {slot_id}")
             
             result = api_service.extract_components_from_image(
                 crop_path, component_mapping=component_mapping, use_keys_only=True
@@ -558,7 +561,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     else:
         image_paths = [task["crop_abs_path"] for task in slot_tasks]
         slot_ids = [task["slot_id"] for task in slot_tasks]
-        print(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...", flush=True)
+        logger.info(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...")
         results_list = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
         results = {slot_ids[i]: {"slot_id": slot_ids[i], **results_list[i]} for i in range(len(slot_ids))}
     
@@ -574,21 +577,21 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         component_detections = []
         
         try:
-            print(f"[{provider_name}] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}", flush=True)
+            logger.info(f"[{provider_name}] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}")
             
             if slot_id not in results:
-                print(f"[{provider_name}] No result for {slot_id}", flush=True)
+                logger.warning(f"[{provider_name}] No result for {slot_id}")
                 processed_slots += 1
                 continue
                 
             result = results[slot_id]
             
             if "error" in result:
-                print(f"[{provider_name}] Error for {slot_id}: {result['error']}", flush=True)
+                logger.error(f"[{provider_name}] Error for {slot_id}: {result['error']}")
                 runtime_notes.append(f"{provider_name} failed for {slot_id}: {result['error']}")
             else:
                 components = result.get("components", [])
-                print(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components", flush=True)
+                logger.info(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components")
                 
                 for idx, comp in enumerate(components):
                     id_text = comp.get("id_text", "").strip()
@@ -610,7 +613,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         if component_mapping and matched_mapping_key:
                             if matched_mapping_key in component_mapping:
                                 matched_key = matched_mapping_key
-                                print(f"[Mapping Match] LLM returned matched_key='{matched_key}', using it directly", flush=True)
+                                logger.info(f"Mapping Match LLM returned matched_key='{matched_key}', using it directly")
                             else:
                                 normalized_llm_key = matched_mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
                                 matched_key = None
@@ -620,9 +623,9 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                                         matched_key = mapping_key
                                         break
                                 if matched_key:
-                                    print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'", flush=True)
+                                    logger.info(f"Mapping Match LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'")
                                 else:
-                                    print(f"[Mapping Match] LLM returned matched_key='{matched_mapping_key}' but not found in mapping table", flush=True)
+                                    logger.info(f"Mapping Match LLM returned matched_key='{matched_mapping_key}' but not found in mapping table")
                         
                         if component_mapping and not matched_key:
                             all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
@@ -701,7 +704,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
                             map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
                             map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                            print(f"[Mapping Match] Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'", flush=True)
+                            logger.info(f"Mapping Match Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'")
                             
                             import re
                             current_match = re.search(r'(\d+A)', specification)
@@ -717,7 +720,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             if not review_reason:
                                 review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
                         else:
-                            print(f"[Mapping Match] No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'", flush=True)
+                            logger.info(f"Mapping Match No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'")
                             if not review_reason:
                                 review_reason = "未匹配到"
 
@@ -728,7 +731,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         top_left_corner = id_text
 
                     if not specification and not id_text and not line1:
-                        print(f"[Filter] Skipping completely empty component", flush=True)
+                        logger.info(f"Filter Skipping completely empty component")
                         continue
 
                     component_detections.append({
@@ -749,7 +752,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         "review_reason": review_reason,
                     })
         except Exception as exc:
-            print(f"[{provider_name}] Exception for {slot_id}: {exc}", flush=True)
+            logger.error(f"[{provider_name}] Exception for {slot_id}: {exc}")
             runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
         
         processed_slots += 1
@@ -791,7 +794,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "is_complete": False,
         }
         write_json(component_summary_path, partial_result)
-        print(f"[MiniMax] Saved partial results for ROI {roi_result['roi_index']}", flush=True)
+        logger.info(f"MiniMax Saved partial results for ROI {roi_result['roi_index']}")
 
     total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
 
@@ -925,11 +928,11 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     corrected_path = component_yolo_dir / "corrected_component_summary.json"
     
     if corrected_path.exists():
-        print(f"[Excel] Using corrected component summary: {corrected_path}", flush=True)
+        logger.info(f"Excel Using corrected component summary: {corrected_path}")
         try:
             component_summary = read_json(corrected_path)
         except Exception as exc:
-            print(f"[Excel] Failed to read corrected component summary: {exc}", flush=True)
+            logger.error(f"Excel Failed to read corrected component summary: {exc}")
     
     """
     Excel field mapping based on user requirements:
@@ -1384,95 +1387,95 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
 
 def load_slot_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
     """Load slot YOLO model."""
-    print(f"[YOLO] Loading slot YOLO model...", flush=True)
+    logger.info(f"YOLO Loading slot YOLO model...")
     raw_path = str(ctx.config["models"].get("slot_yolo_model") or "").strip()
     if not raw_path:
-        print(f"[YOLO] Error: models.slot_yolo_model is not configured.", flush=True)
+        logger.error(f"YOLO Error: models.slot_yolo_model is not configured.")
         return None, None, "models.slot_yolo_model is not configured."
 
     model_path = resolve_config_path(ctx.base_dir, raw_path)
-    print(f"[YOLO] Slot YOLO model path: {model_path}", flush=True)
+    logger.info(f"YOLO Slot YOLO model path: {model_path}")
     if not model_path.exists():
-        print(f"[YOLO] Error: Slot YOLO model does not exist: {model_path}", flush=True)
+        logger.error(f"YOLO Error: Slot YOLO model does not exist: {model_path}")
         return None, model_path, f"Slot YOLO model does not exist: {model_path}"
 
     resolved_device = _resolve_inference_device(device)
-    print(f"[YOLO] Slot YOLO inference device: {resolved_device}", flush=True)
+    logger.info(f"YOLO Slot YOLO inference device: {resolved_device}")
     if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
         try:
             import torch
             if not torch.cuda.is_available():
                 resolved_device = "cpu"
-                print(f"[YOLO] CUDA not available, falling back to CPU", flush=True)
+                logger.info(f"YOLO CUDA not available, falling back to CPU")
         except Exception:
             resolved_device = "cpu"
-            print(f"[YOLO] CUDA check failed, falling back to CPU", flush=True)
+            logger.info(f"YOLO CUDA check failed, falling back to CPU")
 
     try:
         from ultralytics import YOLO
     except Exception as exc:
-        print(f"[YOLO] Error: Failed to import ultralytics: {exc}", flush=True)
+        logger.error(f"YOLO Error: Failed to import ultralytics: {exc}")
         return None, model_path, f"Failed to import ultralytics: {exc}"
 
     try:
-        print(f"[YOLO] Loading YOLO model from: {model_path}", flush=True)
+        logger.info(f"YOLO Loading YOLO model from: {model_path}")
         model = YOLO(str(model_path))
-        print(f"[YOLO] Slot YOLO model loaded successfully", flush=True)
+        logger.info(f"YOLO Slot YOLO model loaded successfully")
         try:
             model.to(resolved_device)
-            print(f"[YOLO] Slot YOLO model moved to {resolved_device}", flush=True)
+            logger.info(f"YOLO Slot YOLO model moved to {resolved_device}")
         except Exception as exc:
-            print(f"[YOLO] warn: failed to move slot YOLO to {resolved_device}: {exc}", flush=True)
+            logger.warning(f"YOLO warn: failed to move slot YOLO to {resolved_device}: {exc}")
         return model, model_path, None
     except Exception as exc:
-        print(f"[YOLO] Error: Failed to load slot YOLO model: {exc}", flush=True)
+        logger.error(f"YOLO Error: Failed to load slot YOLO model: {exc}")
         return None, model_path, f"Failed to load slot YOLO model: {exc}"
 
 
 def load_component_yolo_model(ctx: AppContext, device: str | None = None) -> tuple[Any | None, Path | None, str | None]:
     """Load component YOLO model."""
-    print(f"[YOLO] Loading component YOLO model...", flush=True)
+    logger.info(f"YOLO Loading component YOLO model...")
     raw_path = str(ctx.config["models"].get("component_yolo_model") or "").strip()
     if not raw_path:
-        print(f"[YOLO] Error: models.component_yolo_model is not configured.", flush=True)
+        logger.error(f"YOLO Error: models.component_yolo_model is not configured.")
         return None, None, "models.component_yolo_model is not configured."
 
     model_path = resolve_config_path(ctx.base_dir, raw_path)
-    print(f"[YOLO] Component YOLO model path: {model_path}", flush=True)
+    logger.info(f"YOLO Component YOLO model path: {model_path}")
     if not model_path.exists():
-        print(f"[YOLO] Error: Component YOLO model does not exist: {model_path}", flush=True)
+        logger.error(f"YOLO Error: Component YOLO model does not exist: {model_path}")
         return None, model_path, f"Component YOLO model does not exist: {model_path}"
 
     resolved_device = _resolve_inference_device(device)
-    print(f"[YOLO] Component YOLO inference device: {resolved_device}", flush=True)
+    logger.info(f"YOLO Component YOLO inference device: {resolved_device}")
     if resolved_device.startswith("cuda") and str(os.getenv("FORCE_CPU", "")).lower() not in {"1", "true", "yes", "on"}:
         try:
             import torch
             if not torch.cuda.is_available():
                 resolved_device = "cpu"
-                print(f"[YOLO] CUDA not available, falling back to CPU", flush=True)
+                logger.info(f"YOLO CUDA not available, falling back to CPU")
         except Exception:
             resolved_device = "cpu"
-            print(f"[YOLO] CUDA check failed, falling back to CPU", flush=True)
+            logger.info(f"YOLO CUDA check failed, falling back to CPU")
 
     try:
         from ultralytics import YOLO
     except Exception as exc:
-        print(f"[YOLO] Error: Failed to import ultralytics: {exc}", flush=True)
+        logger.error(f"YOLO Error: Failed to import ultralytics: {exc}")
         return None, model_path, f"Failed to import ultralytics: {exc}"
 
     try:
-        print(f"[YOLO] Loading YOLO model from: {model_path}", flush=True)
+        logger.info(f"YOLO Loading YOLO model from: {model_path}")
         model = YOLO(str(model_path))
-        print(f"[YOLO] Component YOLO model loaded successfully", flush=True)
+        logger.info(f"YOLO Component YOLO model loaded successfully")
         try:
             model.to(resolved_device)
-            print(f"[YOLO] Component YOLO model moved to {resolved_device}", flush=True)
+            logger.info(f"YOLO Component YOLO model moved to {resolved_device}")
         except Exception as exc:
-            print(f"[YOLO] warn: failed to move component YOLO to {resolved_device}: {exc}", flush=True)
+            logger.warning(f"YOLO warn: failed to move component YOLO to {resolved_device}: {exc}")
         return model, model_path, None
     except Exception as exc:
-        print(f"[YOLO] Error: Failed to load component YOLO model: {exc}", flush=True)
+        logger.error(f"YOLO Error: Failed to load component YOLO model: {exc}")
         return None, model_path, f"Failed to load component YOLO model: {exc}"
 
 

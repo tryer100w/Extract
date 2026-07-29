@@ -91,7 +91,7 @@ const loadMappings = async () => {
   try {
     const params = keyword.value ? { keyword: keyword.value } : {}
     const response = await componentMappingApi.list(params)
-    mappings.value = response.data
+    mappings.value = response.data.data
   } catch (error) {
     console.error('加载失败', error)
     ElMessage.error('加载映射表失败')

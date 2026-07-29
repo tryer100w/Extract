@@ -1,225 +1,468 @@
 # UI ROI Extraction System
 
-基于YOLO和Doubao大模型API的电气设备UI区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
+> 基于 YOLO + Doubao 大模型 API 的电气设备 UI 区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
+
+[![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688.svg)](https://fastapi.tiangolo.com/)
+[![Vue](https://img.shields.io/badge/Vue-3.x-4FC08D.svg)](https://vuejs.org/)
+[![Vite](https://img.shields.io/badge/Vite-5.x-646CFF.svg)](https://vitejs.dev/)
+[![License](https://img.shields.io/badge/license-MIT-lightgrey.svg)](#许可证)
+
+---
+
+## 目录
+
+- [项目简介](#项目简介)
+- [核心功能](#核心功能)
+- [技术栈](#技术栈)
+- [架构与目录](#架构与目录)
+- [快速开始](#快速开始)
+- [API 接口](#api-接口)
+- [元件映射表](#元件映射表)
+- [状态流转](#状态流转)
+- [配置](#配置)
+- [开发指南](#开发指南)
+- [常见问题](#常见问题)
+- [变更记录](#变更记录)
+- [许可证](#许可证)
+
+---
+
+## 项目简介
+
+UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一站式平台。通过 YOLO 目标检测 + 豆包大模型视觉识别 + 元件映射表自动匹配，向工程师提供：
+
+- 在浏览器中上传 PDF 图纸并自动预处理
+- YOLO 自动检测仓位区域（Slot Detection）
+- 豆包大模型识别仓位内电气元件（断路器、隔离开关、指示灯等）
+- 元件映射表自动匹配 line1-line4 参数（支持模糊匹配与电流电压数值替换）
+- 人工审核与修正（仓位标注、元件确认）
+- Excel 导出完整的元件参数表
+
+**核心目标**：把原本依赖人工逐页识别图纸的流程，迁移到 AI 辅助 + 人工复核的半自动化 Web 平台。
+
+---
+
+## 核心功能
+
+| 模块 | 功能说明 | 关键接口 |
+| ---- | -------- | -------- |
+| 任务管理 | 创建任务、上传 PDF、查询任务列表与状态 | `POST /api/jobs` / `GET /api/jobs` |
+| PDF 处理 | 上传 PDF 后自动转 PNG，逐页预览 | `POST /api/jobs/{job_id}/upload` |
+| 仓位检测 | YOLO 模型自动检测电气图纸中的仓位区域（ROI） | `POST /api/jobs/{job_id}/process` |
+| 仓位标注 | 手动绘制 ROI 标注框，支持撤销/恢复，快捷键操作 | `POST /api/rois/{job_id}` |
+| 仓位审核 | 审核 YOLO 检测结果，支持手动新增/删除仓位 | `GET/POST /api/jobs/{job_id}/slot-review` |
+| 元件识别 | 豆包大模型识别仓位内元件，返回 specification/line_name/id_text | `POST /api/jobs/{job_id}/detect-slot` |
+| 元件映射 | 根据识别结果自动匹配元件映射表，填充 line1-line4（支持模糊匹配） | — |
+| 元件审核 | 人工审核元件识别结果，确认或修正识别信息 | `GET/POST /api/jobs/{job_id}/component-review` |
+| Excel 导出 | 将审核完成的元件参数表导出为 Excel | `POST /api/jobs/{job_id}/export` |
+| 映射管理 | 在线查看和管理元件映射表（文字信息 → line1-line4） | `GET/POST /api/component-mapping` |
+| 网络代理 | 支持配置代理服务器访问外部大模型 API | — |
+
+### 模块完成度
+
+| 模块 | 状态 | 说明 |
+| ---- | ---- | ---- |
+| 任务管理 | ✅ ready | 创建 / 列表 / 状态查询 |
+| PDF 处理 | ✅ ready | 上传 / 转 PNG / 逐页预览 |
+| 仓位检测 (YOLO) | ✅ ready | 自动检测 + 人工标注补充 |
+| 仓位审核 | ✅ ready | 新增 / 删除 / 确认 |
+| 元件识别 (Doubao) | ✅ ready | 豆包 Seed 1.6 视觉模型 |
+| 元件映射匹配 | ✅ ready | 精确匹配 + 模糊匹配（2字符连续） |
+| 元件审核 | ✅ ready | 确认 / 修正 / 过滤非元件 |
+| Excel 导出 | ✅ ready | 按任务导出完整元件参数表 |
+| 映射管理 | ✅ ready | 在线增删改查映射条目 |
+
+---
 
 ## 技术栈
 
 ### 后端
-- **框架**: FastAPI
-- **语言**: Python 3.10+
-- **模型**: YOLOv8 (Ultralytics)
-- **大模型**: Doubao Seed 2.0 Mini API
-- **数据库**: PostgreSQL
-- **Excel导出**: openpyxl
+
+| 组件 | 用途 |
+| ---- | ---- |
+| **FastAPI** | 高性能异步 Web 框架 |
+| **Python 3.10+** | 后端语言 |
+| **YOLOv8 (Ultralytics)** | 仓位区域目标检测 |
+| **Doubao Seed 1.6 / 2.0 Mini API** | 大模型元件识别 |
+| **PostgreSQL + psycopg2** | 数据持久化 |
+| **openpyxl** | Excel 生成与导出 |
+| **PyMuPDF (fitz)** | PDF 转 PNG 处理 |
+| **uvicorn** | ASGI 服务器 |
 
 ### 前端
-- **框架**: Vue 3
-- **构建工具**: Vite
-- **路由**: Vue Router
-- **UI**: Element Plus
-- **状态管理**: Pinia
 
-## 功能特性
+| 组件 | 用途 |
+| ---- | ---- |
+| **Vue 3** | UI 框架（Composition API） |
+| **Vite 5** | 开发与构建工具 |
+| **Vue Router 4** | 路由管理 |
+| **Pinia** | 状态管理 |
+| **Element Plus** | UI 组件库 |
+| **Axios** | HTTP 客户端 |
 
-- **仓位检测**: 使用YOLO模型自动检测电气设备中的仓位区域
-- **元件识别**: 调用Doubao大模型API识别仓位内的电气元件（断路器、隔离开关等）
-- **元件映射表**: 支持通过映射表自动匹配元件参数，line1-line4自动填充
-- **智能匹配**: 大模型返回matched_mapping_key，后端优先使用该key查表
-- **人工审核**: 支持人工审核和修正识别结果
-- **人工新增仓位**: 支持在仓位审核界面手动绘制并添加新仓位
-- **Excel导出**: 将提取结果导出为Excel表格
-- **标注工具**: 提供ROI区域标注工具，支持撤销/恢复操作
-- **PDF预览**: 支持上传PDF文件并预览
-- **网络代理**: 支持配置代理服务器访问外部API
-- **一键重启**: 提供restart_services.bat脚本快速重启前后端服务
+### 数据存储
 
-## 项目结构
+- **PostgreSQL** — 业务数据持久化（jobs、rois、job_logs 表位于 `cabinet_extra` schema）
+- **本地文件系统** — 上传 PDF、转 PNG 图片、运行时数据（`data/runtime_data/`）
+- **YOLO 模型权重** — 本地文件（`models/slot_yolo/`、`models/component_yolo/`）
+
+---
+
+## 架构与目录
+
+### 分层
 
 ```
-├── backend/                    # 后端服务
+┌──────────────────────────────────────────────────────────┐
+│  Vue 3 + Vite  ───── /api/* ──► Vite Proxy ──► :8018    │
+└──────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+┌──────────────────────────────────────────────────────────┐
+│                    FastAPI (:8018)                       │
+│  Router → Service → Repository → PostgreSQL              │
+│     │         │                                          │
+│     │         ├──► YOLO (仓位检测)                       │
+│     │         └──► Doubao API (元件识别)                 │
+└──────────────────────────────────────────────────────────┘
+                                │
+                                ▼
+    PostgreSQL (cabinet_extra.jobs / rois / job_logs)
+    本地文件系统 (data/runtime_data/)
+```
+
+### 目录树
+
+```
+ui-extract-roi-3/
+├── backend/                              # FastAPI 后端服务（端口 8018）
 │   ├── app/
-│   │   ├── core/              # 核心模块（配置、工具）
-│   │   ├── models/            # 数据模型
-│   │   ├── modules/           # 业务模块
-│   │   │   ├── fusion_ocr/    # OCR融合处理（已弃用）
-│   │   │   └── verify_slots/  # 仓位验证
-│   │   ├── repositories/      # 数据访问层
-│   │   ├── routers/           # API路由
-│   │   ├── services/          # 业务服务
-│   │   │   └── doubao_api_service.py   # Doubao API调用
-│   │   └── main.py            # 入口文件
-│   ├── data/                  # 运行数据（git忽略）
-│   │   └── runtime_data/      # 任务运行时数据
-│   ├── models/                # 模型权重（git忽略）
-│   └── requirements.txt       # 依赖列表
-├── frontend/                  # 前端应用
+│   │   ├── core/                         # 核心模块
+│   │   │   ├── config.py                 # 应用配置加载
+│   │   │   └── utils.py                  # 通用工具函数
+│   │   ├── models/
+│   │   │   └── schemas.py                # 数据模型 + 数据库连接封装
+│   │   ├── repositories/                 # 数据访问层
+│   │   │   ├── job_repository.py         # 任务 CRUD
+│   │   │   └── roi_repository.py         # ROI CRUD
+│   │   ├── routers/                      # API 路由层
+│   │   │   ├── jobs.py                   # 任务相关接口
+│   │   │   ├── rois.py                   # 标注相关接口
+│   │   │   ├── component_mapping.py      # 映射表管理接口
+│   │   │   └── health.py                 # 健康检查
+│   │   ├── services/                     # 业务服务层
+│   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
+│   │   │   ├── pipeline_service.py       # 流水线处理（YOLO + 识别）
+│   │   │   ├── roi_service.py            # ROI 标注服务
+│   │   │   └── mock_data_service.py      # Mock 数据服务
+│   │   └── main.py                       # 应用入口 + CORS + 中间件
+│   ├── data/runtime_data/                # 运行时数据（git 忽略）
+│   ├── models/                           # 模型权重（git 忽略）
+│   └── requirements.txt                  # Python 依赖
+│
+├── frontend/                             # Vue 3 前端（端口 5173）
 │   ├── src/
-│   │   ├── api/               # API接口
-│   │   ├── router/            # 路由配置
-│   │   ├── store/             # 状态管理
-│   │   ├── views/             # 页面组件
-│   │   ├── App.vue            # 根组件
-│   │   └── main.js            # 入口文件
-│   └── package.json           # 前端依赖
-├── config/                    # 配置文件
-│   ├── config.yaml            # 主配置文件
-│   └── 元件映射表.md           # 元件映射表
-├── .env.example               # 环境变量示例
-├── .gitignore                 # Git忽略规则
-├── PROJECT_STRUCTURE.md       # 项目结构说明
-├── DEPLOYMENT.md              # 部署说明
-└── README.md                  # 项目说明
+│   │   ├── api/                          # API 请求封装
+│   │   │   └── index.js                  # axios 实例 + 所有接口
+│   │   ├── router/                       # 路由配置
+│   │   ├── store/                        # Pinia 状态管理
+│   │   │   └── jobStore.js               # 任务状态
+│   │   ├── views/                        # 页面组件
+│   │   │   ├── AnnotateView.vue          # 标注页面
+│   │   │   ├── SlotReviewView.vue        # 仓位审核
+│   │   │   ├── ComponentReviewView.vue   # 元件审核
+│   │   │   ├── HistoryView.vue           # 历史任务
+│   │   │   └── MappingView.vue           # 映射表管理
+│   │   ├── App.vue                       # 根组件
+│   │   └── main.js                       # 入口文件
+│   ├── package.json
+│   └── vite.config.js                    # 代理配置
+│
+├── config/                               # 配置文件
+│   ├── config.yaml                       # 主配置（git 忽略）
+│   └── 元件映射表.md                      # 元件映射表
+├── .env.example                          # 环境变量示例
+└── README.md
 ```
+
+---
 
 ## 快速开始
 
 ### 环境要求
 
-- Python 3.10+
-- Node.js 18+
-- PostgreSQL 13+
+| 组件 | 版本 |
+| ---- | ---- |
+| Python | 3.10+ |
+| Node.js | 18+ |
+| PostgreSQL | 13+ |
 
-### 后端安装
+### 1. 克隆
 
 ```bash
-# 创建虚拟环境
-python -m venv .venv
-
-# 激活虚拟环境
-# Windows
-.venv\Scripts\activate
-# Linux/Mac
-source .venv/bin/activate
-
-# 安装依赖
-pip install -r backend/requirements.txt
+git clone <repository-url>
+cd ui-extract-roi-3
 ```
 
-### 前端安装
+### 2. 启动后端
 
-```bash
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\activate          # Windows
+# source .venv/bin/activate       # Linux / macOS
+
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port 8018 --reload
+```
+
+启动成功后可访问：
+
+| 入口 | URL |
+| ---- | --- |
+| API 根路径 | <http://127.0.0.1:8018> |
+| Swagger UI | <http://127.0.0.1:8018/docs> |
+| 健康检查 | <http://127.0.0.1:8018/api/health> |
+
+### 3. 启动前端
+
+另开终端：
+
+```powershell
 cd frontend
 npm install
-```
-
-### 环境配置
-
-复制 `.env.example` 为 `.env` 并配置数据库连接：
-
-```bash
-cp .env.example .env
-```
-
-编辑 `.env` 文件：
-
-```env
-DB_HOST=localhost
-DB_PORT=5432
-DB_NAME=FSLSystem_dev
-DB_USER=FSL_user
-DB_PASSWORD=your_password
-
-ARK_API_KEY=your_doubao_api_key
-```
-
-### 运行服务
-
-```bash
-# 后端服务
-uvicorn backend.app.main:app --host 0.0.0.0 --port 8000 --reload
-
-# 前端服务（新终端）
-cd frontend
 npm run dev
 ```
 
-## API接口
+前端访问：<http://127.0.0.1:5173/>
 
-| 接口 | 方法 | 描述 |
-|------|------|------|
-| `/api/jobs` | GET | 获取任务列表 |
-| `/api/jobs` | POST | 创建新任务 |
-| `/api/jobs/{job_id}` | GET | 获取任务详情 |
-| `/api/jobs/{job_id}/upload` | POST | 上传文件 |
-| `/api/jobs/{job_id}/process` | POST | 执行处理流程 |
-| `/api/jobs/{job_id}/pages/{page_index}/preview` | GET | 预览页面 |
-| `/api/jobs/{job_id}/slot-review` | GET | 获取仓位审核数据 |
-| `/api/jobs/{job_id}/slot-review` | POST | 保存仓位审核结果 |
-| `/api/jobs/{job_id}/component-review` | GET | 获取元件审核数据 |
-| `/api/jobs/{job_id}/component-review` | POST | 保存元件审核结果 |
-| `/api/jobs/{job_id}/detect-slot` | POST | 单仓位检测 |
+### 4. 验证
+
+浏览器打开前端地址，看到上传页面即表示系统正常运行。打开 DevTools → Network，所有 `/api/*` 请求应自动代理到后端 `:8018` 上。
+
+---
+
+## API 接口
+
+| 方法 | 路径 | 描述 |
+| ---- | ---- | ---- |
+| GET | `/api/health` | 健康检查 |
+| GET | `/api/jobs` | 获取任务列表 |
+| POST | `/api/jobs` | 创建新任务 |
+| GET | `/api/jobs/{job_id}` | 获取任务详情 |
+| POST | `/api/jobs/{job_id}/upload` | 上传 PDF 文件 |
+| POST | `/api/jobs/{job_id}/process` | 执行处理流程（YOLO + 识别） |
+| GET | `/api/jobs/{job_id}/pages/{page_index}/preview` | 预览页面图片 |
+| GET | `/api/jobs/{job_id}/slot-review` | 获取仓位审核数据 |
+| POST | `/api/jobs/{job_id}/slot-review` | 保存仓位审核结果 |
+| GET | `/api/jobs/{job_id}/component-review` | 获取元件审核数据 |
+| POST | `/api/jobs/{job_id}/component-review` | 保存元件审核结果 |
+| POST | `/api/jobs/{job_id}/detect-slot` | 单仓位元件检测 |
+| POST | `/api/jobs/{job_id}/export` | 导出 Excel |
+| GET | `/api/rois/{job_id}` | 获取标注数据 |
+| POST | `/api/rois/{job_id}` | 保存标注数据 |
+| GET | `/api/component-mapping` | 获取映射表 |
+| POST | `/api/component-mapping` | 更新映射表 |
+
+---
 
 ## 元件映射表
 
-元件映射表位于 `config/元件映射表.md`，包含71条元件定义。映射表格式：
+元件映射表位于 `config/元件映射表.md`，包含 75 条元件定义。映射表格式：
 
-- **文字信息**: 元件标识（如 `800A TPN D.O.T. MCCB`）
-- **Line1-Line4**: 工牌文字内容
-- **备注**: 特征描述和位置信息
+| 字段 | 说明 | 示例 |
+| ---- | ---- | ---- |
+| 文字信息 | 元件标识 | `800A TPN D.O.T. MCCB` |
+| Line1 | 英文名称 | `800A TPN D.O.T. MCCB` |
+| Line2 | 补充英文信息 | `3 POLE` |
+| Line3 | 中文名称 | `800A TPN D.O.T. MCCB` |
+| Line4 | 补充中文信息 | — |
+| 备注 | 特征描述 | 向上拨动手柄，接上端电源 |
 
-匹配流程：
-1. 大模型识别元件文字信息
-2. 返回 `matched_mapping_key` 字段
-3. 后端使用该key查表，自动填充line1-line4
-4. 支持电流数值自动替换（如识别到800A则替换映射表中的数值）
+### 匹配流程
+
+1. 豆包大模型识别元件文字信息，返回 `matched_mapping_key`
+2. 后端使用该 key 精确查表，命中则自动填充 line1-line4
+3. 精确匹配失败时，使用模糊匹配（至少 2 个连续字符相同视为匹配）
+4. 支持电流/电压数值自动替换（如识别到 630A，则替换映射表中的 800A）
+
+---
 
 ## 状态流转
 
 ```
-uploaded → processing_slot_yolo → waiting_slot_review → processing_component_yolo → waiting_component_review → completed
+uploaded → processing_slot_yolo → waiting_slot_review
+         → processing_component_yolo → waiting_component_review
+         → processing_export → completed
 ```
 
-## 配置说明
+| 状态 | 说明 |
+| ---- | ---- |
+| `uploaded` | 文件已上传，等待处理 |
+| `processing_slot_yolo` | YOLO 仓位检测中 |
+| `waiting_slot_review` | 等待用户审核仓位 |
+| `processing_component_yolo` | 元件识别中 |
+| `waiting_component_review` | 等待用户审核元件 |
+| `processing_export` | Excel 导出中 |
+| `completed` | 处理完成 |
+
+---
+
+## 配置
 
 ### 环境变量
 
-数据库连接通过环境变量配置：
-
 | 变量 | 说明 | 默认值 |
-|------|------|--------|
-| `DB_HOST` | 数据库主机 | 10.231.52.140 |
-| `DB_PORT` | 数据库端口 | 15432 |
-| `DB_NAME` | 数据库名称 | FSLSystem_dev |
-| `DB_USER` | 数据库用户名 | FSL_user |
-| `DB_PASSWORD` | 数据库密码 | (空) |
-| `ARK_API_KEY` | Doubao API密钥 | (空) |
-| `FORCE_CPU` | 强制使用CPU | 1 |
+| ---- | ---- | ------ |
+| `DB_HOST` | 数据库主机 | `10.231.52.140` |
+| `DB_PORT` | 数据库端口 | `15432` |
+| `DB_NAME` | 数据库名称 | `FSLSystem_dev` |
+| `DB_USER` | 数据库用户名 | `FSL_user` |
+| `DB_PASSWORD` | 数据库密码 | （空） |
+| `DB_SSLMODE` | SSL 模式 | `disable` |
+| `ARK_API_KEY` | 豆包 API 密钥 | （空） |
+| `FORCE_CPU` | 强制使用 CPU | `0` |
+| `PIPELINE_MODE` | 流水线模式（mock / real） | `real` |
 
-### 配置文件
+### 配置文件 `config/config.yaml`
 
-配置文件位于 `config/config.yaml`，包含以下主要配置：
+```yaml
+storage:
+  root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/data/runtime_data"
 
-- **模型路径**: YOLO模型文件路径
-- **数据存储路径**: 上传文件和处理结果存储路径
-- **应用配置**: 预览/导出DPI、流水线模式等
-- **Doubao API配置**: API端点和超时设置
-- **代理配置**: 网络代理服务器设置
+models:
+  slot_yolo: "models/slot_yolo/best.pt"
+  component_yolo: "models/component_yolo/best.pt"
 
-## 注意事项
+app:
+  preview_dpi: 120
+  export_dpi: 450
 
-1. 需要配置Doubao API密钥才能使用元件识别功能
-2. YOLO模型权重文件较大，需单独下载放置到 `models/slot_yolo/` 和 `models/component_yolo/` 目录
-3. 首次运行需确保数据库已配置且权限正确
-4. 数据库需创建 `cabinet_extra.jobs` 和 `cabinet_extra.rois` 表
-5. 调用Doubao API需要配置网络代理
+doubao:
+  api_key: ""
+  base_url: "https://ark.cn-beijing.volces.com/api/v3"
+  timeout: 60
 
-## License
+proxy:
+  enabled: true
+  http: "http://58.252.95.32:80"
+```
 
-MIT License
+**优先级**：环境变量 > YAML 配置。
 
-## 更新日志
+### 前端代理说明
+
+`frontend/vite.config.js`：
+
+```js
+export default defineConfig({
+  server: {
+    proxy: {
+      '/api': {
+        target: 'http://localhost:8018',
+        changeOrigin: true,
+      },
+    },
+  },
+})
+```
+
+所有 `/api/*` 请求经 Vite 代理转发到后端 `:8018`。
+
+---
+
+## 开发指南
+
+### 后端代码规范
+
+- 控制器统一返回 JSON，失败抛 `HTTPException`
+- 所有函数 docstring 使用中文
+- 数据库连接通过 `AppContext` 管理，不在路由层直接创建连接
+- `pipeline_service.py` 的 `process_job_pipeline` 必须按状态分支处理，禁止重复进入已处理状态
+- REPOSITORY 层只做数据访问，业务逻辑放 SERVICE 层
+- 注释必须使用中文
+- 生产环境保留必要的 `print()` 日志输出（使用 `flush=True`）
+
+### 前端代码规范
+
+- 业务 API 调用统一走 `src/api/index.js`，页面组件不直接写 axios
+- 响应式数据 key 使用稳定 ID（如 `roi_id`），禁止使用数组索引
+- 组件卸载时必须清理定时器（`searchTimeout`），防止内存泄漏
+- 表格组件（`el-table`）必须添加 `v-loading` 状态和 empty slot 空状态提示
+- 函数定义必须放在循环外部，禁止在 `for` 循环内重复定义函数
+- 导入语句必须放在文件顶部
+- 生产环境移除所有 `console.log`，仅保留必要的 `console.error`
+
+### 调试技巧
+
+| 场景 | 做法 |
+| ---- | ---- |
+| 后端日志 | 查看终端输出的 `[Doubao]` / `[detect_single_slot]` 等标签日志 |
+| 接口调试 | <http://127.0.0.1:8018/docs> Swagger UI |
+| 前端热更新 | Vite 默认 HMR |
+| 数据库查询 | 通过 `cabinet_extra.jobs` / `cabinet_extra.rois` 表直接检查 |
+
+---
+
+## 常见问题
+
+### Q1：前端启动后 API 请求 404？
+
+确认 Vite 代理配置正确：`frontend/vite.config.js` 中 `/api` 指向 `http://localhost:8018`，且后端已启动。
+
+### Q2：后端启动时报数据库连接错误？
+
+检查 `.env` 文件中数据库配置是否正确。确保 PostgreSQL 服务已启动且网络可达。
+
+### Q3：豆包 API 调用超时？
+
+- 检查网络代理配置（`config/config.yaml` 中 `proxy` 段）
+- 单仓位检测超时已设为 300s（5分钟），如仍超时可检查网络延迟
+
+### Q4：YOLO 模型加载失败？
+
+确认模型权重文件已放置在正确路径：
+- `models/slot_yolo/best.pt` — 仓位检测模型
+- `models/component_yolo/best.pt` — 元件检测模型
+
+### Q5：Windows 下 import torch 报错？
+
+需要安装 Intel MKL 运行时库：
+
+```powershell
+pip install mkl==2021.4.0
+```
+
+`backend/app/main.py` 会自动将 `.venv\Library\bin` 添加到 `PATH` 并调用 `os.add_dll_directory()`。
+
+### Q6：保存标注时出现主键冲突？
+
+系统已修复此问题：`replace_page_rois` 改为手动分配 ID（查询 `MAX(id)` 后递增），如果仍出现请重启后端服务。
+
+---
+
+## 变更记录
+
+按日期**倒序**排列。
 
 ### 2026-07-29
 
-- **18:30** - 删除智能填充功能：所有未匹配映射表的元件不再调用智能填充 API，直接保留原始识别结果（未匹配到的元件不会在前端展示，智能填充无实际意义）
-- **18:00** - 非元件标识过滤优化：在 `fill_mapping_details` 中对四个文字字段全空的元件标记为"非元件标识"，前端 `ComponentReviewView` 过滤不展示
-- **17:30** - 数据库自增 ID 修复：`replace_page_rois` 改为手动分配 ID，解决 SERIAL 序列不同步导致的主键冲突（`psycopg2.errors.UniqueViolation`）
-- **17:00** - 前端超时修复：`detectSlot` API 接口超时从 60s 延长至 300s（5分钟），解决豆包 Seed 1.6 视觉 API 检测耗时导致的 `timeout60000ms` 错误
-- **16:00** - 元件审核备注优化：匹配成功时显示原始识别文字和匹配项（格式：`已在元件映射表中找到匹配（识别文字：L.T.，匹配：LAMP TEST）`）
-- **15:30** - 模糊匹配规则调整：连续匹配字符数从 3 个改为 2 个（`_has_consecutive_match` 和 `_has_chinese_consecutive` 的默认 `min_len` 参数改为 2）
-- **15:00** - Prompt 优化：新增规则 `15. 被矩形包围的'A'和'V'不要识别为电流表和电压表`，防止误导
-- **14:00** - 标注功能简化：移除标注类型下拉框，所有标注统一使用 `Component` 类型
-- **13:00** - 坐标修改按钮移除：删除 `SlotReviewView` 中的"修改坐标"按钮及相关模态框和逻辑
-- **12:00** - 代码审查修复：删除所有 `console.log` 调试语句（`AnnotateView`/`SlotReviewView`/`ComponentReviewView`），合并 `deleteAnnotation` 重复函数，移除未使用的导入
-- **11:00** - 映射管理入口调整：`App.vue` 中"映射管理"移至顶栏按钮，不再放在下拉菜单中
-- **10:00** - UI 优化：`ComponentReviewView` 空状态提示改为"正在调用LLM进行检测，请稍后......"，移除"跳过并查看结果"按钮
+- **18:30** — 删除智能填充功能：`smart_fill_unmatched_components` 方法及所有调用已完全移除。未匹配映射表的元件不再调用智能填充 API，直接保留原始识别结果（未匹配到的元件不会在前端展示，智能填充无实际意义）
+- **18:00** — 非元件标识过滤优化：在 `fill_mapping_details` 中对四个文字字段全空的元件标记为"非元件标识"，前端 `ComponentReviewView` 过滤不展示
+- **17:30** — 数据库自增 ID 修复：`replace_page_rois` 改为手动分配 ID（查询 `MAX(id)` + 递增），解决 SERIAL 序列不同步导致的主键冲突（`psycopg2.errors.UniqueViolation`）
+- **17:00** — 前端超时修复：`detectSlot` API 接口超时从 60s 延长至 300s（5分钟），解决豆包视觉模型检测耗时导致的 `timeout of 60000ms exceeded` 错误
+- **16:00** — 元件审核备注优化：匹配成功时显示原始识别文字和匹配项（格式：`已在元件映射表中找到匹配（识别文字：L.T.，匹配：LAMP TEST）`）
+- **15:30** — 模糊匹配规则调整：连续匹配字符数从 3 个改为 2 个（`_has_consecutive_match` 和 `_has_chinese_consecutive` 的默认 `min_len` 改为 2）
+- **15:00** — Prompt 优化：新增规则防止被矩形包围的 'A' 和 'V' 被误识别为电流表和电压表
+- **14:00** — 标注功能简化：移除标注类型下拉框，所有标注统一使用 `Component` 类型
+- **13:00** — 坐标修改按钮移除：删除 `SlotReviewView` 中的"修改坐标"按钮及相关模态框和逻辑
+- **12:00** — 代码审查修复：删除所有 `console.log` 调试语句（前端三个主要视图组件），合并重复的 `deleteAnnotation` 函数，移除未使用的导入
+- **11:00** — 映射管理入口调整：`App.vue` 中"映射管理"移至顶栏按钮，不再放在下拉菜单中
+- **10:00** — UI 优化：`ComponentReviewView` 空状态提示改为"正在调用LLM进行检测，请稍后......"，移除"跳过并查看结果"按钮
+
+---
+
+## 许可证
+
+MIT License

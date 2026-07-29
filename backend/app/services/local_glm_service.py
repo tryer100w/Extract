@@ -11,6 +11,10 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from app.core.logger import get_logger
+
+logger = get_logger(__name__)
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -54,7 +58,7 @@ class LocalGLMService:
             "--no-warmup",
         ]
 
-        print(f"[LocalGLM] Starting llama-server with: {' '.join(cmd)}", flush=True)
+        logger.info("Starting llama-server with: %s", ' '.join(cmd))
         self.server_process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -67,8 +71,8 @@ class LocalGLMService:
             try:
                 response = self.client.get(f"{self.base_url}/health")
                 if response.status_code == 200:
-                    print(f"[LocalGLM] Server started successfully on port {self.server_port}", flush=True)
-                    print(f"[LocalGLM] Waiting for model to load (30 seconds)...", flush=True)
+                    logger.info("Server started successfully on port %s", self.server_port)
+                    logger.info("Waiting for model to load (30 seconds)...")
                     time.sleep(30)
                     return True
             except Exception:
@@ -83,7 +87,7 @@ class LocalGLMService:
             try:
                 self.server_process.terminate()
                 self.server_process.wait(timeout=5)
-                print(f"[LocalGLM] Server stopped", flush=True)
+                logger.info("Server stopped")
             except Exception:
                 self.server_process.kill()
         self.server_process = None
@@ -219,7 +223,7 @@ class LocalGLMService:
                 if response.status_code != 200:
                     last_error = f"HTTP {response.status_code}: {response.text[:200]}"
                     if attempt < max_retries - 1:
-                        print(f"[LocalGLM] HTTP error {response.status_code}, retrying in {retry_delay}s...", flush=True)
+                        logger.warning("HTTP error %s, retrying in %ss...", response.status_code, retry_delay)
                         time.sleep(retry_delay)
                         retry_delay *= 2
                     continue
@@ -239,7 +243,7 @@ class LocalGLMService:
                     json_str = full_content[start_idx:end_idx]
                     parsed_result = json.loads(json_str)
                     if attempt > 0:
-                        print(f"[LocalGLM] Retry succeeded on attempt {attempt + 1}", flush=True)
+                        logger.info("Retry succeeded on attempt %s", attempt + 1)
                     return parsed_result
 
                 return {
@@ -252,7 +256,7 @@ class LocalGLMService:
             except Exception as exc:
                 last_error = exc
                 if attempt < max_retries - 1:
-                    print(f"[LocalGLM] Request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...", flush=True)
+                    logger.warning("Request failed on attempt %s/%s: %s, retrying in %ss...", attempt + 1, max_retries, exc, retry_delay)
                     time.sleep(retry_delay)
                     retry_delay *= 2
                 continue

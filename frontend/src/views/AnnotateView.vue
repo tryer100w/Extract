@@ -497,8 +497,8 @@ const runModelExtract = async () => {
       
       try {
         const response = await jobApi.get(jobId)
-        const currentStatus = response.data.status
-        setJob(response.data)
+        const currentStatus = response.data.data.status
+        setJob(response.data.data)
         
         if (currentStatus === 'waiting_slot_review') {
           ElMessage.success('模型提取完成')

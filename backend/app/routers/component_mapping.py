@@ -3,8 +3,14 @@ import os
 import re
 from pathlib import Path
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel
+
+from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.logger import get_logger
+from app.core.response import ok
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/component-mapping", tags=["component-mapping"])
 
@@ -42,7 +48,7 @@ _cache_timestamp = 0
 def _load_mapping():
     global _mapping_cache, _cache_timestamp
     mapping_path = Path(MAPPING_FILE_PATH)
-    print(f"[Mapping] Loading mapping from: {mapping_path}, exists={mapping_path.exists()}", flush=True)
+    logger.info(f"Mapping Loading mapping from: {mapping_path}, exists={mapping_path.exists()}")
     
     if not mapping_path.exists():
         return {}
@@ -131,7 +137,7 @@ def _load_mapping():
     
     _mapping_cache = mapping
     _cache_timestamp = mapping_path.stat().st_mtime
-    print(f"[Mapping] Loaded {len(mapping)} items", flush=True)
+    logger.info(f"Mapping Loaded {len(mapping)} items")
     return mapping
 
 def _save_mapping(mapping):
@@ -172,9 +178,14 @@ def _save_mapping(mapping):
     mapping_path.write_text("\n".join(lines), encoding="utf-8")
     global _cache_timestamp
     _cache_timestamp = 0
-    print(f"[Mapping] Saved {len(mapping)} items to {mapping_path}", flush=True)
+    logger.info(f"Mapping Saved {len(mapping)} items to {mapping_path}")
 
-@router.get("", response_model=List[MappingItem])
+@router.get(
+    "",
+    summary="获取元件映射表列表",
+    response_description="返回元件映射项列表（支持关键字搜索）",
+    responses={400: {"description": "请求参数错误"}}
+)
 async def list_mappings(keyword: Optional[str] = None):
     mapping = _load_mapping()
     items = []
@@ -195,18 +206,23 @@ async def list_mappings(keyword: Optional[str] = None):
             line3=item.get("line3", ""),
             line4=item.get("line4", "")
         ))
-    return items
+    return ok(data=items)
 
-@router.post("", response_model=MappingItem)
+@router.post(
+    "",
+    summary="添加元件映射项",
+    response_description="成功添加元件映射项",
+    responses={400: {"description": "请求参数错误（文字信息为空或已存在）"}}
+)
 async def create_mapping(item: MappingItemCreate):
     if not item.text_info:
-        raise HTTPException(status_code=400, detail="文字信息不能为空")
+        raise BadRequestError(message="文字信息不能为空")
     
     mapping = _load_mapping()
 
     for key in mapping:
         if mapping[key].get("text_info") == item.text_info:
-            raise HTTPException(status_code=400, detail="该文字信息已存在")
+            raise BadRequestError(message="该文字信息已存在")
 
     new_id = len(mapping)
 
@@ -221,7 +237,7 @@ async def create_mapping(item: MappingItemCreate):
 
     _save_mapping(mapping)
 
-    return MappingItem(
+    return ok(data=MappingItem(
         id=str(new_id),
         text_info=item.text_info,
         feature=item.feature,
@@ -229,9 +245,14 @@ async def create_mapping(item: MappingItemCreate):
         line2=item.line2,
         line3=item.line3,
         line4=item.line4
-    )
+    ))
 
-@router.put("/{item_id}", response_model=MappingItem)
+@router.put(
+    "/{item_id}",
+    summary="更新元件映射项",
+    response_description="成功更新元件映射项",
+    responses={400: {"description": "请求参数错误"}, 404: {"description": "映射项不存在"}}
+)
 async def update_mapping(item_id: str, item: MappingItemUpdate):
     mapping = _load_mapping()
 
@@ -243,14 +264,14 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
             break
 
     if not target_key:
-        raise HTTPException(status_code=404, detail="映射项不存在")
+        raise NotFoundError(message="映射项不存在")
 
     current_item = mapping[target_key]
 
     if item.text_info is not None and item.text_info != current_item["text_info"]:
         for key in mapping:
             if key != target_key and mapping[key].get("text_info") == item.text_info:
-                raise HTTPException(status_code=400, detail="该文字信息已存在")
+                raise BadRequestError(message="该文字信息已存在")
         old_key = target_key
         target_key = item.text_info
         current_item["text_info"] = item.text_info
@@ -270,7 +291,7 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
 
     _save_mapping(mapping)
 
-    return MappingItem(
+    return ok(data=MappingItem(
         id=item_id,
         text_info=current_item["text_info"],
         feature=current_item["feature"],
@@ -278,9 +299,14 @@ async def update_mapping(item_id: str, item: MappingItemUpdate):
         line2=current_item["line2"],
         line3=current_item["line3"],
         line4=current_item["line4"]
-    )
+    ))
 
-@router.delete("/{item_id}")
+@router.delete(
+    "/{item_id}",
+    summary="删除元件映射项",
+    response_description="成功删除元件映射项",
+    responses={404: {"description": "映射项不存在"}}
+)
 async def delete_mapping(item_id: str):
     mapping = _load_mapping()
 
@@ -292,9 +318,9 @@ async def delete_mapping(item_id: str):
             break
 
     if not target_key:
-        raise HTTPException(status_code=404, detail="映射项不存在")
+        raise NotFoundError(message="映射项不存在")
 
     del mapping[target_key]
     _save_mapping(mapping)
 
-    return {"status": "ok", "message": "删除成功"}
+    return ok(message="删除成功")

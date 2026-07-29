@@ -4,7 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from app.core.logger import get_logger
 from ..core.utils import ensure_dir, now_iso, read_json, sanitize_token, write_json, resolve_db_path
+
+logger = get_logger(__name__)
 from ..models.schemas import AppContext, artifact_relpath
 
 
@@ -144,7 +147,7 @@ def replace_page_rois(
                 # 重试时重新查询最大 id，避免并发导致的冲突
                 cur = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM cabinet_extra.rois")
                 next_id = cur.fetchone()["max_id"] + 1
-                print(f"[ROI] Retry {attempt + 1}/3 after conflict", flush=True)
+                logger.info(f"ROI Retry {attempt + 1}/3 after conflict")
 
     from .job_repository import update_job
     update_job(ctx, job_row["job_id"], status="annotating")

@@ -4,6 +4,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from app.core.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class ConfigError(Exception):
     """配置错误基础异常类."""

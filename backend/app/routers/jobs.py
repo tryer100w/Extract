@@ -4,9 +4,15 @@ import json
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, Request, BackgroundTasks
+from fastapi import APIRouter, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+
+from app.core.logger import get_logger
+from app.core.exceptions import NotFoundError, BadRequestError, BusinessError, DatabaseError
+from app.core.response import ok
+
+logger = get_logger(__name__)
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -21,17 +27,6 @@ def _get_storage_root(request: Request) -> Path:
     """
     return Path(request.app.state.ctx.storage_root)
 
-def get_db():
-    import psycopg2
-    conn = psycopg2.connect(
-        host=os.getenv("DB_HOST"),
-        port=os.getenv("DB_PORT"),
-        dbname=os.getenv("DB_NAME"),
-        user=os.getenv("DB_USER"),
-        password=os.getenv("DB_PASSWORD"),
-        sslmode=os.getenv("DB_SSLMODE", "disable")
-    )
-    return conn
 
 class JobCreate(BaseModel):
     employee_id: str
@@ -57,7 +52,7 @@ class JobResponse(BaseModel):
     project_number: Optional[str] = ""
     cabinet_name: Optional[str] = ""
 
-@router.get("", response_model=List[JobResponse])
+@router.get("", summary="获取任务列表", response_description="返回任务列表", responses={400: {"description": "请求参数错误"}, 404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def list_jobs(
     request: Request,
     employee_id: Optional[str] = None,
@@ -111,12 +106,12 @@ async def list_jobs(
                     "project_number": row["project_number"] or "",
                     "cabinet_name": row["cabinet_name"] or ""
                 })
-            return jobs
+            return ok(data=jobs)
     except Exception as db_exc:
-        print(f"[API] Database query failed: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database query failed: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
 
-@router.post("")
+@router.post("", summary="创建新任务（上传PDF）", response_description="返回创建的任务信息", responses={400: {"description": "请求参数错误或PDF无效"}, 500: {"description": "服务器内部错误"}})
 async def create_job(
     request: Request,
     employee_id: str = Form(...),
@@ -126,18 +121,18 @@ async def create_job(
 ):
     payload = await pdf_file.read()
     if not payload:
-        raise HTTPException(status_code=400, detail="Uploaded PDF is empty.")
+        raise BadRequestError(message="上传的 PDF 为空")
 
     try:
         import fitz
         with fitz.open(stream=payload, filetype="pdf") as doc:
             page_count = doc.page_count
             if page_count < 1:
-                raise HTTPException(status_code=400, detail="PDF has no pages.")
-    except HTTPException:
+                raise BadRequestError(message="PDF 没有页面")
+    except (NotFoundError, BadRequestError, DatabaseError):
         raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid PDF file: {exc}")
+        raise BadRequestError(message=f"无效的 PDF 文件: {exc}")
 
     job_id = f"job_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{os.urandom(4).hex()}"
     storage_root = _get_storage_root(request)
@@ -170,7 +165,7 @@ async def create_job(
                   120, 450))
             row = cur.fetchone()
             conn.commit()
-            return {
+            return ok(data={
                 "job_id": job_id,
                 "employee_id": employee_id,
                 "source_pdf_name": pdf_file.filename,
@@ -180,12 +175,12 @@ async def create_job(
                 "page_count": page_count,
                 "project_number": project_number,
                 "cabinet_name": cabinet_name
-            }
+            })
     except Exception as db_exc:
-        print(f"[API] Database insert failed: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database insert failed: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
 
-@router.get("/{job_id}", response_model=JobResponse)
+@router.get("/{job_id}", summary="获取任务详情", response_description="返回指定任务的详细信息", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def get_job(request: Request, job_id: str):
     try:
         ctx = request.app.state.ctx
@@ -198,8 +193,8 @@ async def get_job(request: Request, job_id: str):
             """, (job_id,))
             row = cur.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Job not found")
-            return {
+                raise NotFoundError(message="任务不存在")
+            return ok(data={
                 "job_id": row["job_id"],
                 "employee_id": row["employee_id"],
                 "source_pdf_name": row["source_pdf_name"],
@@ -209,14 +204,14 @@ async def get_job(request: Request, job_id: str):
                 "page_count": row["page_count"] or 0,
                 "project_number": row["project_number"] or "",
                 "cabinet_name": row["cabinet_name"] or ""
-            }
-    except HTTPException:
+            })
+    except (NotFoundError, BadRequestError, DatabaseError):
         raise
     except Exception as db_exc:
-        print(f"[API] Database query failed: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database query failed: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
 
-@router.post("/{job_id}/upload")
+@router.post("/{job_id}/upload", summary="上传PDF文件", response_description="返回上传后的任务状态", responses={404: {"description": "任务不存在"}, 400: {"description": "文件上传失败"}, 500: {"description": "服务器内部错误"}})
 async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)):
     try:
         ctx = request.app.state.ctx
@@ -225,7 +220,7 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
             cur.execute("SELECT employee_id FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
 
             employee_id = row["employee_id"]
             storage_root = _get_storage_root(request)
@@ -246,15 +241,15 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
             """, (str(file_path), datetime.now(), job_id))
             conn.commit()
             
-            return {"job_id": job_id, "status": "uploaded", "file_path": str(file_path)}
-    except HTTPException:
+            return ok(data={"job_id": job_id, "status": "uploaded", "file_path": str(file_path)})
+    except (NotFoundError, BadRequestError, DatabaseError):
         raise
     except Exception as db_exc:
-        print(f"[API] Database error: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database error: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
 
 
-@router.post("/{job_id}/process")
+@router.post("/{job_id}/process", summary="启动任务管道处理", response_description="返回处理已启动的状态信息", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def process_job(request: Request, job_id: str, background_tasks: BackgroundTasks):
     """通过管道处理任务（仓位检测、OCR、元件检测、融合）."""
     from ..services.pipeline_service import process_job_pipeline
@@ -266,19 +261,19 @@ async def process_job(request: Request, job_id: str, background_tasks: Backgroun
             cur.execute("SELECT employee_id FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Job not found")
-    except HTTPException:
+                raise NotFoundError(message="任务不存在")
+    except (NotFoundError, BadRequestError, DatabaseError):
         raise
     except Exception as db_exc:
-        print(f"[API] Database error: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database error: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
     
     ctx = request.app.state.ctx
     background_tasks.add_task(process_job_pipeline, ctx, job_id)
-    return {"status": "processing", "job_id": job_id}
+    return ok(data={"status": "processing", "job_id": job_id})
 
 
-@router.get("/{job_id}/artifacts/{artifact_type}/{filename}")
+@router.get("/{job_id}/artifacts/{artifact_type}/{filename}", summary="获取任务产物文件", response_description="返回请求的产物文件内容", responses={404: {"description": "任务或产物不存在"}, 500: {"description": "服务器内部错误"}})
 async def get_artifact(request: Request, job_id: str, artifact_type: str, filename: str):
     try:
         ctx = request.app.state.ctx
@@ -287,7 +282,7 @@ async def get_artifact(request: Request, job_id: str, artifact_type: str, filena
             cur.execute("SELECT employee_id, created_at FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
 
             employee_id = row["employee_id"]
             created_at = row["created_at"]
@@ -300,15 +295,15 @@ async def get_artifact(request: Request, job_id: str, artifact_type: str, filena
             file_path = storage_root / employee_id / date_str / job_id / artifact_type / filename
             
             if not file_path.exists():
-                raise HTTPException(status_code=404, detail="Artifact not found")
+                raise NotFoundError(message="Artifact not found")
             
             return FileResponse(file_path)
     except Exception as db_exc:
-        print(f"[API] Database error: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database error: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")
 
 
-@router.get("/{job_id}/component-review")
+@router.get("/{job_id}/component-review", summary="获取元件审核数据", response_description="返回元件检测和OCR合并的审核数据", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def get_component_review(request: Request, job_id: str):
     """Get component review data (component detection + OCR results)."""
     import json
@@ -336,7 +331,7 @@ async def get_component_review(request: Request, job_id: str):
                     else:
                         date_str = created_at.strftime("%Y-%m-%d")
         except Exception as db_exc:
-            print(f"[API] Database query failed, trying filesystem fallback: {db_exc}", flush=True)
+            logger.warning(f"API Database query failed, trying filesystem fallback: {db_exc}")
         
         if not employee_id or not date_str:
             parts = job_id.split('_')
@@ -353,11 +348,11 @@ async def get_component_review(request: Request, job_id: str):
                     dir_parts = job_dir.parts
                     employee_id = dir_parts[-3]
                     date_str = dir_parts[-2]
-                    print(f"[API] Resolved employee_id={employee_id}, date_str={date_str} from filesystem", flush=True)
+                    logger.info(f"API Resolved employee_id={employee_id}, date_str={date_str} from filesystem")
                 else:
-                    raise HTTPException(status_code=404, detail="Job not found")
+                    raise NotFoundError(message="任务不存在")
             else:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
         
         job_base_dir = storage_root / employee_id / date_str / job_id
         
@@ -490,15 +485,13 @@ async def get_component_review(request: Request, job_id: str):
                 "slots": slots,
             })
         
-        return {"rois": rois}
+        return ok(data={"rois": rois})
     except Exception as exc:
-        print(f"[API Error] get_component_review failed: {exc}", flush=True)
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error(f"API Error get_component_review failed: {exc}", exc_info=True)
+        raise DatabaseError(message=str(exc))
 
 
-@router.get("/{job_id}/slot-result")
+@router.get("/{job_id}/slot-result", summary="获取仓位检测结果", response_description="返回仓位检测的历史数据", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def get_slot_result(request: Request, job_id: str):
     """Get slot detection result data for history view."""
     import json
@@ -524,7 +517,7 @@ async def get_slot_result(request: Request, job_id: str):
                     else:
                         date_str = created_at.strftime("%Y-%m-%d")
         except Exception as db_exc:
-            print(f"[API] Database query failed, trying filesystem fallback: {db_exc}", flush=True)
+            logger.warning(f"API Database query failed, trying filesystem fallback: {db_exc}")
         
         if not employee_id or not date_str:
             parts = job_id.split('_')
@@ -542,9 +535,9 @@ async def get_slot_result(request: Request, job_id: str):
                     employee_id = dir_parts[-3]
                     date_str = dir_parts[-2]
                 else:
-                    raise HTTPException(status_code=404, detail="Job not found")
+                    raise NotFoundError(message="任务不存在")
             else:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
         
         job_base_dir = storage_root / employee_id / date_str / job_id
         
@@ -562,15 +555,13 @@ async def get_slot_result(request: Request, job_id: str):
                 if corrected_data.get("roi_results") and len(corrected_data["roi_results"]) > 0:
                     slot_summary = corrected_data
         
-        return slot_summary
+        return ok(data=slot_summary)
     except Exception as exc:
-        print(f"[API Error] get_slot_result failed: {exc}", flush=True)
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error(f"API Error get_slot_result failed: {exc}", exc_info=True)
+        raise DatabaseError(message=str(exc))
 
 
-@router.get("/{job_id}/component-result")
+@router.get("/{job_id}/component-result", summary="获取元件检测结果", response_description="返回元件检测的历史数据", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def get_component_result(request: Request, job_id: str):
     """Get component detection result data for history view."""
     import json
@@ -596,7 +587,7 @@ async def get_component_result(request: Request, job_id: str):
                     else:
                         date_str = created_at.strftime("%Y-%m-%d")
         except Exception as db_exc:
-            print(f"[API] Database query failed, trying filesystem fallback: {db_exc}", flush=True)
+            logger.warning(f"API Database query failed, trying filesystem fallback: {db_exc}")
         
         if not employee_id or not date_str:
             parts = job_id.split('_')
@@ -614,9 +605,9 @@ async def get_component_result(request: Request, job_id: str):
                     employee_id = dir_parts[-3]
                     date_str = dir_parts[-2]
                 else:
-                    raise HTTPException(status_code=404, detail="Job not found")
+                    raise NotFoundError(message="任务不存在")
             else:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
         
         job_base_dir = storage_root / employee_id / date_str / job_id
         
@@ -638,15 +629,13 @@ async def get_component_result(request: Request, job_id: str):
                 with open(corrected_path, "r", encoding="utf-8") as f:
                     component_summary = json.load(f)
         
-        return component_summary
+        return ok(data=component_summary)
     except Exception as exc:
-        print(f"[API Error] get_component_result failed: {exc}", flush=True)
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error(f"API Error get_component_result failed: {exc}", exc_info=True)
+        raise DatabaseError(message=str(exc))
 
 
-@router.post("/{job_id}/detect-slot")
+@router.post("/{job_id}/detect-slot", summary="检测单个仓位元件", response_description="返回指定仓位的元件检测结果", responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}})
 async def detect_single_slot(request: Request, job_id: str):
     """Detect components for a single slot using MiniMax API."""
     import json
@@ -675,7 +664,7 @@ async def detect_single_slot(request: Request, job_id: str):
                     else:
                         date_str = created_at.strftime("%Y-%m-%d")
         except Exception as db_exc:
-            print(f"[API] Database query failed, trying filesystem fallback: {db_exc}", flush=True)
+            logger.warning(f"API Database query failed, trying filesystem fallback: {db_exc}")
         
         if not employee_id or not date_str:
             parts = job_id.split('_')
@@ -692,11 +681,11 @@ async def detect_single_slot(request: Request, job_id: str):
                     dir_parts = job_dir.parts
                     employee_id = dir_parts[-3]
                     date_str = dir_parts[-2]
-                    print(f"[API] Resolved employee_id={employee_id}, date_str={date_str} from filesystem", flush=True)
+                    logger.info(f"API Resolved employee_id={employee_id}, date_str={date_str} from filesystem")
                 else:
-                    raise HTTPException(status_code=404, detail="Job not found")
+                    raise NotFoundError(message="任务不存在")
             else:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
         
         job_dir = storage_root / employee_id / date_str / job_id
         
@@ -704,7 +693,7 @@ async def detect_single_slot(request: Request, job_id: str):
         if not slot_summary_path.exists():
             slot_summary_path = job_dir / "slot_yolo" / "corrected_slot_summary.json"
             if not slot_summary_path.exists():
-                raise HTTPException(status_code=404, detail="Slot summary not found")
+                raise NotFoundError(message="仓位摘要不存在")
         
         with open(slot_summary_path, "r", encoding="utf-8") as f:
             slot_summary = json.load(f)
@@ -721,11 +710,11 @@ async def detect_single_slot(request: Request, job_id: str):
                 break
         
         if not slot_crop_path:
-            raise HTTPException(status_code=404, detail="Slot crop not found")
+            raise NotFoundError(message="仓位裁剪图不存在")
         
         crop_abs_path = job_dir / slot_crop_path
         if not crop_abs_path.exists():
-            raise HTTPException(status_code=404, detail="Slot crop image not found")
+            raise NotFoundError(message="仓位裁剪图片不存在")
         
         from ..services.pipeline_service import _get_component_api_service
         
@@ -745,7 +734,7 @@ async def detect_single_slot(request: Request, job_id: str):
         component_mapping = load_component_mapping(mapping_path)
         
         slot_id = f"roi_{roi_index}_slot_{slot_index:03d}"
-        print(f"[detect_single_slot] 开始检测 {slot_id}, provider={api_provider}", flush=True)
+        logger.info(f"detect_single_slot 开始检测 {slot_id}, provider={api_provider}")
 
         if api_provider == "doubao":
             # 与 pipeline 一致：use_keys_only=True 只发送映射表关键字，避免 prompt 过大
@@ -753,7 +742,7 @@ async def detect_single_slot(request: Request, job_id: str):
                 crop_abs_path, component_mapping=component_mapping, use_keys_only=True
             )
             if "error" in result:
-                print(f"[detect_single_slot] 检测失败: {result['error']}", flush=True)
+                logger.error(f"detect_single_slot 检测失败: {result['error']}")
                 return {"error": result["error"], "components": []}
 
             # 使用 fill_mapping_details 填充 line1-line4（含模糊匹配）
@@ -908,25 +897,23 @@ async def detect_single_slot(request: Request, job_id: str):
                 "specification": specification,
             })
 
-        print(f"[detect_single_slot] 检测完成 {slot_id}, 共 {len(processed_components)} 个元件", flush=True)
+        logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
         
-        return {
+        return ok(data={
             "status": "ok",
             "roi_index": roi_index,
             "slot_index": slot_index,
             "components": processed_components,
-        }
+        })
     
-    except HTTPException:
+    except (NotFoundError, BadRequestError, DatabaseError):
         raise
     except Exception as exc:
-        print(f"[API Error] detect_single_slot failed: {exc}", flush=True)
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=str(exc))
+        logger.error(f"API Error detect_single_slot failed: {exc}", exc_info=True)
+        raise DatabaseError(message=str(exc))
 
 
-@router.post("/{job_id}/component-review")
+@router.post("/{job_id}/component-review", summary="保存元件审核结果", response_description="返回保存后的状态和路径", responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}})
 async def save_component_review(request: Request, job_id: str):
     """Save component review data (user-edited component information)."""
     import json
@@ -941,7 +928,7 @@ async def save_component_review(request: Request, job_id: str):
             cur.execute("SELECT job_id, employee_id, component_summary_path, slot_summary_path, created_at, page_count FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
             row = cur.fetchone()
             if not row:
-                raise HTTPException(status_code=404, detail="Job not found")
+                raise NotFoundError(message="任务不存在")
             
             employee_id = row["employee_id"]
             component_path = row["component_summary_path"]
@@ -1050,11 +1037,11 @@ async def save_component_review(request: Request, job_id: str):
             """, (str(corrected_path), datetime.now().isoformat(), job_id))
             conn.commit()
         
-        return {
+        return ok(data={
             "status": "ok",
             "job_id": job_id,
             "corrected_path": str(corrected_path),
-        }
+        })
     except Exception as db_exc:
-        print(f"[API] Database error: {db_exc}", flush=True)
-        raise HTTPException(status_code=500, detail=f"Database error: {db_exc}")
+        logger.error(f"API Database error: {db_exc}")
+        raise DatabaseError(message=f"数据库错误: {db_exc}")

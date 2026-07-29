@@ -41,7 +41,8 @@ ENV/
 config/config.yaml
 
 # Models
-models/
+/models/
+!backend/app/models/
 
 # VS Code
 .vscode/
@@ -72,3 +73,9 @@ restart_services.ps1
 
 # Docker
 docker-compose.override.yml
+
+# Trae internal specs
+.trae/
+
+# Reference docs
+README _ref.md

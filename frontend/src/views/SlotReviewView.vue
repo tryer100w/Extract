@@ -497,7 +497,7 @@ const loadJob = async () => {
       job.value = cachedJob
     } else {
       const response = await jobApi.get(jobId)
-      job.value = response.data
+      job.value = response.data.data
       setJob(job.value)
     }
   } catch (error) {

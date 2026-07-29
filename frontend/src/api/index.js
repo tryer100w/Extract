@@ -1,19 +1,81 @@
 import axios from 'axios'
+import { ElMessage } from 'element-plus'
 
 const api = axios.create({
   baseURL: '/api',
   timeout: 60000
 })
 
+// 响应拦截器：统一处理错误码
+api.interceptors.response.use(
+  (response) => {
+    // blob 响应（如图片）直接返回
+    if (response.config.responseType === 'blob') {
+      return response
+    }
+    return response
+  },
+  (error) => {
+    if (axios.isCancel(error)) {
+      // 请求被取消，静默处理
+      return Promise.reject(error)
+    }
+
+    const status = error.response?.status
+    const data = error.response?.data
+
+    switch (status) {
+      case 400:
+        ElMessage.error(data?.message || '请求参数错误')
+        break
+      case 401:
+        ElMessage.error('未授权访问')
+        break
+      case 403:
+        ElMessage.error('无操作权限')
+        break
+      case 404:
+        ElMessage.error(data?.message || '资源不存在')
+        break
+      case 500:
+        ElMessage.error(data?.message || '服务器内部错误')
+        break
+      default:
+        ElMessage.error(data?.message || `请求失败 (${status || '网络异常'})`)
+    }
+    return Promise.reject(error)
+  }
+)
+
+// 进行中的 GET 请求缓存（防止重复请求）
+const inflightRequests = new Map()
+
+/**
+ * 带防重复的 GET 请求。
+ * 如果同一 URL 的请求正在进行中，则复用已有请求。
+ */
+function dedupedGet(url, config = {}) {
+  const cacheKey = `${url}${JSON.stringify(config.params || {})}`
+  if (inflightRequests.has(cacheKey)) {
+    return inflightRequests.get(cacheKey)
+  }
+  const promise = api.get(url, config).finally(() => {
+    inflightRequests.delete(cacheKey)
+  })
+  inflightRequests.set(cacheKey, promise)
+  return promise
+}
+
 // 任务管理
 export const jobApi = {
   create: (formData) => api.post('/jobs', formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 120000 // 大文件上传超时
   }),
 
-  list: (params) => api.get('/jobs', { params }),
+  list: (params) => dedupedGet('/jobs', { params }),
 
-  get: (jobId) => api.get(`/jobs/${jobId}`),
+  get: (jobId) => dedupedGet(`/jobs/${jobId}`),
 
   process: (jobId) => api.post(`/jobs/${jobId}/process`)
 }
@@ -27,38 +89,37 @@ export const pdfApi = {
 // ROI管理
 export const roiApi = {
   list: (jobId, pageIndex) =>
-    api.get(`/jobs/${jobId}/pages/${pageIndex}/rois`),
+    dedupedGet(`/jobs/${jobId}/pages/${pageIndex}/rois`),
 
-  save: (jobId, pageIndex, rois) => 
+  save: (jobId, pageIndex, rois) =>
     api.post(`/jobs/${jobId}/pages/${pageIndex}/rois`, { rois })
 }
 
 // 审核管理
 export const reviewApi = {
-  getSlotReview: (jobId) => api.get(`/jobs/${jobId}/slot-review`),
-  
-  saveSlotReview: (jobId, rois, decision = 'corrected') => 
+  getSlotReview: (jobId) => dedupedGet(`/jobs/${jobId}/slot-review`),
+
+  saveSlotReview: (jobId, rois, decision = 'corrected') =>
     api.post(`/jobs/${jobId}/slot-review`, { rois, decision }),
-  
-  getResult: (jobId) => api.get(`/jobs/${jobId}/result`),
-  
-  getComponentReview: (jobId) => api.get(`/jobs/${jobId}/component-review`),
-  
+
+  getResult: (jobId) => dedupedGet(`/jobs/${jobId}/result`),
+
+  getComponentReview: (jobId) => dedupedGet(`/jobs/${jobId}/component-review`),
+
   saveComponentReview: (jobId, data) => api.post(`/jobs/${jobId}/component-review`, data),
-  
-  getSlotResult: (jobId) => api.get(`/jobs/${jobId}/slot-result`),
-  
-  getComponentResult: (jobId) => api.get(`/jobs/${jobId}/component-result`),
-  
+
+  getSlotResult: (jobId) => dedupedGet(`/jobs/${jobId}/slot-result`),
+
+  getComponentResult: (jobId) => dedupedGet(`/jobs/${jobId}/component-result`),
+
   detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
     timeout: 300000
   })
 }
 
-// Pipeline
+// Pipeline（run 和 extractSlots 指向同一接口，保留一个即可）
 export const pipelineApi = {
-  run: (jobId) => api.post(`/jobs/${jobId}/process`),
-  extractSlots: (jobId) => api.post(`/jobs/${jobId}/process`)
+  run: (jobId) => api.post(`/jobs/${jobId}/process`)
 }
 
 // 下载
@@ -69,7 +130,7 @@ export const downloadApi = {
 
 // 元件映射表管理
 export const componentMappingApi = {
-  list: (params) => api.get('/component-mapping', { params }),
+  list: (params) => dedupedGet('/component-mapping', { params }),
   create: (data) => api.post('/component-mapping', data),
   update: (id, data) => api.put(`/component-mapping/${id}`, data),
   delete: (id) => api.delete(`/component-mapping/${id}`)

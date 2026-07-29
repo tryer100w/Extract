@@ -12,6 +12,10 @@ import ssl
 import httpx
 from openai import OpenAI
 
+from app.core.logger import get_logger
+
+logger = get_logger(__name__)
+
 
 class DoubaoAPIError(Exception):
     """豆包 API 调用失败时抛出."""
@@ -209,7 +213,7 @@ class DoubaoAPIService:
                 parsed_result = self._extract_json_from_response(content)
                 if parsed_result:
                     if attempt > 0:
-                        print(f"[Doubao] Retry succeeded on attempt {attempt + 1}", flush=True)
+                        logger.info(f"Doubao Retry succeeded on attempt {attempt + 1}")
                     return parsed_result
 
                 return {
@@ -221,7 +225,7 @@ class DoubaoAPIService:
             except Exception as exc:
                 last_error = exc
                 if attempt < max_retries - 1:
-                    print(f"[Doubao] API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...", flush=True)
+                    logger.warning(f"Doubao API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...")
                     time.sleep(retry_delay)
                     retry_delay *= 2
                 continue
@@ -267,7 +271,7 @@ class DoubaoAPIService:
             for future in as_completed(futures):
                 index, result = future.result()
                 results[index] = result
-                print(f"[Doubao] Parallel completed {index + 1}/{len(image_paths)}", flush=True)
+                logger.info(f"Doubao Parallel completed {index + 1}/{len(image_paths)}")
 
         return results
 
@@ -297,8 +301,8 @@ class DoubaoAPIService:
             batch_images = image_paths[batch_start:batch_end]
             batch_ids = slot_ids[batch_start:batch_end]
             
-            print(f"[Doubao] Processing batch {batch_start // max_images_per_request + 1}: "
-                  f"{len(batch_images)} slots ({', '.join(batch_ids)})", flush=True)
+            logger.info(f"Doubao Processing batch {batch_start // max_images_per_request + 1}: "
+                  f"{len(batch_images)} slots ({', '.join(batch_ids)})")
 
             try:
                 image_contents = []
@@ -416,29 +420,29 @@ class DoubaoAPIService:
                                             break
                             success = True
                             if attempt > 0:
-                                print(f"[Doubao] Multi-slot retry succeeded on attempt {attempt + 1}", flush=True)
+                                logger.info(f"Doubao Multi-slot retry succeeded on attempt {attempt + 1}")
                             break
                         elif attempt < max_retries - 1:
-                            print(f"[Doubao] Multi-slot batch parse failed, retrying... ({attempt + 1}/{max_retries})", flush=True)
+                            logger.warning(f"Doubao Multi-slot batch parse failed, retrying... ({attempt + 1}/{max_retries})")
                             time.sleep(retry_delay)
                             retry_delay *= 2
 
                     except Exception as exc:
                         if attempt < max_retries - 1:
-                            print(f"[Doubao] Multi-slot API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...", flush=True)
+                            logger.warning(f"Doubao Multi-slot API request failed on attempt {attempt + 1}/{max_retries}: {exc}, retrying in {retry_delay}s...")
                             time.sleep(retry_delay)
                             retry_delay *= 2
                         continue
 
                 if not success:
-                    print(f"[Doubao] Multi-slot batch failed, falling back to single slot processing", flush=True)
+                    logger.warning(f"Doubao Multi-slot batch failed, falling back to single slot processing")
                     for slot_id, img_path in zip(batch_ids, batch_images):
                         if slot_id not in results:
                             result = self.extract_components_from_image(img_path, component_mapping, use_keys_only=True)
                             results[slot_id] = {"slot_id": slot_id, **result}
 
             except Exception as exc:
-                print(f"[Doubao] Multi-slot batch error: {exc}, falling back to single slot processing", flush=True)
+                logger.error(f"Doubao Multi-slot batch error: {exc}, falling back to single slot processing")
                 for slot_id, img_path in zip(batch_ids, batch_images):
                     if slot_id not in results:
                         result = self.extract_components_from_image(img_path, component_mapping, use_keys_only=True)
@@ -479,7 +483,7 @@ class DoubaoAPIService:
                 ]
                 if not any(raw_texts):
                     comp["review_reason"] = "非元件标识"
-                    print(f"[fill_mapping_details] 过滤非元件（无文字标识）: spec='{comp.get('specification', '')}', line_name='{comp.get('line_name', '')}'", flush=True)
+                    logger.info(f"fill_mapping_details 过滤非元件（无文字标识）: spec='{comp.get('specification', '')}', line_name='{comp.get('line_name', '')}'")
                     # 仍然保留，作为已分类的"非元件标识"，便于前端过滤或展示
                     filtered_components.append(comp)
                     continue
@@ -501,7 +505,7 @@ class DoubaoAPIService:
                     if fuzzy_key:
                         mapping_entry = component_mapping[fuzzy_key]
                         matched_key = fuzzy_key
-                        print(f"[fill_mapping_details] 类型模糊匹配: '{comp.get('specification', '')}' -> '{fuzzy_key}'", flush=True)
+                        logger.info(f"fill_mapping_details 类型模糊匹配: '{comp.get('specification', '')}' -> '{fuzzy_key}'")
 
                 if mapping_entry:
                     self._apply_mapping_entry(comp, mapping_entry, matched_key)

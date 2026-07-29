@@ -7,9 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import psycopg2
-from psycopg2.extras import RealDictCursor
-
+from app.core.db import DatabaseManager, PgConnectionWrapper
 
 DB_SCHEMA = """
 CREATE TABLE IF NOT EXISTS cabinet_extra.jobs (
@@ -77,56 +75,6 @@ PIPELINE_SCHEMA_VERSION = "ui_extract_roi_pipeline_v1"
 LEGACY_API_SCHEMA_VERSION = "api_freeze_v1"
 
 
-class PgConnectionWrapper:
-    """Wraps psycopg2 connection to provide sqlite3-like API."""
-
-    def __init__(self, conn: Any) -> None:
-        self._conn = conn
-
-    def __enter__(self) -> "PgConnectionWrapper":
-        return self
-
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if exc_type is None:
-            self._conn.commit()
-        else:
-            self._conn.rollback()
-        self._conn.close()
-
-    def _prepare_query(self, query: str) -> str:
-        """Replace SQLite ? placeholders with PostgreSQL %s."""
-        return query.replace("?", "%s")
-
-    def execute(self, query: str, params: Any = None) -> Any:
-        """Execute a query and return cursor."""
-        query = self._prepare_query(query)
-        cur = self._conn.cursor(cursor_factory=RealDictCursor)
-        if params is not None:
-            cur.execute(query, params)
-        else:
-            cur.execute(query)
-        return cur
-
-    def executemany(self, query: str, params_list: list[Any]) -> Any:
-        """Execute a query multiple times."""
-        query = self._prepare_query(query)
-        cur = self._conn.cursor(cursor_factory=RealDictCursor)
-        cur.executemany(query, params_list)
-        return cur
-
-    def cursor(self) -> Any:
-        """Return a cursor with RealDictCursor factory."""
-        return self._conn.cursor(cursor_factory=RealDictCursor)
-
-    def commit(self) -> None:
-        """Commit the transaction."""
-        self._conn.commit()
-
-    def rollback(self) -> None:
-        """Rollback the transaction."""
-        self._conn.rollback()
-
-
 @dataclass
 class AppContext:
     """Application runtime context."""
@@ -140,6 +88,15 @@ class AppContext:
     pipeline_mode: str
     poll_interval_ms: int
 
+    _db_manager: DatabaseManager = None
+
+    @property
+    def db(self) -> DatabaseManager:
+        """获取数据库管理器实例。"""
+        if self._db_manager is None:
+            self._db_manager = DatabaseManager(self.db_config)
+        return self._db_manager
+
     @property
     def dirs(self) -> dict[str, str]:
         return self.config["storage"]["dirs"]
@@ -150,17 +107,8 @@ class AppContext:
         ensure_dir(self.storage_root)
 
     def connect(self) -> PgConnectionWrapper:
-        """Create database connection."""
-        conn = psycopg2.connect(
-            host=self.db_config["host"],
-            port=self.db_config["port"],
-            dbname=self.db_config["dbname"],
-            user=self.db_config["user"],
-            password=self.db_config["password"],
-            sslmode=self.db_config.get("sslmode", "prefer"),
-            connect_timeout=self.db_config.get("connect_timeout", 10),
-        )
-        return PgConnectionWrapper(conn)
+        """通过集中管理器创建数据库连接。"""
+        return self.db.connect()
 
     def init_db(self) -> None:
         """Initialize database schema."""

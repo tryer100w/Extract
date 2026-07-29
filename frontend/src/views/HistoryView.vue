@@ -108,7 +108,7 @@ const loadJobs = async () => {
     if (filters.status) params.status = filters.status
     
     const response = await jobApi.list(params)
-    jobs.value = Array.isArray(response.data) ? response.data : (response.data.jobs || [])
+    jobs.value = Array.isArray(response.data.data) ? response.data.data : (response.data.data?.jobs || [])
   } catch (error) {
     console.error('加载失败', error)
   } finally {

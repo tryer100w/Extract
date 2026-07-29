@@ -372,12 +372,12 @@ const detectSlot = async (roiIndex, slotIndex) => {
       slot_index: slotIndex,
     })
     
-    if (response.data.error) {
-      ElMessage.error(`检测失败：${response.data.error}`)
+    if (response.data.data?.error) {
+      ElMessage.error(`检测失败：${response.data.data.error}`)
       return
     }
     
-    const components = response.data.components || []
+    const components = response.data.data?.components || []
     if (components.length === 0) {
       ElMessage.info('未检测到元件')
       return
@@ -423,7 +423,7 @@ const loadJob = async () => {
       job.value = cachedJob
     } else {
       const response = await jobApi.get(jobId)
-      job.value = response.data
+      job.value = response.data.data
       setJob(job.value)
     }
   } catch (error) {
@@ -444,8 +444,8 @@ const loadComponentData = async (forceRefresh = false) => {
 
   try {
     const response = await reviewApi.getComponentReview(jobId)
-    componentData.value = response.data
-    setComponentData(jobId, JSON.parse(JSON.stringify(response.data)))
+    componentData.value = response.data.data
+    setComponentData(jobId, JSON.parse(JSON.stringify(response.data.data)))
   } catch (error) {
     console.error('加载元件数据失败', error)
   }
@@ -459,7 +459,7 @@ const loadMappingItems = async () => {
   searchTimeout = setTimeout(async () => {
     try {
       const response = await componentMappingApi.list({ keyword: mappingSearchKeyword.value })
-      mappingItems.value = response.data
+      mappingItems.value = response.data.data
     } catch (error) {
       console.error('加载元件映射表失败', error)
       ElMessage.error('加载元件映射表失败')

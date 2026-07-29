@@ -91,7 +91,7 @@ const handleUpload = async () => {
   try {
     const response = await jobApi.create(formData)
     ElMessage.success('上传成功！')
-    router.push(`/annotate/${response.data.job_id}`)
+    router.push(`/annotate/${response.data.data.job_id}`)
   } catch (error) {
     ElMessage.error('上传失败：' + (error.message || '未知错误'))
   } finally {
