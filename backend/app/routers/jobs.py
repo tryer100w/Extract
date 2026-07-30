@@ -1,9 +1,11 @@
 """任务路由."""
 import os
+import asyncio
 import json
 from pathlib import Path
 from datetime import datetime
 from typing import List, Optional
+from concurrent.futures import ThreadPoolExecutor
 from fastapi import APIRouter, UploadFile, File, Form, Request, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
@@ -420,70 +422,112 @@ async def get_component_review(request: Request, job_id: str):
                     slot_crop_map[f"{roi_id}_{slot_index}"] = slot_crop_path
         
         rois = []
-        for roi_entry in component_summary.get("roi_results", []):
-            roi_id = roi_entry["roi_id"]
-            roi_index = roi_entry.get("roi_index", 1)
-            roi_png_path = roi_entry.get("roi_png_path", "")
-            
-            image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
-            
-            slots = []
-            for slot_result in roi_entry.get("slot_results", []):
-                slot_id = slot_result["slot_id"]
-                slot_index = slot_result["slot_index"]
+        component_roi_results = component_summary.get("roi_results", [])
+        
+        if component_roi_results:
+            # 元件检测已执行，从 component_summary 构建数据
+            for roi_entry in component_roi_results:
+                roi_id = roi_entry["roi_id"]
+                roi_index = roi_entry.get("roi_index", 1)
+                roi_png_path = roi_entry.get("roi_png_path", "")
                 
-                slot_key = f"{roi_id}_{slot_index}"
-                slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
-                slot_crop_path = slot_crop_map.get(slot_key, "")
+                image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
                 
-                x0, y0 = slot_bbox[0], slot_bbox[1]
-                
-                ocr_text = ""
-                ocr_confidence = 0.0
-                
-                components = []
-                for det in slot_result.get("detections", []):
-                    det_bbox = det.get("bbox_px", [0, 0, 0, 0])
-                    global_bbox = [
-                        det_bbox[0] + x0,
-                        det_bbox[1] + y0,
-                        det_bbox[2] + x0,
-                        det_bbox[3] + y0,
-                    ]
-                    components.append({
-                        "score": det.get("score", 0),
-                        "bbox_px": global_bbox,
+                slots = []
+                for slot_result in roi_entry.get("slot_results", []):
+                    slot_id = slot_result["slot_id"]
+                    slot_index = slot_result["slot_index"]
+                    
+                    slot_key = f"{roi_id}_{slot_index}"
+                    if slot_key not in slot_bbox_map:
+                        continue
+                    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
+                    slot_crop_path = slot_crop_map.get(slot_key, "")
+                    
+                    x0, y0 = slot_bbox[0], slot_bbox[1]
+                    
+                    ocr_text = ""
+                    ocr_confidence = 0.0
+                    
+                    components = []
+                    for det in slot_result.get("detections", []):
+                        det_bbox = det.get("bbox_px", [0, 0, 0, 0])
+                        global_bbox = [
+                            det_bbox[0] + x0,
+                            det_bbox[1] + y0,
+                            det_bbox[2] + x0,
+                            det_bbox[3] + y0,
+                        ]
+                        components.append({
+                            "score": det.get("score", 0),
+                            "bbox_px": global_bbox,
+                            "ocr_text": ocr_text,
+                            "line1": det.get("line1", ""),
+                            "line2": det.get("line2", ""),
+                            "line3": det.get("line3", ""),
+                            "line4": det.get("line4", ""),
+                            "top_left_corner": det.get("top_left_corner", ""),
+                            "top_right_corner": det.get("top_right_corner", ""),
+                            "review_reason": det.get("review_reason", ""),
+                            "id_text": det.get("id_text", ""),
+                            "line_name": det.get("line_name", ""),
+                            "specification": det.get("specification", ""),
+                        })
+                    
+                    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
+                    
+                    slots.append({
+                        "slot_id": slot_id,
+                        "slot_index": slot_index,
+                        "bbox_px": slot_bbox,
+                        "components": components,
                         "ocr_text": ocr_text,
-                        "line1": det.get("line1", ""),
-                        "line2": det.get("line2", ""),
-                        "line3": det.get("line3", ""),
-                        "line4": det.get("line4", ""),
-                        "top_left_corner": det.get("top_left_corner", ""),
-                        "top_right_corner": det.get("top_right_corner", ""),
-                        "review_reason": det.get("review_reason", ""),
-                        "id_text": det.get("id_text", ""),
-                        "line_name": det.get("line_name", ""),
-                        "specification": det.get("specification", ""),
+                        "ocr_confidence": ocr_confidence,
+                        "slot_image_url": slot_image_url,
                     })
                 
-                slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
-                
-                slots.append({
-                    "slot_id": slot_id,
-                    "slot_index": slot_index,
-                    "bbox_px": slot_bbox,
-                    "components": components,
-                    "ocr_text": ocr_text,
-                    "ocr_confidence": ocr_confidence,
-                    "slot_image_url": slot_image_url,
+                rois.append({
+                    "roi_id": roi_id,
+                    "roi_index": roi_index,
+                    "image_url": image_url,
+                    "slots": slots,
                 })
-            
-            rois.append({
-                "roi_id": roi_id,
-                "roi_index": roi_index,
-                "image_url": image_url,
-                "slots": slots,
-            })
+        else:
+            # 元件检测未执行，从 slot_summary 构建基本结构
+            for roi_entry in slot_summary.get("roi_results", []):
+                roi_id = str(roi_entry.get("roi_id", ""))
+                roi_index = roi_entry.get("roi_index", 1)
+                roi_png_path = roi_entry.get("roi_png_path", "")
+                
+                image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
+                
+                slots = []
+                for record in roi_entry.get("records", []):
+                    slot_index = record.get("slot_index", 0)
+                    slot_id = record.get("slot_id", f"{roi_id}_slot_{slot_index:03d}")
+                    
+                    slot_key = f"{roi_id}_{slot_index}"
+                    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
+                    slot_crop_path = slot_crop_map.get(slot_key, "")
+                    
+                    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
+                    
+                    slots.append({
+                        "slot_id": slot_id,
+                        "slot_index": slot_index,
+                        "bbox_px": slot_bbox,
+                        "components": [],
+                        "ocr_text": "",
+                        "ocr_confidence": 0.0,
+                        "slot_image_url": slot_image_url,
+                    })
+                
+                rois.append({
+                    "roi_id": roi_id,
+                    "roi_index": roi_index,
+                    "image_url": image_url,
+                    "slots": slots,
+                })
         
         return ok(data={"rois": rois})
     except Exception as exc:
@@ -726,7 +770,7 @@ async def detect_single_slot(request: Request, job_id: str):
         except Exception as exc:
             return {"error": f"API service initialization failed: {exc}", "components": []}
         
-        from ..services.minimax_api_service import load_component_mapping
+        from ..services.component_mapping_loader import load_component_mapping
         
         mapping_path = Path(os.getenv("COMPONENT_MAPPING_PATH", "./config/元件映射表.md"))
         if not mapping_path.is_absolute():
@@ -801,13 +845,20 @@ async def detect_single_slot(request: Request, job_id: str):
                             result = result.replace(old.upper(), new.upper())
                         return result
 
+                    import re
+                    def _extract_english(s: str) -> str:
+                        """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
+                        return ''.join(re.findall(r'[A-Z]+', s.upper()))
+
                     def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
-                        """检查是否存在至少min_len个连续相同的字符."""
-                        if len(s1) < min_len or len(s2) < min_len:
+                        """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
+                        eng1 = _extract_english(s1)
+                        eng2 = _extract_english(s2)
+                        if len(eng1) < min_len or len(eng2) < min_len:
                             return False
-                        for i in range(len(s1) - min_len + 1):
-                            substring = s1[i:i + min_len]
-                            if substring in s2:
+                        for i in range(len(eng1) - min_len + 1):
+                            substring = eng1[i:i + min_len]
+                            if substring in eng2:
                                 return True
                         return False
 
@@ -910,6 +961,182 @@ async def detect_single_slot(request: Request, job_id: str):
         raise
     except Exception as exc:
         logger.error(f"API Error detect_single_slot failed: {exc}", exc_info=True)
+        raise DatabaseError(message=str(exc))
+
+
+@router.post("/{job_id}/detect-slots", summary="批量检测多个仓位元件", response_description="返回所有仓位的元件检测结果", responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}})
+async def detect_multiple_slots(request: Request, job_id: str):
+    """批量检测多个仓位的元件，使用线程池并行执行。"""
+    payload = await request.json()
+    slots_to_detect = payload.get("slots", [])  # [{"roi_index": 1, "slot_index": 1}, ...]
+    batch_size = payload.get("batch_size", 4)
+    
+    if not slots_to_detect:
+        return ok(data={"results": []})
+    
+    try:
+        ctx = request.app.state.ctx
+        storage_root = _get_storage_root(request)
+        
+        employee_id = None
+        date_str = None
+        
+        try:
+            with ctx.connect() as conn:
+                cur = conn.cursor()
+                cur.execute("SELECT employee_id, created_at FROM cabinet_extra.jobs WHERE job_id = %s", (job_id,))
+                row = cur.fetchone()
+                if row:
+                    employee_id = row["employee_id"]
+                    created_at = row["created_at"]
+                    if isinstance(created_at, str):
+                        date_str = created_at.split("T")[0]
+                    else:
+                        date_str = created_at.strftime("%Y-%m-%d")
+        except Exception as db_exc:
+            logger.warning(f"API Database query failed, trying filesystem fallback: {db_exc}")
+        
+        if not employee_id or not date_str:
+            parts = job_id.split('_')
+            if len(parts) >= 2:
+                date_part = parts[1]
+                formatted_date = f"{date_part[:4]}-{date_part[4:6]}-{date_part[6:]}"
+                job_dirs = list(storage_root.glob(f"*/{formatted_date}/{job_id}"))
+                if not job_dirs:
+                    job_dirs = list(storage_root.glob(f"*/{date_part}/{job_id}"))
+                if not job_dirs:
+                    job_dirs = list(storage_root.glob(f"*/*/{job_id}"))
+                if job_dirs:
+                    job_dir = job_dirs[0]
+                    dir_parts = job_dir.parts
+                    employee_id = dir_parts[-3]
+                    date_str = dir_parts[-2]
+                else:
+                    raise NotFoundError(message="任务不存在")
+            else:
+                raise NotFoundError(message="任务不存在")
+        
+        job_dir = storage_root / employee_id / date_str / job_id
+        
+        slot_summary_path = job_dir / "slot_yolo" / "slot_summary.json"
+        if not slot_summary_path.exists():
+            slot_summary_path = job_dir / "slot_yolo" / "corrected_slot_summary.json"
+            if not slot_summary_path.exists():
+                raise NotFoundError(message="仓位摘要不存在")
+        
+        with open(slot_summary_path, "r", encoding="utf-8") as f:
+            slot_summary = json.load(f)
+        
+        # 构建仓位查找映射
+        slot_crop_map = {}
+        for roi_entry in slot_summary.get("roi_results", []):
+            roi_idx = roi_entry.get("roi_index", 0)
+            for record in roi_entry.get("records", []):
+                slot_idx = record.get("slot_index", 0)
+                crop_path = record.get("slot_crop_path", "")
+                if crop_path:
+                    slot_crop_map[f"{roi_idx}_{slot_idx}"] = crop_path
+        
+        from ..services.pipeline_service import _get_component_api_service
+        
+        api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
+        api_service = _get_component_api_service(ctx.config, api_provider)
+        
+        from ..services.component_mapping_loader import load_component_mapping
+        
+        mapping_path = Path(os.getenv("COMPONENT_MAPPING_PATH", "./config/元件映射表.md"))
+        if not mapping_path.is_absolute():
+            mapping_path = ctx.base_dir / mapping_path
+        component_mapping = load_component_mapping(mapping_path)
+        
+        # 同步检测函数（将在线程池中执行）
+        def detect_one_sync(slot_info):
+            roi_idx = slot_info["roi_index"]
+            slot_idx = slot_info["slot_index"]
+            slot_key = f"{roi_idx}_{slot_idx}"
+            
+            crop_rel_path = slot_crop_map.get(slot_key, "")
+            if not crop_rel_path:
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "error": "仓位裁剪图不存在",
+                    "components": [],
+                }
+            
+            crop_abs_path = job_dir / crop_rel_path
+            if not crop_abs_path.exists():
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "error": "仓位裁剪图片不存在",
+                    "components": [],
+                }
+            
+            slot_id = f"roi_{roi_idx}_slot_{slot_idx:03d}"
+            logger.info(f"detect_multiple_slots 检测 {slot_id}, provider={api_provider}")
+            
+            try:
+                if api_provider == "doubao":
+                    result = api_service.extract_components_from_image(
+                        crop_abs_path, component_mapping=component_mapping, use_keys_only=True
+                    )
+                    if "error" in result:
+                        return {
+                            "roi_index": roi_idx,
+                            "slot_index": slot_idx,
+                            "error": result["error"],
+                            "components": [],
+                        }
+                    
+                    slot_result = {"slot_id": slot_id, **result}
+                    filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+                    slot_result = filled.get(slot_id, slot_result)
+                    components = slot_result.get("components", [])
+                else:
+                    result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
+                    if "error" in result:
+                        return {
+                            "roi_index": roi_idx,
+                            "slot_index": slot_idx,
+                            "error": result["error"],
+                            "components": [],
+                        }
+                    components = result.get("components", [])
+                
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "slot_id": slot_id,
+                    "components": components,
+                }
+            except Exception as e:
+                logger.error(f"detect_multiple_slots 检测 {slot_id} 异常: {e}")
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "error": str(e),
+                    "components": [],
+                }
+        
+        total_slots = len(slots_to_detect)
+        logger.info(f"detect_multiple_slots 开始并行检测: 共 {total_slots} 个仓位")
+        
+        # 使用线程池并行执行所有检测任务
+        loop = asyncio.get_event_loop()
+        with ThreadPoolExecutor(max_workers=min(batch_size, total_slots)) as executor:
+            futures = [loop.run_in_executor(executor, detect_one_sync, s) for s in slots_to_detect]
+            all_results = await asyncio.gather(*futures)
+        
+        success_count = sum(1 for r in all_results if not r.get('error'))
+        logger.info(f"detect_multiple_slots 并行检测完成: 共 {total_slots} 个仓位，成功 {success_count}/{total_slots}")
+        
+        return ok(data={"results": all_results})
+    
+    except (NotFoundError, BadRequestError, DatabaseError):
+        raise
+    except Exception as exc:
+        logger.error(f"API Error detect_multiple_slots failed: {exc}", exc_info=True)
         raise DatabaseError(message=str(exc))
 
 
@@ -1032,9 +1259,9 @@ async def save_component_review(request: Request, job_id: str):
             cur = conn.cursor()
             cur.execute("""
                 UPDATE cabinet_extra.jobs 
-                SET component_summary_path = %s, updated_at = %s
+                SET status = %s, component_summary_path = %s, updated_at = %s
                 WHERE job_id = %s
-            """, (str(corrected_path), datetime.now().isoformat(), job_id))
+            """, ("completed", str(corrected_path), datetime.now().isoformat(), job_id))
             conn.commit()
         
         return ok(data={

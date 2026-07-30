@@ -508,32 +508,20 @@ class DoubaoAPIService:
                         logger.info(f"fill_mapping_details 类型模糊匹配: '{comp.get('specification', '')}' -> '{fuzzy_key}'")
 
                 if mapping_entry:
+                    # 记录映射条目详情用于调试
+                    logger.info(f"fill_mapping_details 匹配成功: matched_key='{matched_key}', "
+                               f"mapping line1='{mapping_entry.get('line1', '')}', "
+                               f"line2='{mapping_entry.get('line2', '')}', "
+                               f"line3='{mapping_entry.get('line3', '')}', "
+                               f"line4='{mapping_entry.get('line4', '')}'")
+                    
                     self._apply_mapping_entry(comp, mapping_entry, matched_key)
-
-                    specification = comp.get("specification", "")
-                    current_match = re.search(r'(\d+A)', specification)
-                    if current_match:
-                        actual_current = current_match.group(1)
-                        for line_key in ["line1", "line2", "line3", "line4"]:
-                            line_value = comp.get(line_key, "")
-                            if re.search(r'\d+A', line_value):
-                                comp[line_key] = re.sub(r'\d+A', actual_current, line_value)
-
-                    voltage_match = re.search(r'(\d+V)', specification)
-                    if voltage_match:
-                        actual_voltage = voltage_match.group(1)
-                        for line_key in ["line1", "line2", "line3", "line4"]:
-                            line_value = comp.get(line_key, "")
-                            if re.search(r'\d+V', line_value):
-                                comp[line_key] = re.sub(r'\d+V', actual_voltage, line_value)
-
-                    # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
-                    # 在备注中同时显示原始识别到的文字信息（如 L.T 等）
-                    original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""
-                    if original_text:
-                        comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{original_text}，匹配：{matched_key}）"
-                    else:
-                        comp["review_reason"] = f"已在元件映射表中找到匹配（匹配：{matched_key}）"
+                    
+                    # 验证填充结果
+                    logger.info(f"fill_mapping_details 填充结果: comp line1='{comp.get('line1', '')}', "
+                               f"line2='{comp.get('line2', '')}', "
+                               f"line3='{comp.get('line3', '')}', "
+                               f"line4='{comp.get('line4', '')}'")
                 else:
                     if not comp.get("review_reason"):
                         comp["review_reason"] = "未匹配到"
@@ -581,12 +569,19 @@ class DoubaoAPIService:
                     return True
             return False
 
+        import re
+        def _extract_english(s: str) -> str:
+            """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
+            return ''.join(re.findall(r'[A-Z]+', s.upper()))
+
         def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
-            """检查是否存在至少min_len个连续相同的字符."""
-            if len(s1) < min_len or len(s2) < min_len:
+            """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
+            eng1 = _extract_english(s1)
+            eng2 = _extract_english(s2)
+            if len(eng1) < min_len or len(eng2) < min_len:
                 return False
-            for i in range(len(s1) - min_len + 1):
-                if s1[i:i + min_len] in s2:
+            for i in range(len(eng1) - min_len + 1):
+                if eng1[i:i + min_len] in eng2:
                     return True
             return False
 
@@ -684,29 +679,33 @@ class DoubaoAPIService:
         map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
 
         spec = specification or comp.get("specification", "")
+        
+        # 电流数值替换：将映射表中的电流值替换为实际检测到的值
         current_match = re.search(r'(\d+A)', spec)
         if current_match:
             actual_current = current_match.group(1)
-            for line in [map_line1, map_line2, map_line3, map_line4]:
+            lines = [map_line1, map_line2, map_line3, map_line4]
+            for i, line in enumerate(lines):
                 if re.search(r'\d+A', line):
-                    map_line1 = re.sub(r'\d+A', actual_current, map_line1)
-                    map_line3 = re.sub(r'\d+A', actual_current, map_line3)
-                    break
+                    lines[i] = re.sub(r'\d+A', actual_current, line)
+            map_line1, map_line2, map_line3, map_line4 = lines
 
+        # 电压数值替换：将映射表中的电压值替换为实际检测到的值
         voltage_match = re.search(r'(\d+V)', spec)
         if voltage_match:
             actual_voltage = voltage_match.group(1)
-            for line in [map_line1, map_line2, map_line3, map_line4]:
+            lines = [map_line1, map_line2, map_line3, map_line4]
+            for i, line in enumerate(lines):
                 if re.search(r'\d+V', line):
-                    map_line1 = re.sub(r'\d+V', actual_voltage, map_line1)
-                    map_line3 = re.sub(r'\d+V', actual_voltage, map_line3)
-                    break
+                    lines[i] = re.sub(r'\d+V', actual_voltage, line)
+            map_line1, map_line2, map_line3, map_line4 = lines
 
         comp["line1"] = map_line1
         comp["line2"] = map_line2
         comp["line3"] = map_line3
         comp["line4"] = map_line4
         comp["top_right_corner"] = ""
+        
         # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
         # 在备注中同时显示原始识别到的文字信息（如 L.T 等）
         original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""

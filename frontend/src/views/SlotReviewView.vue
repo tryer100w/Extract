@@ -562,13 +562,17 @@ const goToAnnotate = () => {
 const confirmAndContinue = async () => {
   if (!canConfirm.value) return
   
+  const isFirstTime = job.value?.status === 'waiting_slot_review'
+  
   try {
     await reviewApi.saveSlotReview(jobId, slotData.value.rois)
-    await jobApi.process(jobId)
-    const updatedJob = { ...job.value, status: 'processing_component_yolo' }
-    setJob(updatedJob)
-    ElMessage.success('已确认仓位，开始元件检测')
-    router.push(`/component-review/${jobId}`)
+    if (isFirstTime) {
+      ElMessage.success('已确认仓位，正在自动检测元件...')
+      router.push({ path: `/component-review/${jobId}`, query: { autoDetect: 'true' } })
+    } else {
+      ElMessage.success('已确认仓位')
+      router.push(`/component-review/${jobId}`)
+    }
   } catch (error) {
     ElMessage.error('操作失败')
   }

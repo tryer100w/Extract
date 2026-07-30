@@ -5,6 +5,7 @@ import json
 import os
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -453,9 +454,17 @@ def _get_component_api_service(config: dict, api_provider: str):
         return create_doubao_service(config)
 
 
+def _detect_single_slot(api_service, crop_path: Path, component_mapping: dict, slot_id: str) -> dict:
+    """辅助函数：检测单个仓位的元件（用于并行处理）."""
+    result = api_service.extract_components_from_image(
+        crop_path, component_mapping=component_mapping, use_keys_only=True
+    )
+    return {"slot_id": slot_id, **result}
+
+
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
     """Run component detection pipeline using Doubao Seed 1.6 Vision (default), MiniMax M3, or Local GLM-4.6V-Flash."""
-    from .minimax_api_service import load_component_mapping
+    from .component_mapping_loader import load_component_mapping
 
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)
@@ -466,7 +475,8 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
     component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / ctx.config["pipeline"]["component_summary_filename"]
     
-    logger.info(f"MiniMax Starting component detection pipeline for job: {job_row['job_id']}")
+    api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
+    logger.info(f"[{api_provider.upper()}] Starting component detection pipeline for job: {job_row['job_id']}")
 
     component_mapping = {}
     try:
@@ -485,8 +495,6 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     except Exception as exc:
         logger.error(f"Mapping Failed to load component mapping: {exc}")
         runtime_notes.append(f"Failed to load component mapping: {exc}")
-
-    api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
 
     try:
         logger.info(f"[{api_provider.upper()}] Creating API service...")
@@ -542,22 +550,53 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     
     results = {}
     
+    # 从配置读取批大小，默认为4
+    batch_size = int(ctx.config.get("pipeline", {}).get("component_batch_size", 4))
+    
     if api_provider == "doubao":
         total = len(slot_tasks)
-        for task_idx, task in enumerate(slot_tasks):
-            slot_id = task["slot_id"]
-            crop_path = task["crop_abs_path"]
-            logger.info(f"Doubao 单个检测 {task_idx + 1}/{total}: {slot_id}")
+        total_batches = (total + batch_size - 1) // batch_size
+        
+        logger.info(f"Doubao 开始批量检测: 共 {total} 个仓位，分为 {total_batches} 批，每批 {batch_size} 个")
+        
+        # 分批处理
+        for batch_idx in range(total_batches):
+            start = batch_idx * batch_size
+            end = min(start + batch_size, total)
+            batch_tasks = slot_tasks[start:end]
             
-            result = api_service.extract_components_from_image(
-                crop_path, component_mapping=component_mapping, use_keys_only=True
-            )
+            logger.info(f"Doubao 批次 {batch_idx + 1}/{total_batches}: 处理第 {start + 1}-{end} 个仓位")
             
-            slot_result = {"slot_id": slot_id, **result}
-            filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
-            slot_result = filled.get(slot_id, slot_result)
+            # 使用线程池并行处理当前批次
+            with ThreadPoolExecutor(max_workers=batch_size) as executor:
+                future_to_slot = {}
+                for task in batch_tasks:
+                    slot_id = task["slot_id"]
+                    crop_path = task["crop_abs_path"]
+                    future = executor.submit(
+                        _detect_single_slot, api_service, crop_path, component_mapping, slot_id
+                    )
+                    future_to_slot[future] = slot_id
+                
+                # 收集当前批次的结果
+                for future in as_completed(future_to_slot):
+                    slot_id = future_to_slot[future]
+                    try:
+                        slot_result = future.result()
+                        # 填充映射详情
+                        filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+                        slot_result = filled.get(slot_id, slot_result)
+                        results[slot_id] = slot_result
+                    except Exception as exc:
+                        logger.error(f"Doubao 批次 {batch_idx + 1} 仓位 {slot_id} 检测异常: {exc}")
+                        results[slot_id] = {"slot_id": slot_id, "error": str(exc), "components": []}
             
-            results[slot_id] = slot_result
+            logger.info(f"Doubao 批次 {batch_idx + 1}/{total_batches} 完成")
+            # 批次间短暂延迟，避免API限流
+            if batch_idx < total_batches - 1:
+                time.sleep(1)
+        
+        logger.info(f"Doubao 批量检测完成: 共 {total} 个仓位")
     else:
         image_paths = [task["crop_abs_path"] for task in slot_tasks]
         slot_ids = [task["slot_id"] for task in slot_tasks]
@@ -644,12 +683,19 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                                     result = result.replace(old.upper(), new.upper())
                                 return result
                             
+                            import re
+                            def _extract_english(s: str) -> str:
+                                """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
+                                return ''.join(re.findall(r'[A-Z]+', s.upper()))
+
                             def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
-                                """检查是否存在至少min_len个连续相同的字符."""
-                                if len(s1) < min_len or len(s2) < min_len:
+                                """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
+                                eng1 = _extract_english(s1)
+                                eng2 = _extract_english(s2)
+                                if len(eng1) < min_len or len(eng2) < min_len:
                                     return False
-                                for i in range(len(s1) - min_len + 1):
-                                    if s1[i:i + min_len] in s2:
+                                for i in range(len(eng1) - min_len + 1):
+                                    if eng1[i:i + min_len] in eng2:
                                         return True
                                 return False
                             
@@ -794,7 +840,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "is_complete": False,
         }
         write_json(component_summary_path, partial_result)
-        logger.info(f"MiniMax Saved partial results for ROI {roi_result['roi_index']}")
+        logger.info(f"[{provider_name}] Saved partial results for ROI {roi_result['roi_index']}")
 
     total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
 
@@ -928,11 +974,11 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     corrected_path = component_yolo_dir / "corrected_component_summary.json"
     
     if corrected_path.exists():
-        logger.info(f"Excel Using corrected component summary: {corrected_path}")
+        logger.info("Excel Using corrected component summary: %s", corrected_path)
         try:
             component_summary = read_json(corrected_path)
         except Exception as exc:
-            logger.error(f"Excel Failed to read corrected component summary: {exc}")
+            logger.error("Excel Failed to read corrected component summary: %s", exc)
     
     """
     Excel field mapping based on user requirements:
@@ -963,6 +1009,10 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
                 top_left_corner = detection.get("top_left_corner", "").strip()
                 top_right_corner = detection.get("top_right_corner", "").strip()
                 review_reason = detection.get("review_reason", "").strip()
+
+                # 跳过未匹配到元件的项
+                if "未匹配到" in review_reason:
+                    continue
 
                 if not top_left_corner:
                     top_left_corner = detection.get("id_text", "").strip()

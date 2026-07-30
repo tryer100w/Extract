@@ -31,7 +31,7 @@
           />
         </el-form-item>
         <el-form-item label="状态">
-          <el-select v-model="filters.status" placeholder="全部" clearable>
+          <el-select v-model="filters.status" placeholder="全部" clearable style="width: 200px">
             <el-option label="已上传" value="uploaded" />
             <el-option label="标注中" value="annotating" />
             <el-option label="正在检测仓位" value="processing_slot_yolo" />
@@ -60,20 +60,19 @@
           </template>
         </el-table-column>
         <el-table-column prop="created_at" label="创建时间" width="180" />
-        <el-table-column label="操作" width="300" fixed="right">
+        <el-table-column label="操作" width="260" fixed="right">
           <template #default="{ row }">
-            <el-button type="primary" size="small" @click="goToAnnotate(row)">
-              {{ getActionText(row.status) }}
-            </el-button>
-            <el-button type="success" size="small" @click="goToResult(row)" :disabled="row.status !== 'completed'">
-              结果
-            </el-button>
-            <el-button type="info" size="small" @click="goToSlotReview(row)" :disabled="row.status !== 'completed'">
-              仓位审核
-            </el-button>
-            <el-button type="warning" size="small" @click="goToComponentReview(row)" :disabled="row.status !== 'completed'">
-              元件审核
-            </el-button>
+            <div class="action-buttons">
+              <el-button type="primary" size="small" @click="goToAnnotate(row)">
+                {{ getActionText(row.status) }}
+              </el-button>
+              <el-button type="info" size="small" @click="goToSlotReview(row)" :disabled="row.status !== 'completed'">
+                仓位审核
+              </el-button>
+              <el-button type="warning" size="small" @click="goToComponentReview(row)" :disabled="row.status !== 'completed'">
+                元件审核
+              </el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -164,10 +163,6 @@ const goToAnnotate = (job) => {
   }
 }
 
-const goToResult = (job) => {
-  router.push(`/result/${job.job_id}`)
-}
-
 const goToSlotReview = (job) => {
   router.push(`/slot-review/${job.job_id}`)
 }
@@ -194,5 +189,16 @@ onMounted(loadJobs)
 .card-header h2 {
   margin: 0;
   font-size: 18px;
+}
+
+.action-buttons {
+  display: flex;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.action-buttons .el-button {
+  margin: 0;
+  padding: 6px 10px;
 }
 </style>

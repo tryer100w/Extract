@@ -484,7 +484,7 @@ const runModelExtract = async () => {
 
   processing.value = true
   try {
-    await pipelineApi.extractSlots(jobId)
+    await pipelineApi.run(jobId)
     ElMessage.info('正在提取仓位，请稍候...')
     
     let attempts = 0

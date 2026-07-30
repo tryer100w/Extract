@@ -114,6 +114,10 @@ export const reviewApi = {
 
   detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
     timeout: 300000
+  }),
+  
+  detectSlots: (jobId, data) => api.post(`/jobs/${jobId}/detect-slots`, data, {
+    timeout: 600000  // 批量检测超时时间更长
   })
 }
 

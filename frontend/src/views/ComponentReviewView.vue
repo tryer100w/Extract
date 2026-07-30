@@ -28,9 +28,16 @@
       </el-result>
 
       <div v-for="(roi, roiIndex) in componentData.rois" :key="roi.roi_id" class="details-section">
-        <h3>ROI区域 {{ roi.roi_index }}</h3>
+        <div class="roi-header">
+          <h3>ROI区域 {{ roi.roi_index }}</h3>
+        </div>
         <div v-for="(slot, slotIndex) in roi.slots" :key="slot.slot_id" class="slot-detail">
           <div class="slot-header">
+            <el-checkbox 
+              v-model="selectedSlots[`${roi.roi_index}-${slot.slot_index}`]" 
+              class="slot-checkbox"
+              @change="onSlotSelectionChange">
+            </el-checkbox>
             <span class="slot-title">仓位 #{{ slot.slot_index }}</span>
             <div class="slot-actions">
               <span class="slot-count">{{ getSlotComponents(slot).length }} 个元件</span>
@@ -58,10 +65,12 @@
               <el-table-column prop="top_left_corner" label="仓号" width="80" />
               <el-table-column prop="top_right_corner" label="右上角" width="80" />
               <el-table-column prop="review_reason" label="审核备注" min-width="200" />
-              <el-table-column label="操作" width="120" fixed="right">
+              <el-table-column label="操作" width="150" fixed="right">
                 <template #default="scope">
-                  <el-button size="small" @click="editComponent(roiIndex, slotIndex, scope.$index)">编辑</el-button>
-                  <el-button size="small" type="danger" @click="deleteComponent(roiIndex, slotIndex, scope.$index)">删除</el-button>
+                  <div class="action-buttons">
+                    <el-button size="small" @click="editComponent(roiIndex, slotIndex, scope.$index)">编辑</el-button>
+                    <el-button size="small" type="danger" @click="deleteComponent(roiIndex, slotIndex, scope.$index)">删除</el-button>
+                  </div>
                 </template>
               </el-table-column>
             </el-table>
@@ -76,6 +85,25 @@
 
       <div class="actions">
         <el-button type="primary" @click="goBack">返回仓位审核</el-button>
+        <el-button 
+          type="primary" 
+          @click="batchDetectAll" 
+          :disabled="isBatchDetecting" 
+          :loading="isBatchDetecting">
+          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress}%` : `批量检测所有仓位` }}
+        </el-button>
+        <div class="selection-actions">
+          <el-checkbox v-model="isAllSelected" @change="toggleSelectAll">全选</el-checkbox>
+          <el-button @click="clearSelection">清空选择</el-button>
+          <span class="selected-count">已选 {{ selectedCount }} 个仓位</span>
+        </div>
+        <el-button 
+          type="warning" 
+          @click="batchDetectSelected" 
+          :disabled="isBatchDetecting || selectedCount === 0" 
+          :loading="isBatchDetecting">
+          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress}%` : `批量检测选中仓位 (${selectedCount})` }}
+        </el-button>
         <el-button type="success" @click="confirmAndExport" :disabled="isProcessing">确认并导出</el-button>
       </div>
     </el-card>
@@ -156,9 +184,52 @@ const componentData = ref({ rois: [] })
 const isProcessing = ref(true)
 let pollTimer = null
 
+// 批量检测每批的仓位数量
+const BATCH_SIZE = 8
 
+const autoDetectTriggered = ref(false)
 
 const detectingSlots = reactive({})
+const isBatchDetecting = ref(false)
+const batchDetectProgress = ref(0)
+
+// 仓位选择状态
+const selectedSlots = reactive({})
+const isAllSelected = ref(false)
+
+const getAllSlotKeys = () => {
+  const keys = []
+  for (const roi of componentData.value.rois) {
+    for (const slot of roi.slots) {
+      keys.push(`${roi.roi_index}-${slot.slot_index}`)
+    }
+  }
+  return keys
+}
+
+const selectedCount = computed(() => {
+  return getAllSlotKeys().filter(key => selectedSlots[key]).length
+})
+
+const toggleSelectAll = (val) => {
+  const keys = getAllSlotKeys()
+  keys.forEach(key => {
+    selectedSlots[key] = val
+  })
+}
+
+const clearSelection = () => {
+  Object.keys(selectedSlots).forEach(key => {
+    selectedSlots[key] = false
+  })
+  isAllSelected.value = false
+}
+
+const onSlotSelectionChange = () => {
+  const keys = getAllSlotKeys()
+  const selectedKeys = keys.filter(key => selectedSlots[key])
+  isAllSelected.value = selectedKeys.length === keys.length && keys.length > 0
+}
 
 const showEditForm = ref(false)
 const editComponentForm = reactive({
@@ -190,7 +261,7 @@ const onSlotImageLoad = (event, roiIndex, slotIndex) => {
   const containerWidth = 200
   const containerHeight = 200
   
-  const scale = Math.min(containerWidth / img.naturalHeight, containerHeight / img.naturalWidth, 1)
+  const scale = Math.min(containerWidth / img.naturalWidth, containerHeight / img.naturalHeight, 1)
   
   slotImageStyles[`${roiIndex}-${slotIndex}`] = {
     width: `${img.naturalWidth * scale}px`,
@@ -416,6 +487,144 @@ const detectSlot = async (roiIndex, slotIndex) => {
   }
 }
 
+// 检查是否已有任何仓位存在元件数据
+const hasAnyComponentData = () => {
+  for (const roi of componentData.value.rois) {
+    for (const slot of roi.slots) {
+      if (slot.components && slot.components.length > 0) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
+const batchDetectAll = async () => {
+  if (isBatchDetecting.value) return
+
+  // 收集所有需要检测的仓位
+  const slotsToDetect = []
+  for (const roi of componentData.value.rois) {
+    for (const slot of roi.slots) {
+      if (!slot.components || slot.components.length === 0) {
+        slotsToDetect.push({
+          roi_index: roi.roi_index,
+          slot_index: slot.slot_index,
+        })
+      }
+    }
+  }
+
+  if (slotsToDetect.length === 0) {
+    ElMessage.info('所有仓位都已检测完毕')
+    return
+  }
+
+  await batchDetectRequest(slotsToDetect, '所有仓位')
+}
+
+const batchDetectSelected = async () => {
+  if (isBatchDetecting.value) return
+  
+  const slotsToDetect = []
+  const allKeys = getAllSlotKeys()
+  for (const key of allKeys) {
+    if (selectedSlots[key]) {
+      const [roiIndex, slotIndex] = key.split('-').map(Number)
+      slotsToDetect.push({
+        roi_index: roiIndex,
+        slot_index: slotIndex,
+      })
+    }
+  }
+  
+  if (slotsToDetect.length === 0) {
+    ElMessage.info('请先选择要检测的仓位')
+    return
+  }
+  
+  await batchDetectRequest(slotsToDetect, '选中仓位')
+}
+
+// 分批检测，每批完成后立即更新UI
+const batchDetectRequest = async (slotsToDetect, label) => {
+  try {
+    isBatchDetecting.value = true
+
+    const batchSize = BATCH_SIZE
+    const totalBatches = Math.ceil(slotsToDetect.length / batchSize)
+    let processedCount = 0
+
+    for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
+      const start = batchIdx * batchSize
+      const end = Math.min(start + batchSize, slotsToDetect.length)
+      const batch = slotsToDetect.slice(start, end)
+
+      const response = await reviewApi.detectSlots(jobId, {
+        slots: batch,
+        batch_size: batch.length,
+      })
+
+      if (response.data.data?.error) {
+        ElMessage.error(`第 ${batchIdx + 1} 批检测失败：${response.data.data.error}`)
+        continue
+      }
+
+      const results = response.data.data?.results || []
+
+      // 立即更新UI - 检测完一个批次就显示一个批次
+      for (const result of results) {
+        if (result.error) {
+          console.error(`仓位 ${result.roi_index}-${result.slot_index} 检测失败:`, result.error)
+          continue
+        }
+
+        const components = result.components || []
+
+        const roiIdx = componentData.value.rois.findIndex(r => r.roi_index === result.roi_index)
+
+        if (roiIdx >= 0) {
+          const slotIdx = componentData.value.rois[roiIdx].slots.findIndex(s => s.slot_index === result.slot_index)
+
+          if (slotIdx >= 0) {
+            componentData.value.rois[roiIdx].slots[slotIdx].components = components
+          } else {
+            console.warn(`[batchDetectRequest] Slot ${result.slot_index} not found in ROI ${result.roi_index}`)
+          }
+        } else {
+          console.warn(`[batchDetectRequest] ROI ${result.roi_index} not found`)
+        }
+      }
+
+      processedCount += results.length
+      batchDetectProgress.value = Math.round((processedCount / slotsToDetect.length) * 100)
+      triggerRef(componentData)
+    }
+
+    // 全部完成后保存一次
+    try {
+      await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
+    } catch (saveErr) {
+      console.error('[batchDetectRequest] 保存失败:', saveErr)
+    }
+
+    if (label === '选中仓位') {
+      clearSelection()
+    }
+
+    ElMessage.success(`批量检测完成，共处理 ${slotsToDetect.length} 个仓位`)
+  } catch (error) {
+    console.error('[batchDetectRequest] Error:', error)
+    if (error?.response) {
+      console.error(`批量检测失败: HTTP ${error.response.status}`, error.response.data)
+    }
+    ElMessage.error(`批量检测失败: ${error?.message || '未知错误'}`)
+  } finally {
+    isBatchDetecting.value = false
+    batchDetectProgress.value = 0
+  }
+}
+
 const loadJob = async () => {
   try {
     const cachedJob = getJob()
@@ -434,10 +643,10 @@ const loadJob = async () => {
 const loadComponentData = async (forceRefresh = false) => {
   if (showEditForm.value) return
   
-  const isProcessing = job.value?.status && job.value.status.startsWith('processing_')
+  const isJobProcessing = job.value?.status && job.value.status.startsWith('processing_')
   const cachedData = getComponentData(jobId)
-  
-  if (!forceRefresh && cachedData && cachedData.rois && cachedData.rois.length > 0 && !isProcessing) {
+
+  if (!forceRefresh && cachedData && cachedData.rois && cachedData.rois.length > 0 && !isJobProcessing) {
     componentData.value = JSON.parse(JSON.stringify(cachedData))
     return
   }
@@ -489,7 +698,8 @@ const checkProcessing = async () => {
   } else if (job.value?.status === 'waiting_component_review') {
     isProcessing.value = false
     setProcessingState(jobId, false)
-    if (!getComponentData(jobId) || !getComponentData(jobId).rois || getComponentData(jobId).rois.length === 0) {
+    // 确保元件数据已加载
+    if (!componentData.value.rois || componentData.value.rois.length === 0) {
       await loadComponentData(true)
     }
   } else {
@@ -509,7 +719,7 @@ const confirmAndExport = async () => {
   if (!canConfirm.value) return
   
   try {
-    await reviewApi.saveComponentReview(jobId, componentData.value)
+    await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
     const updatedJob = { ...job.value, status: 'completed' }
     setJob(updatedJob)
     ElMessage.success('确认成功，开始导出Excel')
@@ -519,9 +729,22 @@ const confirmAndExport = async () => {
   }
 }
 
-onMounted(() => {
-  loadJob()
-  loadComponentData()
+onMounted(async () => {
+  // 动态获取 autoDetect 参数
+  const autoDetectRequested = route.query.autoDetect === 'true'
+
+  await loadJob()
+
+  await loadComponentData()
+
+  // 首次从仓位审核进入时，自动触发批量元件检测
+  if (autoDetectRequested && !autoDetectTriggered.value &&
+      componentData.value.rois && componentData.value.rois.length > 0 && !hasAnyComponentData()) {
+    autoDetectTriggered.value = true
+    await nextTick()
+    batchDetectAll()
+  }
+  
   pollTimer = setInterval(checkProcessing, 3000)
 })
 
@@ -529,6 +752,10 @@ onUnmounted(() => {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (searchTimeout) {
+    clearTimeout(searchTimeout)
+    searchTimeout = null
   }
 })
 </script>
@@ -642,9 +869,39 @@ onUnmounted(() => {
 .actions {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
   gap: 12px;
   margin-top: 24px;
   padding-top: 16px;
   border-top: 1px solid #dcdfe6;
+}
+
+.selection-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-right: auto;
+}
+
+.selected-count {
+  font-size: 12px;
+  color: #909399;
+}
+
+.slot-checkbox {
+  margin-right: 8px;
+}
+
+.roi-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 16px;
+}
+
+.action-buttons {
+  display: flex;
+  gap: 4px;
+  white-space: nowrap;
 }
 </style>

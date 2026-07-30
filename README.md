@@ -446,6 +446,18 @@ pip install mkl==2021.4.0
 
 按日期**倒序**排列。
 
+### 2026-07-30
+
+- **19:00** — 代码审查修复：`ComponentReviewView` 修复 `onSlotImageLoad` 宽高计算错误、局部变量遮蔽 ref、`searchTimeout` 内存泄漏、`confirmAndExport` 传参不一致，提取 `BATCH_SIZE` 常量
+- **18:30** — 后端并行检测优化：`detect_multiple_slots` 使用 `ThreadPoolExecutor` + `run_in_executor` 实现真正并行（同步 API 调用放入线程池），导入语句移至文件顶部
+- **18:00** — 首次自动触发逻辑修复：新增 `hasAnyComponentData()` 检查元件数据是否存在，避免非首次进入时重复触发批量检测
+- **17:00** — 批量元件检测：支持全选/多选仓位批量检测，前端逐批请求实时更新 UI，每批 8 个仓位
+- **16:00** — 历史任务页面 UI 优化：操作列三按钮并列一行，状态筛选框宽度调整
+- **15:00** — 元件审核状态修复：`save_component_review` 接口 UPDATE 语句增加 `status = 'completed'` 更新
+- **14:00** — 批次大小配置：`component_batch_size` 从 4 改为 8
+
+---
+
 ### 2026-07-29
 
 - **18:30** — 删除智能填充功能：`smart_fill_unmatched_components` 方法及所有调用已完全移除。未匹配映射表的元件不再调用智能填充 API，直接保留原始识别结果（未匹配到的元件不会在前端展示，智能填充无实际意义）

@@ -42,6 +42,7 @@ config/config.yaml
 
 # Models
 /models/
+backend/models/
 !backend/app/models/
 
 # VS Code

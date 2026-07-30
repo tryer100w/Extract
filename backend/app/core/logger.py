@@ -3,9 +3,10 @@
 功能:
     - 提供 get_logger 工厂函数获取统一配置的 Logger 实例
     - 同时输出到控制台（StreamHandler）和日志文件（FileHandler）
-    - 日志文件按天轮转（TimedRotatingFileHandler），保留 30 天
+    - 日志文件按天轮转（SafeTimedRotatingFileHandler），保留 30 天
     - 通过环境变量 LOG_LEVEL 控制日志级别（默认 INFO）
     - 自动创建日志文件目录
+    - Windows 下文件轮转失败时自动恢复，不影响业务流程
 """
 
 from __future__ import annotations
@@ -26,6 +27,50 @@ _LOG_FILE = _LOG_DIR / "app.log"
 
 # 日志文件保留天数
 _BACKUP_DAYS = 30
+
+
+class SafeTimedRotatingFileHandler(TimedRotatingFileHandler):
+    """Windows 安全的按天轮转文件处理器.
+
+    在 Windows 上，日志文件可能被其他进程占用导致轮转（重命名）失败。
+    本处理器在轮转失败时自动恢复流，确保后续日志写入不受影响。
+    """
+
+    def doRollover(self) -> None:
+        """执行日志轮转，失败时尝试恢复流."""
+        try:
+            super().doRollover()
+        except (OSError, PermissionError):
+            # Windows 文件轮转可能因文件被占用而失败
+            # 尝试关闭旧流并重新打开，以恢复正常日志写入
+            try:
+                if self.stream:
+                    try:
+                        self.stream.close()
+                    except Exception:
+                        pass
+                self.stream = self._open()
+            except Exception:
+                pass
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """写入日志记录，失败时尝试重开后重写一次."""
+        try:
+            if self.shouldRollover(record):
+                self.doRollover()
+            logging.FileHandler.emit(self, record)
+        except Exception:
+            # 写入失败，可能是流已关闭，尝试重新打开后再写一次
+            try:
+                if self.stream:
+                    try:
+                        self.stream.close()
+                    except Exception:
+                        pass
+                self.stream = self._open()
+                logging.FileHandler.emit(self, record)
+            except Exception:
+                self.handleError(record)
 
 
 def _get_log_level() -> str:
@@ -72,9 +117,9 @@ def _setup_root_logger() -> None:
     console_handler.setFormatter(formatter)
     logger.addHandler(console_handler)
 
-    # 文件按天轮转处理器
+    # 文件按天轮转处理器（Windows 安全版）
     _ensure_log_dir()
-    file_handler = TimedRotatingFileHandler(
+    file_handler = SafeTimedRotatingFileHandler(
         filename=str(_LOG_FILE),
         when="midnight",
         interval=1,
