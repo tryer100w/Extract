@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -464,8 +465,6 @@ class DoubaoAPIService:
         if not component_mapping:
             return results
 
-        import re
-
         for slot_id, result in results.items():
             components = result.get("components", [])
             # 过滤后保留的组件
@@ -499,6 +498,32 @@ class DoubaoAPIService:
                             mapping_entry = component_mapping[actual_key]
                             matched_key = actual_key
                             break
+
+                if not mapping_entry:
+                    # 尝试前缀匹配：API 返回短标识符（如 "L1"），映射表 key 是完整名称（如 "L1（实心圆元件）"）
+                    if matched_key and len(matched_key.strip()) <= 5:
+                        candidates = []
+                        for mk in component_mapping:
+                            if mk.strip().upper().startswith(matched_key.strip().upper()):
+                                candidates.append(mk)
+                        if len(candidates) == 1:
+                            mapping_entry = component_mapping[candidates[0]]
+                            matched_key = candidates[0]
+                            logger.info(f"fill_mapping_details 前缀匹配: '{matched_key}' -> '{candidates[0]}'")
+                        elif len(candidates) > 1:
+                            # 多个候选时，使用元件的 feature/specification 辅助判别
+                            comp_feature = (comp.get("feature", "") or comp.get("specification", "") or "").strip().upper()
+                            best_candidate = None
+                            for c in candidates:
+                                entry_feature = component_mapping[c].get("feature", "").strip().upper()
+                                if entry_feature and comp_feature and comp_feature in entry_feature:
+                                    best_candidate = c
+                                    break
+                            if not best_candidate:
+                                best_candidate = candidates[0]
+                            mapping_entry = component_mapping[best_candidate]
+                            matched_key = best_candidate
+                            logger.info(f"fill_mapping_details 前缀匹配(多候选): '{matched_key}' -> '{best_candidate}'")
 
                 if not mapping_entry:
                     fuzzy_key = self._find_mapping_key(comp, component_mapping)
@@ -569,7 +594,6 @@ class DoubaoAPIService:
                     return True
             return False
 
-        import re
         def _extract_english(s: str) -> str:
             """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
             return ''.join(re.findall(r'[A-Z]+', s.upper()))
@@ -671,7 +695,6 @@ class DoubaoAPIService:
                              matched_key: str,
                              specification: str = "") -> Dict[str, Any]:
         """应用映射表条目到元件数据."""
-        import re
 
         map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
         map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
