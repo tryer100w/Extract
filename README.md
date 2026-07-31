@@ -20,6 +20,7 @@
 - [API 接口](#api-接口)
 - [元件映射表](#元件映射表)
 - [状态流转](#状态流转)
+- [数据库](#数据库)
 - [配置](#配置)
 - [开发指南](#开发指南)
 - [常见问题](#常见问题)
@@ -140,28 +141,47 @@ ui-extract-roi-3/
 │   ├── app/
 │   │   ├── core/                         # 核心模块
 │   │   │   ├── config.py                 # 应用配置加载
+│   │   │   ├── db.py                     # 数据库连接管理器
+│   │   │   ├── exceptions.py             # 自定义异常类
+│   │   │   ├── logger.py                 # 日志配置（SafeTimedRotatingFileHandler）
+│   │   │   ├── response.py               # 统一响应格式
 │   │   │   └── utils.py                  # 通用工具函数
 │   │   ├── models/
-│   │   │   └── schemas.py                # 数据模型 + 数据库连接封装
+│   │   │   ├── orm.py                    # SQLAlchemy ORM 模型（job_logs 表）
+│   │   │   └── schemas.py                # 数据模型 + DB_SCHEMA + AppContext
+│   │   ├── modules/                      # 业务模块
+│   │   │   ├── fusion_ocr/               # OCR 融合模块
+│   │   │   │   ├── context_binding.py    # PaddleOCR 上下文绑定
+│   │   │   │   ├── dedup.py              # 检测结果去重
+│   │   │   │   ├── direct_name.py        # 直接名称匹配
+│   │   │   │   ├── excel_writer.py       # Excel 写入
+│   │   │   │   ├── hard_case_exporter.py # 困难样本导出
+│   │   │   │   ├── ocr_runner.py         # OCR 执行器
+│   │   │   │   └── router.py             # 模块路由
+│   │   │   └── verify_slots/             # 仓位验证模块
+│   │   │       └── verify_slots.py       # YOLO 仓位检测脚本
 │   │   ├── repositories/                 # 数据访问层
 │   │   │   ├── job_repository.py         # 任务 CRUD
 │   │   │   └── roi_repository.py         # ROI CRUD
 │   │   ├── routers/                      # API 路由层
-│   │   │   ├── jobs.py                   # 任务相关接口
+│   │   │   ├── jobs.py                   # 任务相关接口（含批量检测）
 │   │   │   ├── rois.py                   # 标注相关接口
 │   │   │   ├── component_mapping.py      # 映射表管理接口
 │   │   │   └── health.py                 # 健康检查
 │   │   ├── services/                     # 业务服务层
+│   │   │   ├── component_mapping_loader.py # 映射表加载器（线程安全）
 │   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
+│   │   │   ├── local_glm_service.py      # 本地 GLM 模型服务
+│   │   │   ├── minimax_api_service.py    # MiniMax API 服务
+│   │   │   ├── mock_data_service.py      # Mock 数据服务
 │   │   │   ├── pipeline_service.py       # 流水线处理（YOLO + 识别）
-│   │   │   ├── roi_service.py            # ROI 标注服务
-│   │   │   └── mock_data_service.py      # Mock 数据服务
+│   │   │   └── roi_service.py            # ROI 标注服务
 │   │   └── main.py                       # 应用入口 + CORS + 中间件
 │   ├── data/runtime_data/                # 运行时数据（git 忽略）
 │   ├── models/                           # 模型权重（git 忽略）
 │   └── requirements.txt                  # Python 依赖
 │
-├── frontend/                             # Vue 3 前端（端口 5173）
+├── frontend/                             # Vue 3 前端（端口 3000）
 │   ├── src/
 │   │   ├── api/                          # API 请求封装
 │   │   │   └── index.js                  # axios 实例 + 所有接口
@@ -177,12 +197,14 @@ ui-extract-roi-3/
 │   │   ├── App.vue                       # 根组件
 │   │   └── main.js                       # 入口文件
 │   ├── package.json
-│   └── vite.config.js                    # 代理配置
+│   └── vite.config.js                    # Vite 配置（host 0.0.0.0 + 代理）
 │
 ├── config/                               # 配置文件
 │   ├── config.yaml                       # 主配置（git 忽略）
 │   └── 元件映射表.md                      # 元件映射表
 ├── .env.example                          # 环境变量示例
+├── .gitignore                            # Git 忽略规则
+├── restart_services.bat                  # 服务重启脚本
 └── README.md
 ```
 
@@ -235,7 +257,9 @@ npm install
 npm run dev
 ```
 
-前端访问：<http://127.0.0.1:5173/>
+前端访问：<http://127.0.0.1:3000/>
+
+> **局域网访问**：前端 dev server 已配置 `host: 0.0.0.0`，后端 uvicorn 也使用 `--host 0.0.0.0`，因此同一局域网内的其他设备可通过 `http://<本机IP>:3000` 访问前端、`http://<本机IP>:8018/docs` 访问后端 Swagger。
 
 ### 4. 验证
 
@@ -306,6 +330,101 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | `waiting_component_review` | 等待用户审核元件 |
 | `processing_export` | Excel 导出中 |
 | `completed` | 处理完成 |
+
+---
+
+## 数据库
+
+系统使用 PostgreSQL 数据库，所有业务表位于 `cabinet_extra` schema 下。连接配置通过环境变量传入（见下文"配置"章节）。
+
+### 连接信息
+
+| 项 | 值 |
+| ---- | ---- |
+| 主机 | `10.231.52.140` |
+| 端口 | `15432` |
+| 数据库名 | `FSLSystem_dev` |
+| 用户名 | `FSL_user` |
+| Schema | `cabinet_extra` |
+| 权限 | SELECT / INSERT / UPDATE / DELETE |
+
+### 表结构详解
+
+#### 1. `cabinet_extra.jobs` — 任务表
+
+存储每次图纸处理任务的核心信息，一个任务对应一份 PDF 图纸。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `job_id` | VARCHAR(64) | PRIMARY KEY | 任务 ID，格式 `job_YYYYMMDD_HHMMSS_xxxxxx` |
+| `employee_id` | VARCHAR(64) | NOT NULL | 操作员 ID |
+| `source_pdf_name` | VARCHAR(255) | NOT NULL | 原始 PDF 文件名 |
+| `source_pdf_path` | VARCHAR(1024) | NOT NULL | PDF 存储绝对路径 |
+| `created_at` | TEXT | NOT NULL | 创建时间（ISO 8601） |
+| `updated_at` | TEXT | NOT NULL | 更新时间（ISO 8601） |
+| `status` | TEXT | NOT NULL | 任务状态（见"状态流转"） |
+| `page_count` | INTEGER | NOT NULL | PDF 页数 |
+| `pipeline_mode` | TEXT | NOT NULL | 流水线模式（`mock` / `real`） |
+| `manifest_path` | VARCHAR(1024) | | 清单文件路径 |
+| `slot_summary_path` | VARCHAR(1024) | | 仓位审核摘要 JSON 路径 |
+| `component_summary_path` | VARCHAR(1024) | | 元件审核摘要 JSON 路径 |
+| `ocr_summary_path` | VARCHAR(1024) | | OCR 摘要 JSON 路径 |
+| `excel_path` | VARCHAR(1024) | | 导出 Excel 文件路径 |
+| `error_message` | TEXT | | 失败时的错误信息 |
+| `preview_dpi` | INTEGER | NOT NULL | 预览图 DPI（默认 120） |
+| `export_dpi` | INTEGER | NOT NULL | 导出图 DPI（默认 450） |
+| `project_number` | TEXT | | 项目编号 |
+| `cabinet_name` | TEXT | | 柜体名称 |
+
+**索引**：`job_id` 主键索引。
+
+#### 2. `cabinet_extra.rois` — ROI 标注表
+
+存储每个任务每页的仓位区域（Region of Interest）标注信息，包括 YOLO 自动检测和人工标注的数据。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | SERIAL | PRIMARY KEY | 自增主键 |
+| `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
+| `page_index` | INTEGER | NOT NULL | 页码索引（0-based） |
+| `roi_index` | INTEGER | NOT NULL | ROI 序号（页内唯一） |
+| `label` | VARCHAR(128) | NOT NULL | 标签（如 `仓位1`、`仓位2`） |
+| `x0` / `y0` / `x1` / `y1` | INTEGER | NOT NULL | 预览图坐标（像素） |
+| `preview_w` / `preview_h` | INTEGER | NOT NULL | 预览图尺寸 |
+| `pdf_x0` / `pdf_y0` / `pdf_x1` / `pdf_y1` | DOUBLE PRECISION | NOT NULL | PDF 坐标（点） |
+| `artifact_path` | VARCHAR(1024) | | 仓位裁剪图路径 |
+| `created_at` | TEXT | NOT NULL | 创建时间 |
+| `updated_at` | TEXT | NOT NULL | 更新时间 |
+
+**唯一约束**：`UNIQUE(job_id, page_index, roi_index)` — 同一任务同一页的 ROI 序号唯一。
+
+**索引**：`job_id` 普通索引。
+
+#### 3. `cabinet_extra.job_logs` — 任务日志表
+
+存储任务处理过程中的日志记录，用于追踪和调试。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | SERIAL | PRIMARY KEY | 自增主键 |
+| `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
+| `log_level` | VARCHAR(32) | NOT NULL | 日志级别（INFO/WARNING/ERROR） |
+| `step_name` | VARCHAR(128) | NOT NULL | 步骤名称（如 `slot_yolo`、`component_detect`） |
+| `message` | TEXT | NOT NULL | 日志消息 |
+| `created_at` | TIMESTAMP | DEFAULT now() | 记录时间 |
+
+**索引**：`job_id` 普通索引（加速按任务查询日志）。
+
+### 数据访问层
+
+数据库访问通过 `backend/app/repositories/` 下的 Repository 模式封装：
+
+| Repository | 职责 |
+| ---- | ---- |
+| `job_repository.py` | 任务的增删改查、状态更新、列表查询 |
+| `roi_repository.py` | ROI 的批量插入、按页查询、替换 |
+
+连接管理通过 `AppContext.connect()` → `DatabaseManager` 统一创建，避免在路由层直接操作数据库。
 
 ---
 
@@ -445,6 +564,14 @@ pip install mkl==2021.4.0
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-07-31
+
+- **20:00** — 文档完善：README 新增"数据库"章节（jobs/rois/job_logs 三表完整字段说明），目录树补充 core/modules/services 下所有文件
+- **19:30** — 局域网访问：`vite.config.js` 添加 `host: '0.0.0.0'`，前端 dev server 支持同 IP 段设备访问
+- **19:00** — 短标识符匹配修复：`fill_mapping_details` 新增前缀匹配逻辑，解决 L1/L2/L3 等短标识符元件无法匹配映射表的问题
+
+---
 
 ### 2026-07-30
 
