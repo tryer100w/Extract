@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -14,13 +15,13 @@ from ..core.config import resolve_config_path
 
 logger = get_logger(__name__)
 from ..core.utils import ensure_dir, read_json, write_json
-from ..models.schemas import (
+from ..core.context import (
     AppContext,
-    PIPELINE_SCHEMA_VERSION,
     contract_artifact_paths,
     contract_job_meta,
     artifact_relpath,
 )
+from ..models.database import PIPELINE_SCHEMA_VERSION
 from ..repositories import get_job, update_job
 
 
@@ -40,6 +41,266 @@ def _resolve_inference_device(preferred: str | None = None) -> str:
     except Exception:
         pass
     return "cpu"
+
+
+# 同义词映射表，用于文本归一化
+_SYNONYM_MAP = {
+    '三极': '三相',
+    '四极': '四相',
+    'TPN': '三相',
+    'POLE': '相',
+}
+
+
+def _extract_english(s: str) -> str:
+    """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
+    return ''.join(re.findall(r'[A-Z]+', s.upper()))
+
+
+def _normalize_component_text(text: str) -> str:
+    """归一化文本：转大写、替换同义词。"""
+    result = text.strip().upper()
+    for old, new in _SYNONYM_MAP.items():
+        result = result.replace(old.upper(), new.upper())
+    return result
+
+
+def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
+    """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
+    eng1 = _extract_english(s1)
+    eng2 = _extract_english(s2)
+    if len(eng1) < min_len or len(eng2) < min_len:
+        return False
+    for i in range(len(eng1) - min_len + 1):
+        if eng1[i:i + min_len] in eng2:
+            return True
+    return False
+
+
+def _validate_llm_mapping_match(
+    llm_key: str,
+    component_mapping: dict,
+    all_texts: list,
+    id_text: str = '',
+    specification: str = '',
+) -> tuple:
+    """验证 LLM 返回的匹配键是否合理。
+
+    Returns:
+        tuple: (is_valid: bool, validated_key: str or None, score: int, reason: str)
+    """
+    if not llm_key or llm_key not in component_mapping:
+        # 尝试模糊匹配映射表中的键
+        normalized_llm_key = llm_key.strip().upper().replace("  ", " ").replace("\t", " ")
+        for mapping_key in component_mapping:
+            normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
+            if normalized_llm_key == normalized_map_key:
+                llm_key = mapping_key
+                break
+        else:
+            return False, None, 0, "LLM返回的matched_mapping_key在映射表中找不到"
+
+    # 验证：计算匹配分数
+    normalized_key = _normalize_component_text(llm_key)
+    key_words = set(normalized_key.split())
+
+    # 收集所有有意义的公共词匹配（用于最终验证）
+    all_meaningful_words = set()
+    
+    score = 0
+    for text in all_texts:
+        if not text:
+            continue
+        normalized_text = _normalize_component_text(text)
+        text_words = set(normalized_text.split())
+
+        # 公共词匹配
+        common_words = key_words & text_words
+        meaningful_words = {w for w in common_words if len(w) >= 3}
+        if meaningful_words:
+            score += len(meaningful_words) * 2
+            all_meaningful_words.update(meaningful_words)
+
+        # 连续字母匹配
+        if _has_consecutive_match(normalized_text, normalized_key):
+            score += 5
+
+        # 精确字段匹配
+        if id_text and text == id_text.upper():
+            score += 8
+        if specification and text == specification.upper():
+            score += 6
+
+    # 验证映射表字段值与识别文本的匹配度
+    entry = component_mapping[llm_key]
+    for field in ['line1', 'line2', 'line3', 'line4']:
+        field_value = entry.get(field, '').upper()
+        if field_value and field_value not in ('NULL', '无', ''):
+            for text in all_texts:
+                if text and _has_consecutive_match(_normalize_component_text(text), field_value):
+                    score += 3
+
+    # 验证规则0：电流电压数值兼容性检查（最高优先级）
+    # 如果识别文本包含电流电压数值，而映射条目也包含，则必须有交集
+    all_text_numbers = set()
+    for text in all_texts:
+        if text:
+            all_text_numbers.update(re.findall(r'\d+[AV]', text.upper()))
+    key_numbers = set(re.findall(r'\d+[AV]', llm_key.upper()))
+    
+    # 如果两边都有数字但没有交集，则不匹配
+    if all_text_numbers and key_numbers and not (all_text_numbers & key_numbers):
+        return False, None, score, (
+            f"验证失败：电流电压数值不匹配 "
+            f"(识别文本中的数值={all_text_numbers}, 映射条目中的数值={key_numbers})"
+        )
+
+    # 验证规则1：必须有至少一个完整单词匹配（长度>=3）
+    has_word_match = len(all_meaningful_words) > 0
+
+    # 验证规则2：检查是否有电流电压数字匹配
+    has_number_match = bool(all_text_numbers & key_numbers)
+
+    # 验证规则3：检查是否有连续3个字母以上的匹配（更严格）
+    has_strong_consecutive_match = False
+    for text in all_texts:
+        if not text:
+            continue
+        eng_text = _extract_english(text)
+        eng_key = _extract_english(llm_key)
+        if len(eng_text) >= 3 and len(eng_key) >= 3:
+            if _has_consecutive_match(text, llm_key, min_len=3):
+                has_strong_consecutive_match = True
+                break
+
+    # 最终验证：
+    # 至少满足以下条件之一：
+    # 1. 有完整单词匹配 AND (有数字匹配 或 有强连续匹配)
+    # 2. 有精确字段匹配（score中已包含 +8 或 +6）
+    has_exact_match = any(
+        (id_text and text == id_text.upper()) or 
+        (specification and text == specification.upper())
+        for text in all_texts
+    )
+    
+    is_valid = (
+        (has_word_match and (has_number_match or has_strong_consecutive_match)) or
+        has_exact_match
+    )
+
+    if not is_valid:
+        return False, None, score, (
+            f"验证失败：识别文本与映射条目'{llm_key}'无有效匹配 "
+            f"(单词匹配={has_word_match}, 数字匹配={has_number_match}, "
+            f"强连续匹配={has_strong_consecutive_match}, 精确匹配={has_exact_match}, score={score})"
+        )
+
+    # 分数阈值检查
+    if score < 6:
+        return False, None, score, f"验证失败：匹配分数过低（score={score}）"
+
+    return True, llm_key, score, "验证通过"
+
+
+def _find_best_mapping_match(
+    component_mapping: dict,
+    all_texts: list,
+    id_text: str = '',
+    specification: str = '',
+) -> tuple:
+    """在映射表中查找最佳匹配。
+
+    Returns:
+        tuple: (matched_key: str or None, best_score: int)
+    """
+    if not component_mapping or not all_texts:
+        return None, 0
+
+    best_key = None
+    best_score = 0
+
+    for mapping_key in component_mapping:
+        normalized_key = _normalize_component_text(mapping_key)
+        key_words = set(normalized_key.split())
+
+        # 收集有意义的公共词
+        all_meaningful_words = set()
+        score = 0
+        
+        for text in all_texts:
+            if not text:
+                continue
+            normalized_text = _normalize_component_text(text)
+            text_words = set(normalized_text.split())
+
+            common_words = key_words & text_words
+            meaningful_words = {w for w in common_words if len(w) >= 3}
+            if meaningful_words:
+                score += len(meaningful_words) * 2
+                all_meaningful_words.update(meaningful_words)
+
+            if _has_consecutive_match(normalized_text, normalized_key):
+                score += 5
+
+            if id_text and text == id_text.upper():
+                score += 8
+            if specification and text == specification.upper():
+                score += 6
+
+        # 验证映射表字段值与识别文本的匹配度
+        entry = component_mapping[mapping_key]
+        for field in ['line1', 'line2', 'line3', 'line4']:
+            field_value = entry.get(field, '').upper()
+            if field_value and field_value not in ('NULL', '无', ''):
+                for text in all_texts:
+                    if text and _has_consecutive_match(_normalize_component_text(text), field_value):
+                        score += 3
+
+        # 验证规则0：电流电压数值兼容性检查（最高优先级）
+        all_text_numbers = set()
+        for text in all_texts:
+            if text:
+                all_text_numbers.update(re.findall(r'\d+[AV]', text.upper()))
+        key_numbers = set(re.findall(r'\d+[AV]', mapping_key.upper()))
+        
+        # 如果两边都有数字但没有交集，则跳过此映射条目
+        if all_text_numbers and key_numbers and not (all_text_numbers & key_numbers):
+            continue
+
+        # 严格验证规则
+        has_word_match = len(all_meaningful_words) > 0
+        has_number_match = bool(all_text_numbers & key_numbers)
+
+        # 检查强连续匹配（3个字母以上）
+        has_strong_consecutive_match = False
+        for text in all_texts:
+            if not text:
+                continue
+            eng_text = _extract_english(text)
+            eng_key = _extract_english(mapping_key)
+            if len(eng_text) >= 3 and len(eng_key) >= 3:
+                if _has_consecutive_match(text, mapping_key, min_len=3):
+                    has_strong_consecutive_match = True
+                    break
+
+        # 检查精确匹配
+        has_exact_match = any(
+            (id_text and text == id_text.upper()) or 
+            (specification and text == specification.upper())
+            for text in all_texts
+        )
+
+        # 最终验证条件
+        is_valid = (
+            (has_word_match and (has_number_match or has_strong_consecutive_match)) or
+            has_exact_match
+        )
+
+        if is_valid and score > best_score and score >= 6:
+            best_score = score
+            best_key = mapping_key
+
+    return best_key, best_score
 
 
 def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
@@ -444,12 +705,9 @@ def _get_component_api_service(config: dict, api_provider: str):
     """根据配置创建元件检测API服务."""
     from .minimax_api_service import create_minimax_service
     from .doubao_api_service import create_doubao_service
-    from .local_glm_service import create_local_glm_service
 
     if api_provider == "minimax":
         return create_minimax_service(config)
-    elif api_provider == "local_glm":
-        return create_local_glm_service(config)
     else:
         return create_doubao_service(config)
 
@@ -463,7 +721,7 @@ def _detect_single_slot(api_service, crop_path: Path, component_mapping: dict, s
 
 
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
-    """Run component detection pipeline using Doubao Seed 1.6 Vision (default), MiniMax M3, or Local GLM-4.6V-Flash."""
+    """Run component detection pipeline using Doubao Seed 1.6 Vision (default) or MiniMax M3."""
     from .component_mapping_loader import load_component_mapping
 
     manifest_payload = read_json(manifest_path, {}) or {}
@@ -645,130 +903,62 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     top_right_corner = comp.get("top_right_corner", "").strip()
                     review_reason = comp.get("review_reason", "").strip()
 
-                    if api_provider != "doubao":
-                        matched_key = None
-                        best_score = 0
-                        
-                        if component_mapping and matched_mapping_key:
-                            if matched_mapping_key in component_mapping:
-                                matched_key = matched_mapping_key
-                                logger.info(f"Mapping Match LLM returned matched_key='{matched_key}', using it directly")
-                            else:
-                                normalized_llm_key = matched_mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
-                                matched_key = None
-                                for mapping_key in component_mapping:
-                                    normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
-                                    if normalized_llm_key == normalized_map_key:
-                                        matched_key = mapping_key
-                                        break
-                                if matched_key:
-                                    logger.info(f"Mapping Match LLM returned matched_key='{matched_mapping_key}', fuzzy matched to '{matched_key}'")
-                                else:
-                                    logger.info(f"Mapping Match LLM returned matched_key='{matched_mapping_key}' but not found in mapping table")
-                        
-                        if component_mapping and not matched_key:
-                            all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
-                            all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
-                            
-                            synonym_map = {
-                                '三极': '三相',
-                                '四极': '四相',
-                                'TPN': '三相',
-                                'POLE': '相',
-                            }
-                            
-                            def normalize_text(text):
-                                result = text.strip().upper()
-                                for old, new in synonym_map.items():
-                                    result = result.replace(old.upper(), new.upper())
-                                return result
-                            
-                            import re
-                            def _extract_english(s: str) -> str:
-                                """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
-                                return ''.join(re.findall(r'[A-Z]+', s.upper()))
-
-                            def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
-                                """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
-                                eng1 = _extract_english(s1)
-                                eng2 = _extract_english(s2)
-                                if len(eng1) < min_len or len(eng2) < min_len:
-                                    return False
-                                for i in range(len(eng1) - min_len + 1):
-                                    if eng1[i:i + min_len] in eng2:
-                                        return True
-                                return False
-                            
-                            for mapping_key in component_mapping:
-                                normalized_key = normalize_text(mapping_key)
-                                key_words = set(normalized_key.split())
-                                
-                                score = 0
-                                matched_texts = []
-                                
-                                for text in all_texts:
-                                    normalized_text = normalize_text(text)
-                                    text_words = set(normalized_text.split())
-                                    
-                                    common_words = key_words & text_words
-                                    # 只统计长度>=3的单词作为有效匹配
-                                    meaningful_words = {w for w in common_words if len(w) >= 3}
-                                    if meaningful_words:
-                                        score += len(meaningful_words) * 2
-                                        matched_texts.append(text)
-                                    
-                                    # 包含关系检查：要求至少3个连续字符匹配
-                                    if _has_consecutive_match(normalized_text, normalized_key):
-                                        if len(normalized_text) <= len(normalized_key):
-                                            score += 5
-                                        else:
-                                            score += 5
-                                    
-                                    if id_text and text == id_text.upper():
-                                        score += 8
-                                    
-                                    if specification and text == specification.upper():
-                                        score += 6
-                                
-                                entry = component_mapping[mapping_key]
-                                for field in ['line1', 'line2', 'line3', 'line4']:
-                                    field_value = entry.get(field, '').upper()
-                                    if field_value:
-                                        for text in all_texts:
-                                            normalized_text = normalize_text(text)
-                                            # 字段包含检查：要求至少3个连续字符匹配
-                                            if _has_consecutive_match(normalized_text, field_value):
-                                                score += 3
-                                
-                                if score > best_score and score >= 6:
-                                    best_score = score
-                                    matched_key = mapping_key
-
-                        if matched_key:
-                            mapping_entry = component_mapping[matched_key]
-                            map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                            map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                            map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                            map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                            logger.info(f"Mapping Match Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'")
-                            
-                            import re
-                            current_match = re.search(r'(\d+A)', specification)
-                            if current_match:
-                                actual_current = current_match.group(1)
-                                map_line1 = re.sub(r'\d+A', actual_current, map_line1)
-                                map_line3 = re.sub(r'\d+A', actual_current, map_line3)
-                            
-                            line1 = map_line1
-                            line2 = map_line2
-                            line3 = map_line3
-                            line4 = map_line4
-                            if not review_reason:
-                                review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                    # 构建所有识别文本列表
+                    all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
+                    all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
+                    
+                    matched_key = None
+                    best_score = 0
+                    
+                    # 步骤1：验证 LLM 返回的 matched_mapping_key
+                    if component_mapping and matched_mapping_key:
+                        is_valid, validated_key, score, reason = _validate_llm_mapping_match(
+                            matched_mapping_key, component_mapping, all_texts, id_text, specification
+                        )
+                        if is_valid:
+                            matched_key = validated_key
+                            best_score = score
+                            logger.info(f"[{api_provider}] Mapping Match LLM返回的匹配验证通过: matched_key='{matched_key}', score={score}")
                         else:
-                            logger.info(f"Mapping Match No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'")
-                            if not review_reason:
-                                review_reason = "未匹配到"
+                            logger.warning(f"[{api_provider}] Mapping Match LLM返回的匹配验证失败: {reason}")
+                            logger.info(f"[{api_provider}] Mapping Match 将尝试模糊匹配作为回退")
+                    
+                    # 步骤2：如果没有有效匹配，执行模糊匹配
+                    if component_mapping and not matched_key:
+                        matched_key, best_score = _find_best_mapping_match(
+                            component_mapping, all_texts, id_text, specification
+                        )
+                        if matched_key:
+                            logger.info(f"[{api_provider}] Mapping Match 模糊匹配找到结果: matched_key='{matched_key}', score={best_score}")
+                        else:
+                            logger.info(f"[{api_provider}] Mapping Match 模糊匹配未找到匹配")
+                    
+                    # 步骤3：使用匹配结果填充元件信息
+                    if matched_key:
+                        mapping_entry = component_mapping[matched_key]
+                        map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
+                        map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
+                        map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
+                        map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
+                        logger.info(f"[{api_provider}] Mapping Match Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'")
+                        
+                        # 电流电压数值替换
+                        current_match = re.search(r'(\d+A)', specification)
+                        if current_match:
+                            actual_current = current_match.group(1)
+                            map_line1 = re.sub(r'\d+A', actual_current, map_line1)
+                            map_line3 = re.sub(r'\d+A', actual_current, map_line3)
+                        
+                        line1 = map_line1
+                        line2 = map_line2
+                        line3 = map_line3
+                        line4 = map_line4
+                        if not review_reason:
+                            review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
+                    else:
+                        logger.info(f"[{api_provider}] Mapping Match No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'")
+                        if not review_reason:
+                            review_reason = "未匹配到"
 
                     if specification and not line1:
                         line1 = specification
@@ -1149,7 +1339,7 @@ def generate_demo_excel(ctx: AppContext, job_row: Any, manifest_path: Path) -> N
 def _build_slot_summary_from_db(ctx: AppContext, job_row: Any, manifest_path: Path) -> dict[str, Any]:
     """Build slot summary from manually annotated ROIs when YOLO detection was skipped."""
     from ..repositories import list_rois
-    from ..models.schemas import contract_artifact_paths, contract_job_meta, artifact_relpath
+    from ..core.context import contract_artifact_paths, contract_job_meta, artifact_relpath
     
     manifest_payload = read_json(manifest_path, {}) or {}
     artifact_paths = contract_artifact_paths(ctx, job_row)

@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from ..core.utils import ensure_dir, read_json, write_json, resolve_db_path
-from ..models.schemas import AppContext, artifact_relpath
+from ..core.context import AppContext, artifact_relpath
 from ..repositories import get_job, list_rois, update_job
 
 
@@ -256,7 +256,7 @@ def build_corrected_slot_summary(
         raise RuntimeError("OpenCV is required for slot review.")
 
     from ..core.utils import now_iso
-    from ..models.schemas import artifact_relpath
+    from ..core.context import artifact_relpath
 
     root = ctx.resolve_job_root(job_row)
     corrected = dict(original_slot_summary)

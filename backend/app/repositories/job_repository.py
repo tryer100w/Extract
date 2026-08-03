@@ -1,10 +1,15 @@
-"""Job repository - data access layer for jobs."""
+"""Job repository - data access layer for jobs using SQLAlchemy."""
 from __future__ import annotations
 
+import datetime as dt
 from typing import Any
 
-from ..core.utils import now_iso, sanitize_token
-from ..models.schemas import AppContext
+from sqlalchemy import select, func, and_
+from sqlalchemy.orm import Session
+
+from ..core.utils import sanitize_token
+from ..core.context import AppContext
+from ..models.orm import Job, Roi
 
 
 def create_job_from_upload(
@@ -26,8 +31,8 @@ def create_job_from_upload(
         raise ValueError("Uploaded PDF is empty.")
 
     job_id = ctx.build_job_id()
-    created_at = now_iso()
-    root = ctx.job_root(employee_id, created_at, job_id)
+    created_at = dt.datetime.now()
+    root = ctx.job_root(employee_id, created_at.isoformat(), job_id)
 
     from ..core.utils import ensure_dir
     for key in ctx.dirs.values():
@@ -40,36 +45,33 @@ def create_job_from_upload(
     with fitz.open(source_pdf_path) as doc:
         page_count = doc.page_count
 
-    with ctx.connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO cabinet_extra.jobs (
-                job_id, employee_id, source_pdf_name, source_pdf_path, created_at, updated_at,
-                status, page_count, preview_dpi, export_dpi, project_number, cabinet_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                job_id,
-                employee_id,
-                source_pdf_name,
-                str(source_pdf_path),
-                created_at,
-                created_at,
-                "uploaded",
-                page_count,
-                120, 450,
-                project_number.strip(),
-                cabinet_name.strip(),
-            ),
+    with ctx.session() as session:
+        job = Job(
+            job_id=job_id,
+            employee_id=employee_id,
+            source_pdf_name=source_pdf_name,
+            source_pdf_path=str(source_pdf_path),
+            created_at=created_at,
+            updated_at=created_at,
+            status="uploaded",
+            page_count=page_count,
+            preview_dpi=120,
+            export_dpi=450,
+            project_number=project_number.strip(),
+            cabinet_name=cabinet_name.strip(),
         )
+        session.add(job)
+        session.commit()
     return job_id
 
 
 def get_job(ctx: AppContext, job_id: str) -> dict[str, Any] | None:
     """Get job by ID."""
-    with ctx.connect() as conn:
-        row = conn.execute("SELECT * FROM cabinet_extra.jobs WHERE job_id = ?", (job_id,)).fetchone()
-    return row
+    with ctx.session() as session:
+        job = session.get(Job, job_id)
+        if job:
+            return job.to_dict()
+    return None
 
 
 def list_jobs(
@@ -80,53 +82,50 @@ def list_jobs(
     date_to: str = "",
 ) -> list[dict[str, Any]]:
     """List jobs with optional filters."""
-    query = """
-        SELECT
-            j.*,
-            COUNT(r.id) AS roi_count,
-            COUNT(DISTINCT r.page_index) AS saved_page_count
-        FROM cabinet_extra.jobs j
-        LEFT JOIN cabinet_extra.rois r ON r.job_id = j.job_id
-    """
-    where_clauses: list[str] = []
-    args: list[Any] = []
+    with ctx.session() as session:
+        query = select(
+            Job,
+            func.count(Roi.id).label("roi_count"),
+            func.count(func.distinct(Roi.page_index)).label("saved_page_count"),
+        ).outerjoin(Roi, Roi.job_id == Job.job_id)
 
-    if employee_id.strip():
-        where_clauses.append("j.employee_id = ?")
-        args.append(sanitize_token(employee_id, "employee"))
+        conditions = []
+        if employee_id.strip():
+            conditions.append(Job.employee_id == sanitize_token(employee_id, "employee"))
+        if status.strip():
+            conditions.append(Job.status == status.strip().lower())
+        if date_from.strip():
+            conditions.append(func.date(Job.created_at) >= date_from.strip())
+        if date_to.strip():
+            conditions.append(func.date(Job.created_at) <= date_to.strip())
 
-    normalized_status = status.strip().lower()
-    if normalized_status:
-        where_clauses.append("j.status = ?")
-        args.append(normalized_status)
+        if conditions:
+            query = query.where(and_(*conditions))
 
-    if date_from.strip():
-        where_clauses.append("SUBSTRING(j.created_at FROM 1 FOR 10) >= ?")
-        args.append(date_from.strip())
+        query = query.group_by(Job.job_id).order_by(Job.created_at.desc())
 
-    if date_to.strip():
-        where_clauses.append("SUBSTRING(j.created_at FROM 1 FOR 10) <= ?")
-        args.append(date_to.strip())
-
-    if where_clauses:
-        query += " WHERE " + " AND ".join(where_clauses)
-
-    query += " GROUP BY j.job_id, j.employee_id, j.source_pdf_name, j.source_pdf_path, j.created_at, j.updated_at, j.status, j.page_count, j.manifest_path, j.slot_summary_path, j.component_summary_path, j.ocr_summary_path, j.excel_path, j.error_message, j.project_number, j.cabinet_name ORDER BY j.created_at DESC "
-
-    with ctx.connect() as conn:
-        rows = conn.execute(query, args).fetchall()
-    return rows
+        results = session.execute(query).all()
+        rows = []
+        for row in results:
+            job = row[0]
+            job_dict = job.to_dict()
+            job_dict["roi_count"] = row[1]
+            job_dict["saved_page_count"] = row[2]
+            rows.append(job_dict)
+        return rows
 
 
 def update_job(ctx: AppContext, job_id: str, **fields: Any) -> None:
     """Update job fields."""
     if not fields:
         return
-    fields["updated_at"] = now_iso()
+    fields["updated_at"] = dt.datetime.now()
     fields = {k: v for k, v in fields.items() if v is not None}
     if not fields:
         return
-    assignments = ", ".join(f"{key} = ?" for key in fields)
-    args = list(fields.values()) + [job_id]
-    with ctx.connect() as conn:
-        conn.execute(f"UPDATE cabinet_extra.jobs SET {assignments} WHERE job_id = ?", args)
+    with ctx.session() as session:
+        job = session.get(Job, job_id)
+        if job:
+            for key, value in fields.items():
+                setattr(job, key, value)
+            session.commit()

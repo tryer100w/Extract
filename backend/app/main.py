@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from .routers import jobs, rois, health, component_mapping
-from .models.schemas import AppContext
+from .core.context import AppContext
 
 import yaml
 

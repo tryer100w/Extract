@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse
 
 from app.core.exceptions import NotFoundError
 
-from ..models.schemas import AppContext
+from ..core.context import AppContext
 from ..services.roi_service import (
     get_job_result,
     get_page_rois,

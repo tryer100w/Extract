@@ -18,6 +18,24 @@ from app.core.logger import get_logger
 logger = get_logger(__name__)
 
 
+def _filter_chinese_chars(text: str) -> str:
+    """过滤掉中文字符，保留英文、数字和符号.
+    
+    Args:
+        text: 原始文本
+        
+    Returns:
+        过滤后的文本（仅包含英文、数字和常用符号）
+    """
+    if not text:
+        return ""
+    # 移除所有中文字符（包括简体和繁体）
+    filtered = re.sub(r'[\u4e00-\u9fff\u3400-\u4dbf]', '', text)
+    # 清理多余的空格
+    filtered = re.sub(r'\s+', ' ', filtered).strip()
+    return filtered
+
+
 class DoubaoAPIError(Exception):
     """豆包 API 调用失败时抛出."""
     pass
@@ -730,10 +748,11 @@ class DoubaoAPIService:
         comp["top_right_corner"] = ""
         
         # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
-        # 在备注中同时显示原始识别到的文字信息（如 L.T 等）
+        # 在备注中同时显示原始识别到的文字信息（如 L.T 等），过滤掉中文字符
         original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""
-        if original_text:
-            comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{original_text}，匹配：{matched_key}）"
+        filtered_text = _filter_chinese_chars(original_text)
+        if filtered_text:
+            comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{filtered_text}，匹配：{matched_key}）"
         else:
             comp["review_reason"] = f"已在元件映射表中找到匹配（匹配：{matched_key}）"
         return comp

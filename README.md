@@ -306,12 +306,101 @@ npm run dev
 
 ### 匹配流程
 
-1. 豆包大模型识别元件文字信息，返回 `matched_mapping_key`
-2. 后端使用该 key 精确查表，命中则自动填充 line1-line4
-3. 精确匹配失败时，使用模糊匹配（至少 2 个连续字符相同视为匹配）
-4. 支持电流/电压数值自动替换（如识别到 630A，则替换映射表中的 800A）
+#### 整体流程图
 
----
+```
+图片识别 → LLM返回matched_mapping_key → 验证LLM匹配 → [通过] 使用LLM结果
+                                              ↓ [拒绝]
+                                         模糊匹配搜索 → [找到] 使用模糊匹配结果
+                                              ↓ [未找到]
+                                         标记为"未匹配到"
+```
+
+#### 第一阶段：文本预处理
+
+从识别结果中提取所有文本字段：
+
+```python
+all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
+# 过滤空值 + 转大写
+```
+
+#### 第二阶段：验证 LLM 返回的匹配键
+
+函数 `_validate_llm_mapping_match()` 执行以下验证：
+
+**步骤1：查找映射条目**
+- 如果 `matched_mapping_key` 在映射表中找不到，尝试忽略空格/制表符差异匹配
+- 找不到 → 验证失败
+
+**步骤2：计算匹配分数**
+
+| 匹配类型 | 分数 | 说明 |
+| -------- | ---- | ---- |
+| 单词匹配 | +2分/词 | 公共词汇（长度≥3字符） |
+| 连续字母匹配 | +5分 | 存在≥2个连续相同字母 |
+| id_text精确匹配 | +8分 | 与id_text完全相同 |
+| specification匹配 | +6分 | 与specification匹配 |
+| 映射字段匹配 | +3分/字段 | line1-4字段有连续匹配 |
+
+**步骤3：验证规则（按优先级）**
+
+| 规则 | 说明 | 不满足则 |
+| ---- | ---- | -------- |
+| 规则0（最高） | 电流电压数值兼容性：两边都有 `\d+[AV]` 但无交集 | 拒绝 |
+| 规则1 | 必须至少有1个≥3字符的公共词 | 继续 |
+| 规则2 | 满足以下之一：① 单词匹配 + (数字匹配 或 ≥3字母连续匹配) ② 精确字段匹配 | 拒绝 |
+| 规则3 | 总分 ≥ 6 | 拒绝 |
+
+**通过条件：**
+
+```python
+is_valid = (
+    (has_word_match and (has_number_match or has_strong_consecutive_match)) or
+    has_exact_match
+) and score >= 6
+```
+
+#### 第三阶段：模糊匹配（回退方案）
+
+函数 `_find_best_mapping_match()` 在映射表全量搜索：
+
+1. 遍历每个映射键，计算匹配分数（规则同上）
+2. 应用相同的验证规则
+3. 返回最高分的匹配项
+
+#### 第四阶段：填充元件信息
+
+**匹配成功时：**
+1. 从映射表获取 line1-line4
+2. **电流替换**：将映射表中的电流值替换为实际检测值（如 800A → 630A）
+3. **电压替换**：将映射表中的电压值替换为实际检测值
+4. 设置 `review_reason`
+
+**匹配失败时：**
+- 设置 `review_reason = "未匹配到"`
+
+#### 匹配示例
+
+| 识别文本 | 映射键 | 结果 | 原因 |
+| -------- | ------ | ---- | ---- |
+| `630A MCCB` | `630A MCCB` | ✅ 通过 | 完全匹配 |
+| `630A MCCB` | `800A MCCB` | ✅ 通过 | 单词匹配 + 数字匹配（电流兼容） |
+| `MCCB 4 POLE` | `MCCB BREAKER` | ✅ 通过 | 单词匹配 + 连续匹配 |
+| `NA 02` | `800A TPN SWITCH` | ❌ 拒绝 | 无公共单词、无连续匹配、电流不兼容 |
+| `指示灯测试` | `LAMP TEST` | ❌ 拒绝 | 中英文无公共单词、无连续字母匹配 |
+
+#### 电流电压替换规则
+
+当识别文本包含电流/电压数值时，自动替换映射表中的对应值：
+
+```
+识别: "630A 4 POLE MCCB"
+映射: "800A 4 POLE MCCB" → line1="800A 4 POLE MCCB"
+结果: line1="630A 4 POLE MCCB"（630A替换800A）
+```
+
+
 
 ## 状态流转
 
@@ -337,6 +426,8 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 系统使用 PostgreSQL 数据库，所有业务表位于 `cabinet_extra` schema 下。连接配置通过环境变量传入（见下文"配置"章节）。
 
+> **注意**：`DB_SCHEMA` 使用通用 SQL 语法（TEXT / INTEGER / REAL / SERIAL），以兼容 PostgreSQL 和 SQLite。实际 PostgreSQL 部署时，`init_db()` 会通过 `CREATE TABLE IF NOT EXISTS` 自动建表。
+
 ### 连接信息
 
 | 项 | 值 |
@@ -350,6 +441,8 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 ### 表结构详解
 
+> **注意**：以下为 PostgreSQL 数据库中的**真实表结构**（查询自 `information_schema`），类型和长度均为实际值。
+
 #### 1. `cabinet_extra.jobs` — 任务表
 
 存储每次图纸处理任务的核心信息，一个任务对应一份 PDF 图纸。
@@ -357,26 +450,26 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | 字段 | 类型 | 约束 | 说明 |
 | ---- | ---- | ---- | ---- |
 | `job_id` | VARCHAR(64) | PRIMARY KEY | 任务 ID，格式 `job_YYYYMMDD_HHMMSS_xxxxxx` |
-| `employee_id` | VARCHAR(64) | NOT NULL | 操作员 ID |
-| `source_pdf_name` | VARCHAR(255) | NOT NULL | 原始 PDF 文件名 |
-| `source_pdf_path` | VARCHAR(1024) | NOT NULL | PDF 存储绝对路径 |
-| `created_at` | TEXT | NOT NULL | 创建时间（ISO 8601） |
-| `updated_at` | TEXT | NOT NULL | 更新时间（ISO 8601） |
-| `status` | TEXT | NOT NULL | 任务状态（见"状态流转"） |
+| `employee_id` | VARCHAR(128) | NOT NULL | 操作员 ID |
+| `source_pdf_name` | VARCHAR(256) | NOT NULL | 原始 PDF 文件名 |
+| `source_pdf_path` | VARCHAR(256) | NOT NULL | PDF 存储绝对路径 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 更新时间 |
+| `status` | VARCHAR(64) | NOT NULL | 任务状态（见"状态流转"） |
 | `page_count` | INTEGER | NOT NULL | PDF 页数 |
-| `pipeline_mode` | TEXT | NOT NULL | 流水线模式（`mock` / `real`） |
-| `manifest_path` | VARCHAR(1024) | | 清单文件路径 |
-| `slot_summary_path` | VARCHAR(1024) | | 仓位审核摘要 JSON 路径 |
-| `component_summary_path` | VARCHAR(1024) | | 元件审核摘要 JSON 路径 |
-| `ocr_summary_path` | VARCHAR(1024) | | OCR 摘要 JSON 路径 |
-| `excel_path` | VARCHAR(1024) | | 导出 Excel 文件路径 |
-| `error_message` | TEXT | | 失败时的错误信息 |
+| `manifest_path` | VARCHAR(256) | | 清单文件路径 |
+| `slot_summary_path` | VARCHAR(256) | | 仓位审核摘要 JSON 路径 |
+| `component_summary_path` | VARCHAR(256) | | 元件审核摘要 JSON 路径 |
+| `ocr_summary_path` | VARCHAR(256) | | OCR 摘要 JSON 路径 |
+| `excel_path` | VARCHAR(256) | | 导出 Excel 文件路径 |
 | `preview_dpi` | INTEGER | NOT NULL | 预览图 DPI（默认 120） |
 | `export_dpi` | INTEGER | NOT NULL | 导出图 DPI（默认 450） |
-| `project_number` | TEXT | | 项目编号 |
-| `cabinet_name` | TEXT | | 柜体名称 |
+| `project_number` | VARCHAR(128) | | 项目编号 |
+| `cabinet_name` | VARCHAR(128) | | 柜体名称 |
 
 **索引**：`job_id` 主键索引。
+
+**注意**：`pipeline_mode` 和 `error_message` 字段在实际数据库中**不存在**。如需使用需通过 `ALTER TABLE` 添加。
 
 #### 2. `cabinet_extra.rois` — ROI 标注表
 
@@ -388,13 +481,13 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
 | `page_index` | INTEGER | NOT NULL | 页码索引（0-based） |
 | `roi_index` | INTEGER | NOT NULL | ROI 序号（页内唯一） |
-| `label` | VARCHAR(128) | NOT NULL | 标签（如 `仓位1`、`仓位2`） |
+| `label` | VARCHAR(32) | NOT NULL | 标签（如 `仓位1`、`仓位2`） |
 | `x0` / `y0` / `x1` / `y1` | INTEGER | NOT NULL | 预览图坐标（像素） |
 | `preview_w` / `preview_h` | INTEGER | NOT NULL | 预览图尺寸 |
-| `pdf_x0` / `pdf_y0` / `pdf_x1` / `pdf_y1` | DOUBLE PRECISION | NOT NULL | PDF 坐标（点） |
-| `artifact_path` | VARCHAR(1024) | | 仓位裁剪图路径 |
-| `created_at` | TEXT | NOT NULL | 创建时间 |
-| `updated_at` | TEXT | NOT NULL | 更新时间 |
+| `pdf_x0` / `pdf_y0` / `pdf_x1` / `pdf_y1` | DOUBLE PRECISION | NOT NULL | PDF 坐标（双精度浮点） |
+| `artifact_path` | VARCHAR(256) | | 仓位裁剪图路径 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 更新时间 |
 
 **唯一约束**：`UNIQUE(job_id, page_index, roi_index)` — 同一任务同一页的 ROI 序号唯一。
 
@@ -408,10 +501,10 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | ---- | ---- | ---- | ---- |
 | `id` | SERIAL | PRIMARY KEY | 自增主键 |
 | `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
-| `log_level` | VARCHAR(32) | NOT NULL | 日志级别（INFO/WARNING/ERROR） |
+| `log_level` | VARCHAR(16) | NOT NULL | 日志级别（INFO/WARNING/ERROR） |
 | `step_name` | VARCHAR(128) | NOT NULL | 步骤名称（如 `slot_yolo`、`component_detect`） |
 | `message` | TEXT | NOT NULL | 日志消息 |
-| `created_at` | TIMESTAMP | DEFAULT now() | 记录时间 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 记录时间 |
 
 **索引**：`job_id` 普通索引（加速按任务查询日志）。
 
@@ -423,6 +516,8 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | ---- | ---- |
 | `job_repository.py` | 任务的增删改查、状态更新、列表查询 |
 | `roi_repository.py` | ROI 的批量插入、按页查询、替换 |
+
+**元件映射表**以 JSON 文件形式存储（路径通过 `config.yaml` 配置），通过 `backend/app/services/component_mapping_service.py` 直接读写管理。
 
 连接管理通过 `AppContext.connect()` → `DatabaseManager` 统一创建，避免在路由层直接操作数据库。
 
@@ -465,7 +560,7 @@ doubao:
 
 proxy:
   enabled: true
-  http: "http://58.252.95.32:80"
+  http: "http://58.220.95.32:80"
 ```
 
 **优先级**：环境变量 > YAML 配置。

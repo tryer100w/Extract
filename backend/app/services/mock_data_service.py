@@ -6,7 +6,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..models.schemas import PIPELINE_SCHEMA_VERSION, contract_artifact_paths, contract_job_meta, artifact_relpath
+from ..models.database import PIPELINE_SCHEMA_VERSION
+from ..core.context import contract_artifact_paths, contract_job_meta, artifact_relpath
 from ..modules.fusion_ocr.router import BREAKER_LABELS, DIRECT_NAME_LABELS, CONTEXT_LABELS, canonical_label
 from ..modules.fusion_ocr.component_name import name_from_ocr, ComponentNameResult
 from ..modules.fusion_ocr.context_binding import bind_compartment

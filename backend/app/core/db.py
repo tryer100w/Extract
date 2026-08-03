@@ -10,6 +10,8 @@ from typing import Any, Optional
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker, Session
 
 from app.core.logger import get_logger
 
@@ -74,14 +76,49 @@ class DatabaseManager:
 
     def __init__(self, db_config: dict[str, Any]):
         self._config = db_config
+        self._engine = None
+        self._session_factory = None
 
     @property
     def config(self) -> dict[str, Any]:
         """获取数据库配置。"""
         return self._config
 
+    @property
+    def engine(self):
+        """获取 SQLAlchemy 引擎."""
+        if self._engine is None:
+            url = (
+                f"postgresql://{self._config.get('user')}:"
+                f"{self._config.get('password', '')}@"
+                f"{self._config.get('host')}:"
+                f"{self._config.get('port')}/"
+                f"{self._config.get('dbname')}"
+            )
+            self._engine = create_engine(
+                url,
+                pool_pre_ping=True,
+                future=True,
+            )
+        return self._engine
+
+    @property
+    def session_factory(self):
+        """获取 Session 工厂."""
+        if self._session_factory is None:
+            self._session_factory = sessionmaker(
+                bind=self.engine,
+                expire_on_commit=False,
+                future=True,
+            )
+        return self._session_factory
+
+    def get_session(self) -> Session:
+        """获取新的 SQLAlchemy Session."""
+        return self.session_factory()
+
     def connect(self) -> PgConnectionWrapper:
-        """创建新的数据库连接。"""
+        """创建新的 psycopg2 数据库连接（保持向后兼容）。"""
         conn = psycopg2.connect(
             host=self._config.get("host"),
             port=self._config.get("port"),
