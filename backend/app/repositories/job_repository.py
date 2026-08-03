@@ -5,52 +5,29 @@ import datetime as dt
 from typing import Any
 
 from sqlalchemy import select, func, and_
-from sqlalchemy.orm import Session
 
-from ..core.utils import sanitize_token
 from ..core.context import AppContext
 from ..models.orm import Job, Roi
 
 
-def create_job_from_upload(
+def create_job(
     ctx: AppContext,
+    job_id: str,
     employee_id: str,
-    filename: str,
-    payload: bytes,
+    source_pdf_name: str,
+    source_pdf_path: str,
+    page_count: int,
     project_number: str = "",
     cabinet_name: str = "",
 ) -> str:
-    """从 PDF 上传创建新任务."""
-    try:
-        import fitz  # PyMuPDF 库
-    except ImportError:
-        raise RuntimeError("PyMuPDF is required. Install pymupdf before running the service.")
-
-    employee_id = sanitize_token(employee_id, "employee")
-    if not payload:
-        raise ValueError("Uploaded PDF is empty.")
-
-    job_id = ctx.build_job_id()
+    """创建任务记录（纯数据库操作）."""
     created_at = dt.datetime.now()
-    root = ctx.job_root(employee_id, created_at.isoformat(), job_id)
-
-    from ..core.utils import ensure_dir
-    for key in ctx.dirs.values():
-        ensure_dir(root / key)
-
-    source_pdf_name = sanitize_token(filename.rsplit(".", 1)[0], "source") + ".pdf"
-    source_pdf_path = root / ctx.dirs["input"] / ctx.config["storage"]["source_pdf_name"]
-    source_pdf_path.write_bytes(payload)
-
-    with fitz.open(source_pdf_path) as doc:
-        page_count = doc.page_count
-
     with ctx.session() as session:
         job = Job(
             job_id=job_id,
             employee_id=employee_id,
             source_pdf_name=source_pdf_name,
-            source_pdf_path=str(source_pdf_path),
+            source_pdf_path=source_pdf_path,
             created_at=created_at,
             updated_at=created_at,
             status="uploaded",
@@ -91,7 +68,7 @@ def list_jobs(
 
         conditions = []
         if employee_id.strip():
-            conditions.append(Job.employee_id == sanitize_token(employee_id, "employee"))
+            conditions.append(Job.employee_id == employee_id.strip())
         if status.strip():
             conditions.append(Job.status == status.strip().lower())
         if date_from.strip():

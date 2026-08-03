@@ -510,16 +510,22 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 ### 数据访问层
 
-数据库访问通过 `backend/app/repositories/` 下的 Repository 模式封装：
+数据库访问通过 `backend/app/repositories/` 下的 Repository 模式封装，遵循严格分层：
+
+```
+Router（HTTP） → Service（业务逻辑） → Repository（纯数据库访问） → PostgreSQL
+```
 
 | Repository | 职责 |
 | ---- | ---- |
-| `job_repository.py` | 任务的增删改查、状态更新、列表查询 |
-| `roi_repository.py` | ROI 的批量插入、按页查询、替换 |
+| `job_repository.py` | 任务记录的创建、查询、更新（纯 CRUD） |
+| `roi_repository.py` | ROI 记录的查询、批量替换、单条更新（纯 CRUD） |
+
+Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、文件读写、坐标映射、状态流转等业务逻辑统一放在 `backend/app/services/` 下的 Service 层。
 
 **元件映射表**以 JSON 文件形式存储（路径通过 `config.yaml` 配置），通过 `backend/app/services/component_mapping_service.py` 直接读写管理。
 
-连接管理通过 `AppContext.connect()` → `DatabaseManager` 统一创建，避免在路由层直接操作数据库。
+连接管理通过 `AppContext.session()` → SQLAlchemy Session 统一创建，Repository 层使用 SQLAlchemy ORM 访问数据库。
 
 ---
 

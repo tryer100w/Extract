@@ -1,22 +1,22 @@
 """Repository layer - data access."""
 from .job_repository import (
-    create_job_from_upload,
+    create_job,
     get_job,
     list_jobs,
     update_job,
 )
 from .roi_repository import (
-    export_rois_and_manifest,
     list_rois,
-    replace_page_rois,
+    replace_rois_for_page,
+    update_roi_artifact_path,
 )
 
 __all__ = [
-    "create_job_from_upload",
+    "create_job",
     "get_job",
     "list_jobs",
     "update_job",
     "list_rois",
-    "replace_page_rois",
-    "export_rois_and_manifest",
+    "replace_rois_for_page",
+    "update_roi_artifact_path",
 ]

@@ -17,8 +17,9 @@ from app.core.exceptions import (
     NotFoundError,
 )
 from app.core.logger import get_logger
+from app.core.utils import ensure_dir, sanitize_token
 from app.repositories import (
-    create_job_from_upload,
+    create_job,
     get_job,
     list_jobs,
 )
@@ -81,9 +82,11 @@ def list_jobs_view(
 ) -> dict:
     """返回前端展示格式的任务列表（含格式化时间）."""
     try:
+        # 清洗查询参数（业务逻辑）
+        employee_id = sanitize_token(employee_id, "") if employee_id else ""
         rows = list_jobs(
             ctx,
-            employee_id=employee_id or "",
+            employee_id=employee_id,
             status=status or "",
             date_from=start_date or "",
             date_to=end_date or "",
@@ -797,16 +800,33 @@ def create_job(
     cabinet_name: str = "",
 ) -> dict:
     """创建新任务（上传 PDF），返回前端展示格式的任务数据."""
-    validate_pdf(payload)
+    page_count = validate_pdf(payload)
 
     try:
-        job_id = create_job_from_upload(
+        employee_id = sanitize_token(employee_id, "employee")
+        if not payload:
+            raise BadRequestError(message="上传的 PDF 为空")
+
+        job_id = ctx.build_job_id()
+        created_at = datetime.now()
+        root = ctx.job_root(employee_id, created_at.isoformat(), job_id)
+
+        for key in ctx.dirs.values():
+            ensure_dir(root / key)
+
+        source_pdf_name = sanitize_token(filename.rsplit(".", 1)[0], "source") + ".pdf"
+        source_pdf_path = root / ctx.dirs["input"] / ctx.config["storage"]["source_pdf_name"]
+        source_pdf_path.write_bytes(payload)
+
+        create_job(
             ctx,
-            employee_id,
-            filename,
-            payload,
-            project_number,
-            cabinet_name,
+            job_id=job_id,
+            employee_id=employee_id,
+            source_pdf_name=source_pdf_name,
+            source_pdf_path=str(source_pdf_path),
+            page_count=page_count,
+            project_number=project_number,
+            cabinet_name=cabinet_name,
         )
         row = get_job(ctx, job_id)
         if not row:

@@ -327,7 +327,7 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
         if current_status not in ("waiting_slot_review", "waiting_component_review", "completed"):
             update_job(ctx, job_id, status="processing_export", error_message=None)
 
-        from ..repositories import export_rois_and_manifest
+        from ..services.roi_service import export_rois_and_manifest
         manifest_path = export_rois_and_manifest(ctx, job_row)
         job_row = get_job(ctx, job_id)
         if job_row is None:
