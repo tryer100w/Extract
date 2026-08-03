@@ -172,7 +172,6 @@ ui-extract-roi-3/
 │   │   │   ├── component_mapping_loader.py # 映射表加载器（线程安全）
 │   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
 │   │   │   ├── local_glm_service.py      # 本地 GLM 模型服务
-│   │   │   ├── minimax_api_service.py    # MiniMax API 服务
 │   │   │   ├── mock_data_service.py      # Mock 数据服务
 │   │   │   ├── pipeline_service.py       # 流水线处理（YOLO + 识别）
 │   │   │   └── roi_service.py            # ROI 标注服务
@@ -306,79 +305,20 @@ npm run dev
 
 ### 匹配流程
 
-#### 整体流程图
+匹配由 `fill_mapping_details()` 统一处理（`backend/app/services/doubao_api_service.py`），采用多层回退策略：
 
-```
-图片识别 → LLM返回matched_mapping_key → 验证LLM匹配 → [通过] 使用LLM结果
-                                              ↓ [拒绝]
-                                         模糊匹配搜索 → [找到] 使用模糊匹配结果
-                                              ↓ [未找到]
-                                         标记为"未匹配到"
-```
+| 层级 | 入口 | 说明 |
+|------|------|------|
+| 1 | `matched_mapping_key` 精确命中 | LLM 返回的键直接在映射表中找到 |
+| 2 | 大小写模糊匹配 | 忽略大小写差异再试 |
+| 3 | id_text/specification 精确优先 | 当 id_text/spec 是更短更精确的映射键时，替代 LLM 的 matched_key |
+| 4 | id_text/specification 回退 | matched_key 不在映射表时，直接用 id_text/spec 查找 |
+| 5 | review_reason 正则提取 | 从 `已在元件映射表中找到匹配（文字信息：xxx）` 中提取文字标识查找 |
+| 6 | 追加 FOR 回退 | spec 不以 FOR/FROM 结尾时，追加 ` FOR` 再匹配（含去电流匹配） |
+| 7 | 前缀匹配 | 短标识符（如 `L1`）匹配完整键（如 `L1（实心圆元件）`） |
+| 8 | `_find_mapping_key()` 模糊匹配 | 去电流/电压后按单词级 token 匹配 |
 
-#### 第一阶段：文本预处理
-
-从识别结果中提取所有文本字段：
-
-```python
-all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
-# 过滤空值 + 转大写
-```
-
-#### 第二阶段：验证 LLM 返回的匹配键
-
-函数 `_validate_llm_mapping_match()` 执行以下验证：
-
-**步骤1：查找映射条目**
-- 如果 `matched_mapping_key` 在映射表中找不到，尝试忽略空格/制表符差异匹配
-- 找不到 → 验证失败
-
-**步骤2：计算匹配分数**
-
-| 匹配类型 | 分数 | 说明 |
-| -------- | ---- | ---- |
-| 单词匹配 | +2分/词 | 公共词汇（长度≥3字符） |
-| 连续字母匹配 | +5分 | 存在≥2个连续相同字母 |
-| id_text精确匹配 | +8分 | 与id_text完全相同 |
-| specification匹配 | +6分 | 与specification匹配 |
-| 映射字段匹配 | +3分/字段 | line1-4字段有连续匹配 |
-
-**步骤3：验证规则（按优先级）**
-
-| 规则 | 说明 | 不满足则 |
-| ---- | ---- | -------- |
-| 规则0（最高） | 电流电压数值兼容性：两边都有 `\d+[AV]` 但无交集 | 拒绝 |
-| 规则1 | 必须至少有1个≥3字符的公共词 | 继续 |
-| 规则2 | 满足以下之一：① 单词匹配 + (数字匹配 或 ≥3字母连续匹配) ② 精确字段匹配 | 拒绝 |
-| 规则3 | 总分 ≥ 6 | 拒绝 |
-
-**通过条件：**
-
-```python
-is_valid = (
-    (has_word_match and (has_number_match or has_strong_consecutive_match)) or
-    has_exact_match
-) and score >= 6
-```
-
-#### 第三阶段：模糊匹配（回退方案）
-
-函数 `_find_best_mapping_match()` 在映射表全量搜索：
-
-1. 遍历每个映射键，计算匹配分数（规则同上）
-2. 应用相同的验证规则
-3. 返回最高分的匹配项
-
-#### 第四阶段：填充元件信息
-
-**匹配成功时：**
-1. 从映射表获取 line1-line4
-2. **电流替换**：将映射表中的电流值替换为实际检测值（如 800A → 630A）
-3. **电压替换**：将映射表中的电压值替换为实际检测值
-4. 设置 `review_reason`
-
-**匹配失败时：**
-- 设置 `review_reason = "未匹配到"`
+**匹配成功后** `_apply_mapping_entry()` 填充 line1-line4 并自动替换电流/电压数值。
 
 #### 匹配示例
 
@@ -665,6 +605,25 @@ pip install mkl==2021.4.0
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-03
+
+- **18:30** — 代码清理：删除 pipeline_service.py 中 4 个死函数（~260 行），映射匹配逻辑已统一迁移至 `fill_mapping_details`
+- **18:00** — 映射匹配逻辑重构：流水线与单仓位后处理对齐（移除 pipeline 中冗余的 `_validate_llm_mapping_match`/`_find_best_mapping_match` 二次匹配，统一由 `fill_mapping_details` 处理）；新增多层回退匹配（id_text/spec 精确优先、review_reason 正则提取、追加 FOR 回退）；`slot_annotation` 字段贯通全链路输出
+- **17:00** — 映射匹配诊断日志：`fill_mapping_details` 未匹配分支新增详细日志（输出 matched_mapping_key/spec/id_text/line_name/review_reason）
+- **16:30** — 流水线后处理清理：移除 pipeline 中冗余的映射匹配逻辑（`_validate_llm_mapping_match`/`_find_best_mapping_match`），统一由 `fill_mapping_details` 处理
+- **16:30** — 修复流水线批量检测（`run_real_component_pipeline`）中 `1`/`2`/`3`/`4`/`T` 等单字符映射键无法填充的问题：`_validate_llm_mapping_match()` 新增"短标识键直接匹配"规则（≤3 字符键在映射表中存在即通过，与 `fill_mapping_details` 一致）；`_find_best_mapping_match()` 支持识别文本整体等于短键时的匹配；同时修复精确字段加分（+8/+6）被错误加给所有映射键的缺陷（改为仅当映射键本身与 id_text/specification 完全一致时加分），避免模糊匹配把普通元件误判为 `1`/`ACB ON`
+- **12:30** — 仓号校正规则：`_correct_slot_code()` 修正 LLM 数字/字母混淆（数字位 `I→1`，字母位 `0→O`、`1→I`，自动补 `#`，支持 3/4 字符如 `#3O`、`#12A`）；修复 `fill_mapping_details` 强制清空 `top_right_corner` 导致线路号丢失的问题
+- **12:00** — 元件检测上下文规则增强（Doubao/minimax prompt + 后端兜底）：① 仓号优先取元件正下方'#数字+字母'文本，否则用仓位右下角仓号；② 仓位存在"三角形内嵌字母R"符号时，该仓位所有元件审核备注追加'白底红字'（slot 级 `slot_annotation` 字段）；③ specification 精简为[电流][极数][类型][FOR/FROM]，去除 D.O.T./括号/SECTION/SET AT 等描述（`_simplify_specification()`）；④ 线路名（前端原"右上角"）取仓位正上方/正下方中间的字母+数字组合（如 T3GN5、DB-LG-AC-A3、P18N2、E9）。不引入 OCR
+- **11:50** — 映射表数据整理：59 条 line2 为空的映射项，将 line3 内容上移至 line2、line3 置空
+- **11:45** — 重建 100A/100V 系列映射项 48 条：text_info = `100A DP ACB FOR 100A`（含末尾数值）、line1 同 text_info、line2 = 中文释义（如 `100A 二極空氣斷路器供`），删除旧格式（不带末尾数值）48 条
+- **11:15** — 映射表并发丢项修复：create/update/delete 加线程锁 + 跨进程文件锁（msvcrt/fcntl），保存改为原子写入（临时文件 + os.replace），并恢复被并发覆盖丢失的 13 项（630A MCCB、DPA、CDG31、CDG11、6TPFC、RELEASE、BYPASS、1000A TPN D.O.T. ACB 等）
+- **09:00** — 重复自动检测修复：`ComponentReviewView` 检测完成后同步 `setComponentData` 缓存，`loadComponentData` 缓存为空时强制从后端刷新，避免从结果页返回时命中空缓存而重复触发元件检测
+- **08:50** — 恢复 `backend/app/modules/fusion_ocr` 模块（eab25d1 误删，导致 slot 去重/OCR/mock 服务 `ModuleNotFoundError`），删除误带回的无引用 verify_slots 模块
+- **08:40** — 上传 PDF 失败修复：`job_service.create_job` 与 repository 层 `create_job` 同名遮蔽，改为别名 `repo_create_job` 导入
+- **08:30** — Doubao 元件检测并发优化：单次 API 调用最多 4 张图（`extract_components_multi_slot`），并行线程 4 个，图片不够按实际数量
+
+---
 
 ### 2026-07-31
 

@@ -1,8 +1,11 @@
 """元件映射表服务 - 封装映射表的读写业务逻辑."""
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -20,6 +23,44 @@ logger = get_logger(__name__)
 # 缓存
 _mapping_cache: Dict[str, Dict[str, str]] = {}
 _cache_timestamp: float = 0
+
+# 线程锁：保护同进程内"读-改-写"映射表操作的原子性
+_MAPPING_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _mapping_file_lock() -> None:
+    """跨进程文件锁：防止多进程/多实例并发修改映射表导致丢项。
+
+    使用系统临时目录下的锁文件，Windows 用 msvcrt，Linux 用 fcntl。
+    """
+    mapping_path = _get_mapping_file_path()
+    lock_path = Path(tempfile.gettempdir()) / "ui_extract_roi_mapping.lock"
+    fh = open(lock_path, "a+")
+    try:
+        # Windows msvcrt.locking 要求文件非空才能加锁
+        if fh.seek(0, os.SEEK_END) == 0:
+            fh.write(" ")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            fh.close()
 
 
 def _get_mapping_file_path() -> Path:
@@ -101,7 +142,10 @@ def save_component_mapping(mapping: Dict[str, Dict[str, str]]) -> None:
             lines.append("")
             idx += 1
 
-    mapping_path.write_text("\n".join(lines), encoding="utf-8")
+    # 原子写入：先写临时文件再替换，避免写入中断导致文件损坏/清空
+    tmp_path = mapping_path.with_name(mapping_path.name + ".tmp")
+    tmp_path.write_text("\n".join(lines), encoding="utf-8")
+    os.replace(tmp_path, mapping_path)
     _cache_timestamp = 0
     logger.info(f"Mapping Saved {len(mapping)} items to {mapping_path}")
 
@@ -149,24 +193,26 @@ def create_mapping_item(item: MappingItemCreate) -> MappingItem:
     if not item.text_info:
         raise BadRequestError(message="文字信息不能为空")
 
-    mapping = load_component_mapping()
+    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
+    with _MAPPING_LOCK, _mapping_file_lock():
+        mapping = load_component_mapping()
 
-    for key in mapping:
-        if mapping[key].get("text_info") == item.text_info:
-            raise BadRequestError(message="该文字信息已存在")
+        for key in mapping:
+            if mapping[key].get("text_info") == item.text_info:
+                raise BadRequestError(message="该文字信息已存在")
 
-    new_id = len(mapping)
+        new_id = len(mapping)
 
-    mapping[item.text_info] = {
-        "text_info": item.text_info,
-        "feature": item.feature,
-        "line1": item.line1,
-        "line2": item.line2,
-        "line3": item.line3,
-        "line4": item.line4,
-    }
+        mapping[item.text_info] = {
+            "text_info": item.text_info,
+            "feature": item.feature,
+            "line1": item.line1,
+            "line2": item.line2,
+            "line3": item.line3,
+            "line4": item.line4,
+        }
 
-    save_component_mapping(mapping)
+        save_component_mapping(mapping)
 
     return MappingItem(
         id=str(new_id),
@@ -181,36 +227,38 @@ def create_mapping_item(item: MappingItemCreate) -> MappingItem:
 
 def update_mapping_item(item_id: str, item: MappingItemUpdate) -> MappingItem:
     """更新映射项."""
-    mapping = load_component_mapping()
+    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
+    with _MAPPING_LOCK, _mapping_file_lock():
+        mapping = load_component_mapping()
 
-    target_key = _resolve_mapping_key_by_id(mapping, item_id)
-    if not target_key:
-        raise NotFoundError(message="映射项不存在")
+        target_key = _resolve_mapping_key_by_id(mapping, item_id)
+        if not target_key:
+            raise NotFoundError(message="映射项不存在")
 
-    current_item = mapping[target_key]
+        current_item = mapping[target_key]
 
-    if item.text_info is not None and item.text_info != current_item["text_info"]:
-        for key in mapping:
-            if key != target_key and mapping[key].get("text_info") == item.text_info:
-                raise BadRequestError(message="该文字信息已存在")
-        old_key = target_key
-        target_key = item.text_info
-        current_item["text_info"] = item.text_info
-        mapping[target_key] = current_item
-        del mapping[old_key]
+        if item.text_info is not None and item.text_info != current_item["text_info"]:
+            for key in mapping:
+                if key != target_key and mapping[key].get("text_info") == item.text_info:
+                    raise BadRequestError(message="该文字信息已存在")
+            old_key = target_key
+            target_key = item.text_info
+            current_item["text_info"] = item.text_info
+            mapping[target_key] = current_item
+            del mapping[old_key]
 
-    if item.feature is not None:
-        current_item["feature"] = item.feature
-    if item.line1 is not None:
-        current_item["line1"] = item.line1
-    if item.line2 is not None:
-        current_item["line2"] = item.line2
-    if item.line3 is not None:
-        current_item["line3"] = item.line3
-    if item.line4 is not None:
-        current_item["line4"] = item.line4
+        if item.feature is not None:
+            current_item["feature"] = item.feature
+        if item.line1 is not None:
+            current_item["line1"] = item.line1
+        if item.line2 is not None:
+            current_item["line2"] = item.line2
+        if item.line3 is not None:
+            current_item["line3"] = item.line3
+        if item.line4 is not None:
+            current_item["line4"] = item.line4
 
-    save_component_mapping(mapping)
+        save_component_mapping(mapping)
 
     return MappingItem(
         id=item_id,
@@ -225,11 +273,14 @@ def update_mapping_item(item_id: str, item: MappingItemUpdate) -> MappingItem:
 
 def delete_mapping_item(item_id: str) -> None:
     """删除映射项."""
-    mapping = load_component_mapping()
+    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
+    with _MAPPING_LOCK, _mapping_file_lock():
+        mapping = load_component_mapping()
 
-    target_key = _resolve_mapping_key_by_id(mapping, item_id)
-    if not target_key:
-        raise NotFoundError(message="映射项不存在")
+        target_key = _resolve_mapping_key_by_id(mapping, item_id)
+        if not target_key:
+            raise NotFoundError(message="映射项不存在")
 
-    del mapping[target_key]
-    save_component_mapping(mapping)
+        del mapping[target_key]
+
+        save_component_mapping(mapping)

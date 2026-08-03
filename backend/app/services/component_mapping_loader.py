@@ -228,7 +228,7 @@ def load_component_mapping(mapping_path: Path) -> Dict[str, Dict[str, str]]:
                 if match:
                     entry["top_left_corner"] = match.group(1).strip()
             elif "右上角" in line:
-                match = re.search(r"右上角备注？：?\s*(.+)", line)
+                match = re.search(r"右上角备注：?\s*(.+)", line)
                 if match:
                     entry["top_right_corner"] = match.group(1).strip()
 

@@ -52,11 +52,6 @@ _SYNONYM_MAP = {
 }
 
 
-def _extract_english(s: str) -> str:
-    """提取字符串中的连续英文字母，忽略中文、数字、空格等。"""
-    return ''.join(re.findall(r'[A-Z]+', s.upper()))
-
-
 def _normalize_component_text(text: str) -> str:
     """归一化文本：转大写、替换同义词。"""
     result = text.strip().upper()
@@ -65,242 +60,86 @@ def _normalize_component_text(text: str) -> str:
     return result
 
 
-def _has_consecutive_match(s1: str, s2: str, min_len: int = 2) -> bool:
-    """检查是否存在至少min_len个连续英文字母相同（忽略中文、数字、空格）。"""
-    eng1 = _extract_english(s1)
-    eng2 = _extract_english(s2)
-    if len(eng1) < min_len or len(eng2) < min_len:
-        return False
-    for i in range(len(eng1) - min_len + 1):
-        if eng1[i:i + min_len] in eng2:
-            return True
-    return False
+def _simplify_specification(text: str) -> str:
+    """精简规格型号文本，按顺序提取关键信息并用空格连接。
 
-
-def _validate_llm_mapping_match(
-    llm_key: str,
-    component_mapping: dict,
-    all_texts: list,
-    id_text: str = '',
-    specification: str = '',
-) -> tuple:
-    """验证 LLM 返回的匹配键是否合理。
-
-    Returns:
-        tuple: (is_valid: bool, validated_key: str or None, score: int, reason: str)
+    提取顺序：电流/电压数值+单位、极数、元件类型、关系词（FOR/FROM）。
+    若四项均未提取到，则返回去除首尾空白后的原始文本。
     """
-    if not llm_key or llm_key not in component_mapping:
-        # 尝试模糊匹配映射表中的键
-        normalized_llm_key = llm_key.strip().upper().replace("  ", " ").replace("\t", " ")
-        for mapping_key in component_mapping:
-            normalized_map_key = mapping_key.strip().upper().replace("  ", " ").replace("\t", " ")
-            if normalized_llm_key == normalized_map_key:
-                llm_key = mapping_key
-                break
-        else:
-            return False, None, 0, "LLM返回的matched_mapping_key在映射表中找不到"
+    text = (text or "").strip()
+    if not text:
+        return ""
+    parts = []
 
-    # 验证：计算匹配分数
-    normalized_key = _normalize_component_text(llm_key)
-    key_words = set(normalized_key.split())
+    # 规则1：电流/电压数值+单位，取第一处，规范为无空格大写，如 '3200A'
+    m = re.search(r'\d+\s*[AV]\b', text, re.IGNORECASE)
+    if m:
+        parts.append(re.sub(r'\s+', '', m.group(0)).upper())
 
-    # 收集所有有意义的公共词匹配（用于最终验证）
-    all_meaningful_words = set()
-    
-    score = 0
-    for text in all_texts:
-        if not text:
-            continue
-        normalized_text = _normalize_component_text(text)
-        text_words = set(normalized_text.split())
+    # 规则2：极数，'4 POLE' 统一为 '4 POLE'，'TPN'/'DP' 统一转大写
+    if re.search(r'\b4\s*POLE\b', text, re.IGNORECASE):
+        parts.append('4 POLE')
+    elif re.search(r'\bTPN\b', text, re.IGNORECASE):
+        parts.append('TPN')
+    elif re.search(r'\bDP\b', text, re.IGNORECASE):
+        parts.append('DP')
 
-        # 公共词匹配
-        common_words = key_words & text_words
-        meaningful_words = {w for w in common_words if len(w) >= 3}
-        if meaningful_words:
-            score += len(meaningful_words) * 2
-            all_meaningful_words.update(meaningful_words)
+    # 规则3：元件类型，统一转大写，'F SW'/'F.SW'/'F/SW' 统一为 'F/SW'
+    m = re.search(r'\b(ACB|MCCB|F/SW|F\s*SW|F\.SW|SWITCH|SW)\b', text, re.IGNORECASE)
+    if m:
+        kind = m.group(1).upper()
+        if kind in ('F/SW', 'F SW', 'F.SW'):
+            kind = 'F/SW'
+        parts.append(kind)
 
-        # 连续字母匹配
-        if _has_consecutive_match(normalized_text, normalized_key):
-            score += 5
+    # 规则4：关系词 FOR/FROM，取第一个转大写，只保留词本身
+    m = re.search(r'\b(FOR|FROM)\b', text, re.IGNORECASE)
+    if m:
+        parts.append(m.group(1).upper())
 
-        # 精确字段匹配
-        if id_text and text == id_text.upper():
-            score += 8
-        if specification and text == specification.upper():
-            score += 6
-
-    # 验证映射表字段值与识别文本的匹配度
-    entry = component_mapping[llm_key]
-    for field in ['line1', 'line2', 'line3', 'line4']:
-        field_value = entry.get(field, '').upper()
-        if field_value and field_value not in ('NULL', '无', ''):
-            for text in all_texts:
-                if text and _has_consecutive_match(_normalize_component_text(text), field_value):
-                    score += 3
-
-    # 验证规则0：电流电压数值兼容性检查（最高优先级）
-    # 如果识别文本包含电流电压数值，而映射条目也包含，则必须有交集
-    all_text_numbers = set()
-    for text in all_texts:
-        if text:
-            all_text_numbers.update(re.findall(r'\d+[AV]', text.upper()))
-    key_numbers = set(re.findall(r'\d+[AV]', llm_key.upper()))
-    
-    # 如果两边都有数字但没有交集，则不匹配
-    if all_text_numbers and key_numbers and not (all_text_numbers & key_numbers):
-        return False, None, score, (
-            f"验证失败：电流电压数值不匹配 "
-            f"(识别文本中的数值={all_text_numbers}, 映射条目中的数值={key_numbers})"
-        )
-
-    # 验证规则1：必须有至少一个完整单词匹配（长度>=3）
-    has_word_match = len(all_meaningful_words) > 0
-
-    # 验证规则2：检查是否有电流电压数字匹配
-    has_number_match = bool(all_text_numbers & key_numbers)
-
-    # 验证规则3：检查是否有连续3个字母以上的匹配（更严格）
-    has_strong_consecutive_match = False
-    for text in all_texts:
-        if not text:
-            continue
-        eng_text = _extract_english(text)
-        eng_key = _extract_english(llm_key)
-        if len(eng_text) >= 3 and len(eng_key) >= 3:
-            if _has_consecutive_match(text, llm_key, min_len=3):
-                has_strong_consecutive_match = True
-                break
-
-    # 最终验证：
-    # 至少满足以下条件之一：
-    # 1. 有完整单词匹配 AND (有数字匹配 或 有强连续匹配)
-    # 2. 有精确字段匹配（score中已包含 +8 或 +6）
-    has_exact_match = any(
-        (id_text and text == id_text.upper()) or 
-        (specification and text == specification.upper())
-        for text in all_texts
-    )
-    
-    is_valid = (
-        (has_word_match and (has_number_match or has_strong_consecutive_match)) or
-        has_exact_match
-    )
-
-    if not is_valid:
-        return False, None, score, (
-            f"验证失败：识别文本与映射条目'{llm_key}'无有效匹配 "
-            f"(单词匹配={has_word_match}, 数字匹配={has_number_match}, "
-            f"强连续匹配={has_strong_consecutive_match}, 精确匹配={has_exact_match}, score={score})"
-        )
-
-    # 分数阈值检查
-    if score < 6:
-        return False, None, score, f"验证失败：匹配分数过低（score={score}）"
-
-    return True, llm_key, score, "验证通过"
+    # 若四项均未提取到，返回原始文本（去除首尾空白）
+    if not parts:
+        return text
+    return ' '.join(parts)
 
 
-def _find_best_mapping_match(
-    component_mapping: dict,
-    all_texts: list,
-    id_text: str = '',
-    specification: str = '',
-) -> tuple:
-    """在映射表中查找最佳匹配。
+def _correct_slot_code(text: str) -> str:
+    """校正仓号识别错误：数字与字母混淆。
 
-    Returns:
-        tuple: (matched_key: str or None, best_score: int)
+    仓号规范为 '#数字+字母'（数字可为1-2位，如 #3B、#12A），LLM 识别时易混淆：
+    - '#3O' 被识别成 '#30'（字母O误为数字0）
+    - '#7I' 被识别成 '#71'（字母I误为数字1）
+    - '#1B' 被识别成 'IB'（数字1误为字母I，且丢失#号）
+    - '#12A' 的字母位同理可能被误识
+
+    校正规则（按位置）：
+    - 数字位（第2个字符至倒数第2个字符）：'I' -> '1'
+    - 字母位（最后一个字符）：'0' -> 'O'，'1' -> 'I'
+    同时保证以 '#' 开头（识别时可能丢失）。
     """
-    if not component_mapping or not all_texts:
-        return None, 0
+    value = (text or "").strip().upper()
+    if not value:
+        return text or ""
+    # 只保留 # 字母数字（去除括号等多余符号）
+    compact = re.sub(r'[^#A-Z0-9]', '', value)
+    if not compact:
+        return text or ""
+    # 确保以 # 开头（识别时可能丢失 # 号）
+    if compact[0] != '#':
+        compact = '#' + compact
+    chars = list(compact)
+    # 数字位（第2个字符至倒数第2个字符）：I -> 1
+    for i in range(1, len(chars) - 1):
+        if chars[i] == 'I':
+            chars[i] = '1'
+    # 字母位（最后一个字符）：0 -> O，1 -> I
+    if len(chars) >= 2:
+        if chars[-1] == '0':
+            chars[-1] = 'O'
+        elif chars[-1] == '1':
+            chars[-1] = 'I'
+    return ''.join(chars)
 
-    best_key = None
-    best_score = 0
-
-    for mapping_key in component_mapping:
-        normalized_key = _normalize_component_text(mapping_key)
-        key_words = set(normalized_key.split())
-
-        # 收集有意义的公共词
-        all_meaningful_words = set()
-        score = 0
-        
-        for text in all_texts:
-            if not text:
-                continue
-            normalized_text = _normalize_component_text(text)
-            text_words = set(normalized_text.split())
-
-            common_words = key_words & text_words
-            meaningful_words = {w for w in common_words if len(w) >= 3}
-            if meaningful_words:
-                score += len(meaningful_words) * 2
-                all_meaningful_words.update(meaningful_words)
-
-            if _has_consecutive_match(normalized_text, normalized_key):
-                score += 5
-
-            if id_text and text == id_text.upper():
-                score += 8
-            if specification and text == specification.upper():
-                score += 6
-
-        # 验证映射表字段值与识别文本的匹配度
-        entry = component_mapping[mapping_key]
-        for field in ['line1', 'line2', 'line3', 'line4']:
-            field_value = entry.get(field, '').upper()
-            if field_value and field_value not in ('NULL', '无', ''):
-                for text in all_texts:
-                    if text and _has_consecutive_match(_normalize_component_text(text), field_value):
-                        score += 3
-
-        # 验证规则0：电流电压数值兼容性检查（最高优先级）
-        all_text_numbers = set()
-        for text in all_texts:
-            if text:
-                all_text_numbers.update(re.findall(r'\d+[AV]', text.upper()))
-        key_numbers = set(re.findall(r'\d+[AV]', mapping_key.upper()))
-        
-        # 如果两边都有数字但没有交集，则跳过此映射条目
-        if all_text_numbers and key_numbers and not (all_text_numbers & key_numbers):
-            continue
-
-        # 严格验证规则
-        has_word_match = len(all_meaningful_words) > 0
-        has_number_match = bool(all_text_numbers & key_numbers)
-
-        # 检查强连续匹配（3个字母以上）
-        has_strong_consecutive_match = False
-        for text in all_texts:
-            if not text:
-                continue
-            eng_text = _extract_english(text)
-            eng_key = _extract_english(mapping_key)
-            if len(eng_text) >= 3 and len(eng_key) >= 3:
-                if _has_consecutive_match(text, mapping_key, min_len=3):
-                    has_strong_consecutive_match = True
-                    break
-
-        # 检查精确匹配
-        has_exact_match = any(
-            (id_text and text == id_text.upper()) or 
-            (specification and text == specification.upper())
-            for text in all_texts
-        )
-
-        # 最终验证条件
-        is_valid = (
-            (has_word_match and (has_number_match or has_strong_consecutive_match)) or
-            has_exact_match
-        )
-
-        if is_valid and score > best_score and score >= 6:
-            best_score = score
-            best_key = mapping_key
-
-    return best_key, best_score
 
 
 def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
@@ -702,22 +541,9 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
 
 
 def _get_component_api_service(config: dict, api_provider: str):
-    """根据配置创建元件检测API服务."""
-    from .minimax_api_service import create_minimax_service
+    """根据配置创建元件检测API服务。统一使用 doubao，minimax 已弃用."""
     from .doubao_api_service import create_doubao_service
-
-    if api_provider == "minimax":
-        return create_minimax_service(config)
-    else:
-        return create_doubao_service(config)
-
-
-def _detect_single_slot(api_service, crop_path: Path, component_mapping: dict, slot_id: str) -> dict:
-    """辅助函数：检测单个仓位的元件（用于并行处理）."""
-    result = api_service.extract_components_from_image(
-        crop_path, component_mapping=component_mapping, use_keys_only=True
-    )
-    return {"slot_id": slot_id, **result}
+    return create_doubao_service(config)
 
 
 def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
@@ -804,56 +630,62 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         "crop_abs_path": crop_abs_path,
                     })
     
-    provider_name = "MiniMax" if api_provider == "minimax" else "Doubao"
+    provider_name = "Doubao"
     
     results = {}
     
-    # 从配置读取批大小，默认为4
-    batch_size = int(ctx.config.get("pipeline", {}).get("component_batch_size", 4))
-    
     if api_provider == "doubao":
         total = len(slot_tasks)
-        total_batches = (total + batch_size - 1) // batch_size
-        
-        logger.info(f"Doubao 开始批量检测: 共 {total} 个仓位，分为 {total_batches} 批，每批 {batch_size} 个")
-        
-        # 分批处理
-        for batch_idx in range(total_batches):
-            start = batch_idx * batch_size
-            end = min(start + batch_size, total)
-            batch_tasks = slot_tasks[start:end]
-            
-            logger.info(f"Doubao 批次 {batch_idx + 1}/{total_batches}: 处理第 {start + 1}-{end} 个仓位")
-            
-            # 使用线程池并行处理当前批次
-            with ThreadPoolExecutor(max_workers=batch_size) as executor:
-                future_to_slot = {}
-                for task in batch_tasks:
-                    slot_id = task["slot_id"]
-                    crop_path = task["crop_abs_path"]
-                    future = executor.submit(
-                        _detect_single_slot, api_service, crop_path, component_mapping, slot_id
-                    )
-                    future_to_slot[future] = slot_id
-                
-                # 收集当前批次的结果
-                for future in as_completed(future_to_slot):
-                    slot_id = future_to_slot[future]
-                    try:
-                        slot_result = future.result()
-                        # 填充映射详情
-                        filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
-                        slot_result = filled.get(slot_id, slot_result)
-                        results[slot_id] = slot_result
-                    except Exception as exc:
-                        logger.error(f"Doubao 批次 {batch_idx + 1} 仓位 {slot_id} 检测异常: {exc}")
-                        results[slot_id] = {"slot_id": slot_id, "error": str(exc), "components": []}
-            
-            logger.info(f"Doubao 批次 {batch_idx + 1}/{total_batches} 完成")
-            # 批次间短暂延迟，避免API限流
-            if batch_idx < total_batches - 1:
-                time.sleep(1)
-        
+        # 单次 API 调用最多识别的图片数，默认4（图片不够时按实际数量）
+        max_images_per_request = int(ctx.config.get("pipeline", {}).get("component_batch_size", 4))
+        # 并行调用 API 的线程数
+        parallel_workers = 4
+
+        # 将仓位按每 max_images_per_request 个一组切分，每组对应一次多图 API 调用
+        groups = [
+            slot_tasks[i:i + max_images_per_request]
+            for i in range(0, total, max_images_per_request)
+        ]
+
+        logger.info(
+            f"Doubao 开始批量检测: 共 {total} 个仓位，"
+            f"单次调用最多 {max_images_per_request} 张图，共 {len(groups)} 组，并行线程数 {parallel_workers}"
+        )
+
+        def process_group(group_tasks: list) -> dict:
+            """处理一组仓位：单次 API 调用识别该组所有图片."""
+            image_paths = [task["crop_abs_path"] for task in group_tasks]
+            slot_ids = [task["slot_id"] for task in group_tasks]
+            try:
+                return api_service.extract_components_multi_slot(
+                    image_paths,
+                    slot_ids,
+                    component_mapping=component_mapping,
+                    max_images_per_request=max_images_per_request,
+                )
+            except Exception as exc:
+                logger.error(f"Doubao 多图组检测异常: {exc}")
+                return {sid: {"slot_id": sid, "error": str(exc), "components": []} for sid in slot_ids}
+
+        # 使用线程池并行处理各组（并行数=parallel_workers）
+        with ThreadPoolExecutor(max_workers=parallel_workers) as executor:
+            future_to_group = {
+                executor.submit(process_group, group): group for group in groups
+            }
+            for future in as_completed(future_to_group):
+                try:
+                    group_results = future.result()
+                    # 填充映射详情（line1-line4）
+                    filled = api_service.fill_mapping_details(group_results, component_mapping)
+                    results.update(filled)
+                except Exception as exc:
+                    logger.error(f"Doubao 并行组处理异常: {exc}")
+                    for task in future_to_group[future]:
+                        slot_id = task["slot_id"]
+                        results.setdefault(
+                            slot_id, {"slot_id": slot_id, "error": str(exc), "components": []}
+                        )
+
         logger.info(f"Doubao 批量检测完成: 共 {total} 个仓位")
     else:
         image_paths = [task["crop_abs_path"] for task in slot_tasks]
@@ -882,7 +714,10 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                 continue
                 
             result = results[slot_id]
-            
+
+            # 读取 slot 级注解（如'白底红字'等人工标注信息）
+            slot_annotation = str(result.get("slot_annotation", "") or "").strip()
+
             if "error" in result:
                 logger.error(f"[{provider_name}] Error for {slot_id}: {result['error']}")
                 runtime_notes.append(f"{provider_name} failed for {slot_id}: {result['error']}")
@@ -898,73 +733,34 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     line2 = comp.get("line2", "").strip()
                     line3 = comp.get("line3", "").strip()
                     line4 = comp.get("line4", "").strip()
-                    matched_mapping_key = comp.get("matched_mapping_key", "").strip()
                     top_left_corner = comp.get("top_left_corner", "").strip()
-                    top_right_corner = comp.get("top_right_corner", "").strip()
+                    # 线路名字段暂时不使用，强制清空
+                    top_right_corner = ""
                     review_reason = comp.get("review_reason", "").strip()
 
-                    # 构建所有识别文本列表
-                    all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
-                    all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
-                    
-                    matched_key = None
-                    best_score = 0
-                    
-                    # 步骤1：验证 LLM 返回的 matched_mapping_key
-                    if component_mapping and matched_mapping_key:
-                        is_valid, validated_key, score, reason = _validate_llm_mapping_match(
-                            matched_mapping_key, component_mapping, all_texts, id_text, specification
-                        )
-                        if is_valid:
-                            matched_key = validated_key
-                            best_score = score
-                            logger.info(f"[{api_provider}] Mapping Match LLM返回的匹配验证通过: matched_key='{matched_key}', score={score}")
-                        else:
-                            logger.warning(f"[{api_provider}] Mapping Match LLM返回的匹配验证失败: {reason}")
-                            logger.info(f"[{api_provider}] Mapping Match 将尝试模糊匹配作为回退")
-                    
-                    # 步骤2：如果没有有效匹配，执行模糊匹配
-                    if component_mapping and not matched_key:
-                        matched_key, best_score = _find_best_mapping_match(
-                            component_mapping, all_texts, id_text, specification
-                        )
-                        if matched_key:
-                            logger.info(f"[{api_provider}] Mapping Match 模糊匹配找到结果: matched_key='{matched_key}', score={best_score}")
-                        else:
-                            logger.info(f"[{api_provider}] Mapping Match 模糊匹配未找到匹配")
-                    
-                    # 步骤3：使用匹配结果填充元件信息
-                    if matched_key:
-                        mapping_entry = component_mapping[matched_key]
-                        map_line1 = mapping_entry.get("line1", "").replace("NULL", "").replace("null", "")
-                        map_line2 = mapping_entry.get("line2", "").replace("NULL", "").replace("null", "")
-                        map_line3 = mapping_entry.get("line3", "").replace("NULL", "").replace("null", "")
-                        map_line4 = mapping_entry.get("line4", "").replace("NULL", "").replace("null", "")
-                        logger.info(f"[{api_provider}] Mapping Match Found match for '{matched_key}': line1='{map_line1}', line2='{map_line2}', line3='{map_line3}', line4='{map_line4}'")
-                        
-                        # 电流电压数值替换
-                        current_match = re.search(r'(\d+A)', specification)
-                        if current_match:
-                            actual_current = current_match.group(1)
-                            map_line1 = re.sub(r'\d+A', actual_current, map_line1)
-                            map_line3 = re.sub(r'\d+A', actual_current, map_line3)
-                        
-                        line1 = map_line1
-                        line2 = map_line2
-                        line3 = map_line3
-                        line4 = map_line4
-                        if not review_reason:
-                            review_reason = f"已在元件映射表中找到匹配（文字信息：{matched_key}）"
-                    else:
-                        logger.info(f"[{api_provider}] Mapping Match No match found for id_text='{id_text}', line_name='{line_name}', specification='{specification}'")
-                        if not review_reason:
-                            review_reason = "未匹配到"
+                    # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
+                    id_text = _correct_slot_code(id_text)
+                    top_left_corner = _correct_slot_code(top_left_corner)
 
+                    # 规格型号精简：用精简结果覆盖原 specification（用于后续匹配、line1 填充与输出）
+                    simplified_spec = _simplify_specification(specification)
+                    if simplified_spec:
+                        specification = simplified_spec
+
+                    # 线路名字段暂时不使用，已在上方强制清空
+
+                    # 回退逻辑（与单仓位 _process_detected_components 保持一致）：
+                    # fill_mapping_details 已完成映射匹配与 line1-4 填充，此处仅做字段清理与回退
                     if specification and not line1:
                         line1 = specification
 
-                    if not top_left_corner:
+                    # top_left_corner 校验回退：为空或不符合 '#数字+字母' 格式时回退为 id_text
+                    if not top_left_corner or not re.match(r'^#[0-9]+[A-Za-z]$', top_left_corner):
                         top_left_corner = id_text
+
+                    # 白底红字：slot 级注解包含'白底红字'时追加到 review_reason 末尾（避免重复）
+                    if slot_annotation and '白底红字' in slot_annotation and not review_reason.endswith('白底红字'):
+                        review_reason = (review_reason + '；白底红字') if review_reason else '白底红字'
 
                     if not specification and not id_text and not line1:
                         logger.info(f"Filter Skipping completely empty component")
@@ -1008,6 +804,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "slot_index": slot_record["slot_index"],
             "component_count": len(component_detections),
             "detections": component_detections,
+            "slot_annotation": slot_annotation,
         })
 
     roi_results = list(roi_results_dict.values())

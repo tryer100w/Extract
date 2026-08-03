@@ -139,22 +139,23 @@ class DoubaoAPIService:
         prompt = f"""你是一个电气柜图纸分析专家。请分析这张电气柜仓位图片，提取其中的元件信息。
 
 重要规则：
-1. top_left_corner为仓号，一般在该仓位图片的右下角
-2. top_right_corner为线路编号标识，一般为空，除非在仓位检测到T1F01、T1N03、F1这种独立存在的文字，作为右上角字段的值返回
-3. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
-4. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
-5. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
-6. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
-7. 识别必须完整准确：仔细查看图片中的每个角落，不要遗漏任何元件，特别是像L1、L2、L3、H、T、1、2、3、4、L.T等小型元件或单字符元件
-8. 对于L1、L2、L3等小型元件，必须仔细区分它们的特征（如BEFORE SW.实心黑色圆形、AFTER SW.空心白色圆形等），并在映射表中找到精确匹配
-9. 对于指示灯类元件（1、2、3、4、N、E、H、T、PO、RUN、STOP等），必须仔细查看图片中的文字标识
-10. 如果在映射表中找到了匹配，matched_mapping_key必须与映射表中的关键字完全一致；line1-line4暂时留空，后台会自动填充
-11. 电流电压数值匹配规则：对于800A、630A、400A、160A、100V、200V等电流电压数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流电压数值不同，则视为匹配成功，使用图片中识别到的实际电流电压数值替换映射表中的数值
-12. 不要返回不存在的元件信息
-13. 注意，仓号只能为'#'+数字的形式,如'#1H'、'#2A'等
-14. 被矩形包围的'A'和'V'不要识别为电流表和电压表。
-15. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
-16. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
+1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方或元件内部是否有符合'#数字+字母'格式的仓号（包括(#3B)这样被括号包起来的形式），若有则该元件top_left_corner就填它（去掉括号后只保留#3B）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
+2. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
+3. slot_annotation为白底红字标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母R**的符号（包括'⚠'或带边框的警示三角内嵌R），则该仓位的slot_annotation填'白底红字'，否则填空字符串。**关键判断依据**：三角R符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记
+4. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
+5. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
+7. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
+8. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
+9. 识别必须完整准确：仔细查看图片中的每个角落，不要遗漏任何元件，特别是像L1、L2、L3、H、T、1、2、3、4、L.T等小型元件或单字符元件
+10. 对于L1、L2、L3等小型元件，必须仔细区分它们的特征（如BEFORE SW.实心黑色圆形、AFTER SW.空心白色圆形等），并在映射表中找到精确匹配
+11. 对于指示灯类元件（1、2、3、4、N、E、H、T、PO、RUN、STOP等），必须仔细查看图片中的文字标识
+12. 如果在映射表中找到了匹配，matched_mapping_key必须与映射表中的关键字完全一致；line1-line4暂时留空，后台会自动填充
+13. 电流电压数值匹配规则：对于800A、630A、400A、160A、100V、200V等电流电压数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流电压数值不同，则视为匹配成功，使用图片中识别到的实际电流电压数值替换映射表中的数值
+14. 不要返回不存在的元件信息
+15. 注意，仓号格式只能是'#'+数字+字母，如'#1H'、'#2A'等
+16. 被矩形包围的'A'和'V'不要识别为电流表和电压表。
+17. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
+18. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
 
 {mapping_text}
 
@@ -171,14 +172,15 @@ class DoubaoAPIService:
       "line3": "",
       "line4": "",
       "matched_mapping_key": "匹配到的映射表文字信息（如'630A 4 POLE MCCB'，未匹配则为空字符串）",
-      "top_left_corner": "仓号，一般在图片右下角，只能为'#'加数字加字母的格式（如#1H）！",
-      "top_right_corner": "线路编号标识，一般为空，除非检测到T1F01、T1N03、F1等独立文字",
+      "top_left_corner": "仓号。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母",
+      "top_right_corner": "线路编号标识。检查仓位图片正上方或正下方中间位置，如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；否则为空字符串",
       "confidence": 置信度(0-1),
       "review_reason": "说明该元件是否在元件映射表中找到匹配，如'已在元件映射表中找到匹配（文字信息：xxx）'或'未在元件映射表中找到匹配'"
     }}
   ],
   "total_components": 元件总数,
-  "recognized": true/false
+  "recognized": true/false,
+  "slot_annotation": "白底红字标记，如果该仓位图片中存在'三角形内嵌字母R'的符号，则填'白底红字'，否则填空字符串"
 }}
 
 字段说明：
@@ -187,8 +189,9 @@ class DoubaoAPIService:
 - specification: 电气规格，包含电流、极数等，如630A 4 POLE MCCB、160A TPN F/SW等
 - line1-line4: 工牌文字，暂时留空，后台会根据matched_mapping_key自动填充
 - matched_mapping_key: 匹配到的映射表文字信息，必须与映射表中的文字信息完全一致，未匹配则返回空字符串
-- top_left_corner: 仓号标识，一般在图片右下角，如#1H
-- top_right_corner: 线路编号标识，一般为空，除非在仓位检测到T1F01、T1N03、F1这种独立存在的文字，作为右上角字段的值返回
+- top_left_corner: 仓号标识。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母
+- top_right_corner: 线路编号标识。检查仓位图片正上方或正下方中间位置，如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；否则为空字符串
+- slot_annotation: 仓位级标注，检测到三角形内嵌字母R符号时为'白底红字'，否则为空
 - review_reason: 审核原因，匹配到映射表则说明匹配信息，未匹配到则设为"未匹配到"
 
 如果图片中没有可识别的元件，返回空的components数组。
@@ -231,6 +234,9 @@ class DoubaoAPIService:
 
                 parsed_result = self._extract_json_from_response(content)
                 if parsed_result:
+                    # 线路名字段暂时不使用，强制清空（不依赖LLM识别）
+                    for comp in parsed_result.get("components", []) or []:
+                        comp["top_right_corner"] = ""
                     if attempt > 0:
                         logger.info(f"Doubao Retry succeeded on attempt {attempt + 1}")
                     return parsed_result
@@ -349,19 +355,21 @@ class DoubaoAPIService:
                 prompt = f"""你是一个电气柜图纸分析专家。请分析以下多个电气柜仓位图片，分别提取每个仓位的元件信息。
 
 重要规则：
-1. top_left_corner为仓号，一般在该仓位图片的右下角
-2. top_right_corner为线路编号标识，一般为空，除非在仓位检测到T1F01、T1N03、F1这种独立存在的文字，作为右上角字段的值返回
-3. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
-4. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
-5. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
-6. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
-7. 识别必须完整准确：仔细查看图片中的每个角落，不要遗漏任何元件
-8. 如果在映射表中找到了匹配，matched_mapping_key必须与映射表中的关键字完全一致；line1-line4暂时留空，后台会自动填充
-9. 不要返回不存在的元件信息
-10. 电流电压数值匹配规则：对于800A、630A、400A、160A、100V、200V等电流电压数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流电压数值不同，则视为匹配成功，使用图片中识别到的实际电流电压数值替换映射表中的数值
-11. 注意，仓号只能为'#'+数字的形式,如'#1H'、'#2A'等
-12. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
-13. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
+1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方是否有符合'#数字+字母'格式的文本，若有则该元件top_left_corner就填它；只有当元件正下方找不到任何符合格式的仓号文本时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
+2. top_right_corner为线路编号标识。检查仓位图片正上方中间或正下方中间位置（不是元件旁边），如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；如果正上方/正下方中间位置没有，则空字符串。**不要把元件旁边的字母数字混淆到top_right_corner**
+3. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
+4. slot_annotation为白底红字标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母R**的符号（包括'⚠'或带边框的警示三角内嵌R），则该仓位的slot_annotation填'白底红字'，否则填空字符串。**关键判断依据**：三角R符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记
+5. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
+6. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
+7. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
+8. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
+9. 识别必须完整准确：仔细查看图片中的每个角落，不要遗漏任何元件
+10. 如果在映射表中找到了匹配，matched_mapping_key必须与映射表中的关键字完全一致；line1-line4暂时留空，后台会自动填充
+11. 不要返回不存在的元件信息
+12. 电流电压数值匹配规则：对于800A、630A、400A、160A、100V、200V等电流电压数值，如果其他字段（如元件类型、极数、功能描述）都匹配，仅电流电压数值不同，则视为匹配成功，使用图片中识别到的实际电流电压数值替换映射表中的数值
+13. 注意，仓号格式只能是'#'+数字+字母，如'#1H'、'#2A'等
+14. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
+15. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
 {mapping_text}
 
 请严格按照以下JSON格式返回结果，不要包含任何额外的解释或markdown格式：
@@ -380,14 +388,15 @@ class DoubaoAPIService:
           "line3": "",
           "line4": "",
           "matched_mapping_key": "匹配到的映射表文字信息，未匹配则为空字符串",
-          "top_left_corner": "仓号，一般在图片右下角，格式只能为'#'+数字+字母（如#1H）！",
-          "top_right_corner": "线路编号标识，一般为空",
+          "top_left_corner": "仓号。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母",
+          "top_right_corner": "线路名字段暂时不使用，固定返回空字符串",
           "confidence": 置信度(0-1),
           "review_reason": "说明该元件是否在元件映射表中找到匹配"
         }}
       ],
       "total_components": 元件总数,
-      "recognized": true/false
+      "recognized": true/false,
+      "slot_annotation": "白底红字标记，如果该仓位图片中存在'三角形内嵌字母R'的符号，则填'白底红字'，否则填空字符串"
     }}
   ]
 }}
@@ -430,6 +439,9 @@ class DoubaoAPIService:
                         if parsed_result and "results" in parsed_result:
                             for slot_result in parsed_result["results"]:
                                 slot_id = slot_result.get("slot_id", "")
+                                # 线路名字段暂时不使用，强制清空每个元件的 top_right_corner
+                                for comp in slot_result.get("components", []) or []:
+                                    comp["top_right_corner"] = ""
                                 if slot_id:
                                     results[slot_id] = slot_result
                                 else:
@@ -517,12 +529,93 @@ class DoubaoAPIService:
                             matched_key = actual_key
                             break
 
+                # 即使 LLM 的 matched_mapping_key 在映射表中找到了，也要检查 id_text / specification
+                # 是否本身就是一个更精确的映射键。例如 id_text='1' 但 LLM 返回 matched_key='L1（空心圆元件）'，
+                # 此时应优先使用 '1' 而非 'L1（xxx）'。
+                if mapping_entry:
+                    for field in ("id_text", "specification"):
+                        candidate = (comp.get(field, "") or "").strip()
+                        if candidate and candidate in component_mapping and candidate != matched_key:
+                            # 候选键更短（≤3 字符）且当前匹配键更长 → 候选键更精确
+                            if len(candidate) <= 3 and len(matched_key) > len(candidate):
+                                logger.info(
+                                    f"fill_mapping_details {field} 优先: "
+                                    f"'{field}'='{candidate}' 替代 matched_key='{matched_key}'（候选键更精确）"
+                                )
+                                mapping_entry = component_mapping[candidate]
+                                matched_key = candidate
+                                break
+
                 if not mapping_entry:
+                    # 回退：当 LLM 返回的 matched_mapping_key 在映射表中找不到时（如 LLM 把 id_text='1' 错配为 '50'），
+                    # 直接用 id_text / specification 作为键在映射表中精确查找
+                    for field in ("id_text", "specification"):
+                        candidate = (comp.get(field, "") or "").strip()
+                        if candidate and candidate in component_mapping:
+                            mapping_entry = component_mapping[candidate]
+                            matched_key = candidate
+                            logger.info(f"fill_mapping_details id/spec 回退匹配: '{field}'='{candidate}' -> 映射表直接命中")
+                            break
+
+                if not mapping_entry:
+                    # 回退：从 review_reason 中提取 LLM 识别的文字信息（格式如"已在元件映射表中找到匹配（文字信息：xxx）"）
+                    # 当 id_text / specification 为空或不是映射键，但 review_reason 里包含了有效的文字标识时使用
+                    reason = (comp.get("review_reason") or "").strip()
+                    reason_match = re.search(r'文字信息[：:]\s*(.+?)[）\)]', reason)
+                    if reason_match:
+                        reason_key = reason_match.group(1).strip()
+                        if reason_key and reason_key in component_mapping:
+                            mapping_entry = component_mapping[reason_key]
+                            matched_key = reason_key
+                            logger.info(f"fill_mapping_details review_reason 回退匹配: 提取'{reason_key}' -> 映射表直接命中")
+                        elif reason_key:
+                            # 提取的键不在映射表中，尝试大小写模糊匹配
+                            for actual_key in component_mapping:
+                                if reason_key.upper() == actual_key.strip().upper():
+                                    mapping_entry = component_mapping[actual_key]
+                                    matched_key = actual_key
+                                    logger.info(f"fill_mapping_details review_reason 回退匹配(大小写): '{reason_key}' -> '{actual_key}'")
+                                    break
+
+                if not mapping_entry:
+                    # 回退：specification 不以 FOR/FROM 结尾时，尝试追加 ' FOR' 再匹配
+                    # 如 LLM 返回 '100A TPN ACB'，映射表键为 '100A TPN ACB FOR'
+                    spec = (comp.get("specification") or "").strip()
+                    if spec and not re.search(r'\b(FOR|FROM)\s*$', spec, re.IGNORECASE):
+                        spec_for = spec + " FOR"
+                        if spec_for in component_mapping:
+                            mapping_entry = component_mapping[spec_for]
+                            matched_key = spec_for
+                            logger.info(f"fill_mapping_details 追加 FOR 回退匹配: '{spec}' -> '{spec_for}'")
+                        else:
+                            # 电流值可能不同（如 1000A vs 100A），去掉电流后再试
+                            spec_stripped = re.sub(r'\d+[AV]', '', spec).strip()
+                            spec_stripped = ' '.join(spec_stripped.split())
+                            if spec_stripped:
+                                for mk in component_mapping:
+                                    mk_stripped = re.sub(r'\d+[AV]', '', mk).strip()
+                                    mk_stripped = ' '.join(mk_stripped.split())
+                                    if spec_stripped.upper() + " FOR" == mk_stripped.upper():
+                                        mapping_entry = component_mapping[mk]
+                                        matched_key = mk
+                                        logger.info(f"fill_mapping_details 追加 FOR 回退匹配(去电流): '{spec}' -> '{mk}'")
+                                        break
+
+                if not mapping_entry:
+                    # 尝试用其他字段作为前缀匹配的种子（matched_mapping_key 可能为空，但 T 等短标识可能写在 specification/id_text/line_name）
+                    prefix_seed = matched_key.strip() if matched_key else ""
+                    if not prefix_seed:
+                        for field in ("specification", "id_text", "line_name"):
+                            candidate = (comp.get(field, "") or "").strip()
+                            if candidate and len(candidate) <= 5:
+                                prefix_seed = candidate
+                                break
                     # 尝试前缀匹配：API 返回短标识符（如 "L1"），映射表 key 是完整名称（如 "L1（实心圆元件）"）
-                    if matched_key and len(matched_key.strip()) <= 5:
+                    if prefix_seed and len(prefix_seed) <= 5:
+                        seed_upper = prefix_seed.strip().upper()
                         candidates = []
                         for mk in component_mapping:
-                            if mk.strip().upper().startswith(matched_key.strip().upper()):
+                            if mk.strip().upper().startswith(seed_upper):
                                 candidates.append(mk)
                         if len(candidates) == 1:
                             mapping_entry = component_mapping[candidates[0]]
@@ -566,6 +659,15 @@ class DoubaoAPIService:
                                f"line3='{comp.get('line3', '')}', "
                                f"line4='{comp.get('line4', '')}'")
                 else:
+                    # 诊断日志：打印未匹配元件的关键字段，方便排查为什么映射表中找不到
+                    logger.info(
+                        f"fill_mapping_details 未匹配到映射条目: "
+                        f"matched_mapping_key='{comp.get('matched_mapping_key', '')}', "
+                        f"specification='{comp.get('specification', '')}', "
+                        f"id_text='{comp.get('id_text', '')}', "
+                        f"line_name='{comp.get('line_name', '')}', "
+                        f"review_reason='{comp.get('review_reason', '')}'"
+                    )
                     if not comp.get("review_reason"):
                         comp["review_reason"] = "未匹配到"
 
@@ -575,7 +677,7 @@ class DoubaoAPIService:
                     if not comp.get("top_left_corner"):
                         comp["top_left_corner"] = comp.get("id_text", "")
 
-                comp["top_right_corner"] = ""
+                # 保留 comp["top_right_corner"] 的值，不做强制清空
                 filtered_components.append(comp)
 
             result["components"] = filtered_components
@@ -745,7 +847,7 @@ class DoubaoAPIService:
         comp["line2"] = map_line2
         comp["line3"] = map_line3
         comp["line4"] = map_line4
-        comp["top_right_corner"] = ""
+        # 线路名（top_right_corner）与仓号一样由LLM直接识别透传，不做清空
         
         # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
         # 在备注中同时显示原始识别到的文字信息（如 L.T 等），过滤掉中文字符

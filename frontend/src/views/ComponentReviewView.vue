@@ -63,7 +63,7 @@
               <el-table-column prop="line3" label="line3" min-width="120" />
               <el-table-column prop="line4" label="line4" min-width="120" />
               <el-table-column prop="top_left_corner" label="仓号" width="80" />
-              <el-table-column prop="top_right_corner" label="右上角" width="80" />
+              <el-table-column prop="top_right_corner" label="线路名" width="80" />
               <el-table-column prop="review_reason" label="审核备注" min-width="200" />
               <el-table-column label="操作" width="150" fixed="right">
                 <template #default="scope">
@@ -150,7 +150,7 @@
         <el-form-item label="仓号">
           <el-input v-model="editComponentForm.top_left_corner" placeholder="如 #1H" />
         </el-form-item>
-        <el-form-item label="右上角">
+        <el-form-item label="线路名">
           <el-input v-model="editComponentForm.top_right_corner" placeholder="线路名" />
         </el-form-item>
         <el-form-item label="审核备注">
@@ -475,6 +475,8 @@ const detectSlot = async (roiIndex, slotIndex) => {
     } catch (saveErr) {
       console.error('[detectSlot] 保存失败:', saveErr)
     }
+    // 同步缓存，避免再次进入页面时命中空缓存而重复触发自动检测
+    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
     
     ElMessage.success(`成功检测到 ${components.length} 个元件`)
   } catch (error) {
@@ -607,6 +609,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
     } catch (saveErr) {
       console.error('[batchDetectRequest] 保存失败:', saveErr)
     }
+    // 同步缓存，避免再次进入页面时命中空缓存而重复触发自动检测
+    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
 
     if (label === '选中仓位') {
       clearSelection()
@@ -647,8 +651,22 @@ const loadComponentData = async (forceRefresh = false) => {
   const cachedData = getComponentData(jobId)
 
   if (!forceRefresh && cachedData && cachedData.rois && cachedData.rois.length > 0 && !isJobProcessing) {
-    componentData.value = JSON.parse(JSON.stringify(cachedData))
-    return
+    // 判断缓存中是否已有元件数据，避免命中"检测前存入的空缓存"而误判为未检测
+    let hasCachedComponents = false
+    for (const roi of cachedData.rois) {
+      for (const slot of roi.slots || []) {
+        if (slot.components && slot.components.length > 0) {
+          hasCachedComponents = true
+          break
+        }
+      }
+      if (hasCachedComponents) break
+    }
+    if (hasCachedComponents) {
+      componentData.value = JSON.parse(JSON.stringify(cachedData))
+      return
+    }
+    // 缓存为空时继续走接口，从后端获取最新检测结果
   }
 
   try {

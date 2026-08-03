@@ -19,13 +19,14 @@ from app.core.exceptions import (
 from app.core.logger import get_logger
 from app.core.utils import ensure_dir, sanitize_token
 from app.repositories import (
-    create_job,
+    create_job as repo_create_job,
     get_job,
     list_jobs,
 )
 from app.services.pipeline_service import (
     _get_component_api_service,
     _normalize_component_text,
+    _correct_slot_code,
 )
 
 logger = get_logger(__name__)
@@ -433,15 +434,16 @@ def _process_detected_components(
     """处理检测到的元件列表：执行映射匹配、填充字段、格式化输出."""
     processed_components = []
     for comp in components:
-        id_text = comp.get("id_text", "").strip()
+        id_text = _correct_slot_code(comp.get("id_text", "").strip())
         line_name = comp.get("line_name", "").strip()
         specification = comp.get("specification", "").strip()
         line1 = comp.get("line1", "").strip()
         line2 = comp.get("line2", "").strip()
         line3 = comp.get("line3", "").strip()
         line4 = comp.get("line4", "").strip()
-        top_left_corner = comp.get("top_left_corner", "").strip()
-        top_right_corner = comp.get("top_right_corner", "").strip()
+        top_left_corner = _correct_slot_code(comp.get("top_left_corner", "").strip())
+        # 线路名字段暂时不使用，强制清空
+        top_right_corner = ""
         review_reason = comp.get("review_reason", "").strip()
 
         if api_provider != "doubao" and component_mapping:
@@ -456,6 +458,30 @@ def _process_detected_components(
                     if matched_mapping_key.strip().upper() == mapping_key.strip().upper():
                         matched_key = mapping_key
                         break
+
+            if not matched_key:
+                # 若 comp 上还没有 line1-line4（说明 fill_mapping_details 未匹配），尝试用 prefix_seed
+                prefix_seed = matched_mapping_key if matched_mapping_key else ""
+                if not prefix_seed:
+                    for field in ("specification", "id_text", "line_name"):
+                        cand = (comp.get(field, "") or "").strip()
+                        if cand and len(cand) <= 5:
+                            prefix_seed = cand
+                            break
+                if prefix_seed and len(prefix_seed) <= 5:
+                    seed_upper = prefix_seed.strip().upper()
+                    candidates = [mk for mk in component_mapping if mk.strip().upper().startswith(seed_upper)]
+                    if len(candidates) == 1:
+                        matched_key = candidates[0]
+                    elif len(candidates) > 1:
+                        comp_feature = (comp.get("feature", "") or comp.get("specification", "") or "").strip().upper()
+                        best_candidate = None
+                        for c in candidates:
+                            entry_feature = component_mapping[c].get("feature", "").strip().upper()
+                            if entry_feature and comp_feature and comp_feature in entry_feature:
+                                best_candidate = c
+                                break
+                        matched_key = best_candidate or candidates[0]
 
             if not matched_key:
                 all_texts = [id_text, line_name, specification, line1, line2, line3, line4]
@@ -642,6 +668,7 @@ def detect_single_slot(
             components = result.get("components", [])
 
         processed_components = _process_detected_components(components, component_mapping, api_provider)
+        slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
 
         logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
 
@@ -651,6 +678,7 @@ def detect_single_slot(
                 "roi_index": roi_index,
                 "slot_index": slot_index,
                 "components": processed_components,
+                "slot_annotation": slot_annotation,
             }
         }
 
@@ -756,11 +784,21 @@ async def detect_multiple_slots(
                         }
                     components = result.get("components", [])
 
+                # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
+                for comp in components:
+                    if comp.get("top_left_corner"):
+                        comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                    if comp.get("id_text"):
+                        comp["id_text"] = _correct_slot_code(comp["id_text"])
+
+                slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip() if api_provider == "doubao" else ""
+
                 return {
                     "roi_index": roi_idx,
                     "slot_index": slot_idx,
                     "slot_id": slot_id,
                     "components": components,
+                    "slot_annotation": slot_annotation,
                 }
             except Exception as e:
                 logger.error(f"detect_multiple_slots 检测 {slot_id} 异常: {e}")
@@ -818,7 +856,7 @@ def create_job(
         source_pdf_path = root / ctx.dirs["input"] / ctx.config["storage"]["source_pdf_name"]
         source_pdf_path.write_bytes(payload)
 
-        create_job(
+        repo_create_job(
             ctx,
             job_id=job_id,
             employee_id=employee_id,
