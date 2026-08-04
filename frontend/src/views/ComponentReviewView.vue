@@ -68,8 +68,8 @@
               <el-table-column label="操作" width="150" fixed="right">
                 <template #default="scope">
                   <div class="action-buttons">
-                    <el-button size="small" @click="editComponent(roiIndex, slotIndex, scope.$index)">编辑</el-button>
-                    <el-button size="small" type="danger" @click="deleteComponent(roiIndex, slotIndex, scope.$index)">删除</el-button>
+                    <el-button size="small" @click="editComponent(roiIndex, slotIndex, scope.row._origIdx)">编辑</el-button>
+                    <el-button size="small" type="danger" @click="deleteComponent(roiIndex, slotIndex, scope.row._origIdx)">删除</el-button>
                   </div>
                 </template>
               </el-table-column>
@@ -286,22 +286,24 @@ const processingDesc = computed(() => {
 })
 
 const getSlotComponents = (slot) => {
-  return (slot.components || []).filter(comp => {
+  return (slot.components || []).reduce((result, comp, origIdx) => {
     const reviewReason = comp.review_reason || ''
     // 过滤掉未匹配到映射表和明确标注为非元件标识的元件
-    if (reviewReason.includes('未匹配到')) return false
-    if (reviewReason.includes('非元件标识')) return false
-    return true
-  }).map(comp => ({
-    specification: comp.specification || '',
-    line1: comp.line1 || '',
-    line2: comp.line2 || '',
-    line3: comp.line3 || '',
-    line4: comp.line4 || '',
-    top_left_corner: comp.top_left_corner || '',
-    top_right_corner: comp.top_right_corner || '',
-    review_reason: comp.review_reason || '',
-  }))
+    if (reviewReason.includes('未匹配到')) return result
+    if (reviewReason.includes('非元件标识')) return result
+    result.push({
+      specification: comp.specification || '',
+      line1: comp.line1 || '',
+      line2: comp.line2 || '',
+      line3: comp.line3 || '',
+      line4: comp.line4 || '',
+      top_left_corner: comp.top_left_corner || '',
+      top_right_corner: comp.top_right_corner || '',
+      review_reason: comp.review_reason || '',
+      _origIdx: origIdx,
+    })
+    return result
+  }, [])
 }
 
 const getCurrentStatusTagType = () => {

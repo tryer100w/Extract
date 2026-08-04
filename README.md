@@ -147,19 +147,14 @@ ui-extract-roi-3/
 │   │   │   ├── response.py               # 统一响应格式
 │   │   │   └── utils.py                  # 通用工具函数
 │   │   ├── models/
-│   │   │   ├── orm.py                    # SQLAlchemy ORM 模型（job_logs 表）
-│   │   │   └── schemas.py                # 数据模型 + DB_SCHEMA + AppContext
+│   │   │   ├── database.py              # 数据库表定义 + schema 版本常量
+│   │   │   └── orm.py                   # SQLAlchemy ORM 模型（jobs/rois/job_logs）
 │   │   ├── modules/                      # 业务模块
-│   │   │   ├── fusion_ocr/               # OCR 融合模块
-│   │   │   │   ├── context_binding.py    # PaddleOCR 上下文绑定
-│   │   │   │   ├── dedup.py              # 检测结果去重
-│   │   │   │   ├── direct_name.py        # 直接名称匹配
-│   │   │   │   ├── excel_writer.py       # Excel 写入
-│   │   │   │   ├── hard_case_exporter.py # 困难样本导出
-│   │   │   │   ├── ocr_runner.py         # OCR 执行器
-│   │   │   │   └── router.py             # 模块路由
-│   │   │   └── verify_slots/             # 仓位验证模块
-│   │   │       └── verify_slots.py       # YOLO 仓位检测脚本
+│   │   │   └── fusion_ocr/               # OCR 融合模块
+│   │   │       ├── context_binding.py    # PaddleOCR 上下文绑定
+│   │   │       ├── dedup.py              # 仓位检测结果去重
+│   │   │       ├── ocr_runner.py         # OCR 执行器
+│   │   │       └── router.py             # 模块路由
 │   │   ├── repositories/                 # 数据访问层
 │   │   │   ├── job_repository.py         # 任务 CRUD
 │   │   │   └── roi_repository.py         # ROI CRUD
@@ -168,13 +163,20 @@ ui-extract-roi-3/
 │   │   │   ├── rois.py                   # 标注相关接口
 │   │   │   ├── component_mapping.py      # 映射表管理接口
 │   │   │   └── health.py                 # 健康检查
+│   │   ├── schemas/                      # Pydantic 请求/响应模型
+│   │   │   └── mapping_schema.py         # 映射表模型
 │   │   ├── services/                     # 业务服务层
 │   │   │   ├── component_mapping_loader.py # 映射表加载器（线程安全）
+│   │   │   ├── component_mapping_service.py # 映射表读写服务
 │   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
-│   │   │   ├── local_glm_service.py      # 本地 GLM 模型服务
 │   │   │   ├── mock_data_service.py      # Mock 数据服务
 │   │   │   ├── pipeline_service.py       # 流水线处理（YOLO + 识别）
 │   │   │   └── roi_service.py            # ROI 标注服务
+│   │   ├── utils/                        # 工具函数
+│   │   │   ├── excel_utils.py            # Excel 写入工具
+│   │   │   ├── file_utils.py             # 文件读写工具
+│   │   │   ├── string_utils.py           # 字符串工具
+│   │   │   └── time_utils.py             # 时间工具
 │   │   └── main.py                       # 应用入口 + CORS + 中间件
 │   ├── data/runtime_data/                # 运行时数据（git 忽略）
 │   ├── models/                           # 模型权重（git 忽略）
@@ -192,18 +194,20 @@ ui-extract-roi-3/
 │   │   │   ├── SlotReviewView.vue        # 仓位审核
 │   │   │   ├── ComponentReviewView.vue   # 元件审核
 │   │   │   ├── HistoryView.vue           # 历史任务
-│   │   │   └── MappingView.vue           # 映射表管理
+│   │   │   ├── MappingView.vue           # 映射表管理
+│   │   │   ├── ResultView.vue            # 结果导出
+│   │   │   └── UploadView.vue            # 上传页面
 │   │   ├── App.vue                       # 根组件
 │   │   └── main.js                       # 入口文件
 │   ├── package.json
 │   └── vite.config.js                    # Vite 配置（host 0.0.0.0 + 代理）
 │
 ├── config/                               # 配置文件
-│   ├── config.yaml                       # 主配置（git 忽略）
+│   ├── config.yaml                       # 主配置（git 忽略，首次运行需手动创建）
 │   └── 元件映射表.md                      # 元件映射表
+├── scripts/                              # 运维脚本（模型下载/DB 检查/迁移）
 ├── .env.example                          # 环境变量示例
 ├── .gitignore                            # Git 忽略规则
-├── restart_services.bat                  # 服务重启脚本
 └── README.md
 ```
 
@@ -605,6 +609,13 @@ pip install mkl==2021.4.0
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-04
+
+- **代码清理**：删除死文件（`models/schemas.py`、`models/__init__.py`、`schemas/job_schema.py`、`fusion_ocr/direct_name.py`、`fusion_ocr/excel_writer.py`、`fusion_ocr/hard_case_exporter.py`）；删除 `dedup.py` 中 3 个未使用的元件去重函数（~100 行）；清理 `fusion_ocr/__init__.py`、`schemas/__init__.py` 中的失效导出；删除无引用的 `config.mock.yaml`、`pip_config.ini`、过时的 `PROJECT_STRUCTURE.md`；精简 `scripts/` 目录（28 → 9 个脚本，保留每类最新版本，删除重复/硬编码密码的一次性脚本）
+- **后处理校验**：`doubao_api_service` 新增 `_post_validate_matches`，防止单字符元件（如 `1`）被错误匹配到多字符标签（如 `L1`）；prompt 新增规则 19/20 加强精确匹配约束
+- **元件审核索引修复**：`ComponentReviewView` 编辑/删除按钮改用原始数组索引 `_origIdx`，修复过滤后索引错位导致编辑到错误元件的问题
+- **未匹配元件剔除**：`save_component_review` 在后端源头剔除 `review_reason` 含"未匹配到"的元件，确保不写入 corrected_component_summary.json 和 Excel
 
 ### 2026-08-03
 

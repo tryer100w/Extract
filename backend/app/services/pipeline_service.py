@@ -115,7 +115,7 @@ def _correct_slot_code(text: str) -> str:
     校正规则（按位置）：
     - 数字位（第2个字符至倒数第2个字符）：'I' -> '1'
     - 字母位（最后一个字符）：'0' -> 'O'，'1' -> 'I'
-    同时保证以 '#' 开头（识别时可能丢失）。
+    不会自动补 '#'——必须由 LLM 在识别时返回；不返回 '#' 的输入视为非仓号，原样返回。
     """
     value = (text or "").strip().upper()
     if not value:
@@ -124,9 +124,9 @@ def _correct_slot_code(text: str) -> str:
     compact = re.sub(r'[^#A-Z0-9]', '', value)
     if not compact:
         return text or ""
-    # 确保以 # 开头（识别时可能丢失 # 号）
+    # 不自动补 '#'：未以 '#' 开头的视为非仓号，原样返回
     if compact[0] != '#':
-        compact = '#' + compact
+        return text or ""
     chars = list(compact)
     # 数字位（第2个字符至倒数第2个字符）：I -> 1
     for i in range(1, len(chars) - 1):
@@ -715,74 +715,108 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                 
             result = results[slot_id]
 
-            # 读取 slot 级注解（如'白底红字'等人工标注信息）
+            # 读取 slot 级注解（如'白底红字'等人工标注信息）。无值时强制默认'白底黑字'，确保下游每条 review_reason 都有颜色标记
             slot_annotation = str(result.get("slot_annotation", "") or "").strip()
+            if not slot_annotation:
+                slot_annotation = '白底黑字'
 
             if "error" in result:
                 logger.error(f"[{provider_name}] Error for {slot_id}: {result['error']}")
                 runtime_notes.append(f"{provider_name} failed for {slot_id}: {result['error']}")
             else:
-                components = result.get("components", [])
-                logger.info(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components")
-                
-                for idx, comp in enumerate(components):
-                    id_text = comp.get("id_text", "").strip()
-                    line_name = comp.get("line_name", "").strip()
-                    specification = comp.get("specification", "").strip()
-                    line1 = comp.get("line1", "").strip()
-                    line2 = comp.get("line2", "").strip()
-                    line3 = comp.get("line3", "").strip()
-                    line4 = comp.get("line4", "").strip()
-                    top_left_corner = comp.get("top_left_corner", "").strip()
-                    # 线路名字段暂时不使用，强制清空
-                    top_right_corner = ""
-                    review_reason = comp.get("review_reason", "").strip()
+                # 重试循环：仓号不符合 '#数字+字母' 格式时重新检测（仅 doubao，最大 3 次）
+                MAX_SLOT_RETRY = 3 if provider_name == "doubao" else 0
+                for retry_attempt in range(MAX_SLOT_RETRY + 1):
+                    if retry_attempt > 0:
+                        if provider_name == "doubao":
+                            logger.info(f"[{provider_name}] 仓号无效，重试 {slot_id} (第 {retry_attempt}/{MAX_SLOT_RETRY} 次)")
+                            single_result = api_service.extract_components_from_image(
+                                crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                                extra_hint="请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。",
+                            )
+                            single_wrapped = {slot_id: {"slot_id": slot_id, **single_result}}
+                            filled_single = api_service.fill_mapping_details(single_wrapped, component_mapping)
+                            result = filled_single.get(slot_id, single_result)
+                        else:
+                            break
 
-                    # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
-                    id_text = _correct_slot_code(id_text)
-                    top_left_corner = _correct_slot_code(top_left_corner)
+                    components = result.get("components", [])
+                    if retry_attempt == 0:
+                        logger.info(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components")
 
-                    # 规格型号精简：用精简结果覆盖原 specification（用于后续匹配、line1 填充与输出）
-                    simplified_spec = _simplify_specification(specification)
-                    if simplified_spec:
-                        specification = simplified_spec
+                    slot_detections = []
+                    slot_code_invalid = False
 
-                    # 线路名字段暂时不使用，已在上方强制清空
+                    for idx, comp in enumerate(components):
+                        id_text = comp.get("id_text", "").strip()
+                        line_name = comp.get("line_name", "").strip()
+                        specification = comp.get("specification", "").strip()
+                        line1 = comp.get("line1", "").strip()
+                        line2 = comp.get("line2", "").strip()
+                        line3 = comp.get("line3", "").strip()
+                        line4 = comp.get("line4", "").strip()
+                        top_left_corner = comp.get("top_left_corner", "").strip()
+                        # 线路名字段暂时不使用，强制清空
+                        top_right_corner = ""
+                        review_reason = comp.get("review_reason", "").strip()
 
-                    # 回退逻辑（与单仓位 _process_detected_components 保持一致）：
-                    # fill_mapping_details 已完成映射匹配与 line1-4 填充，此处仅做字段清理与回退
-                    if specification and not line1:
-                        line1 = specification
+                        # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
+                        id_text = _correct_slot_code(id_text)
+                        top_left_corner = _correct_slot_code(top_left_corner)
 
-                    # top_left_corner 校验回退：为空或不符合 '#数字+字母' 格式时回退为 id_text
-                    if not top_left_corner or not re.match(r'^#[0-9]+[A-Za-z]$', top_left_corner):
-                        top_left_corner = id_text
+                        # 规格型号精简：用精简结果覆盖原 specification（用于后续匹配、line1 填充与输出）
+                        simplified_spec = _simplify_specification(specification)
+                        if simplified_spec:
+                            specification = simplified_spec
 
-                    # 白底红字：slot 级注解包含'白底红字'时追加到 review_reason 末尾（避免重复）
-                    if slot_annotation and '白底红字' in slot_annotation and not review_reason.endswith('白底红字'):
-                        review_reason = (review_reason + '；白底红字') if review_reason else '白底红字'
+                        # 线路名字段暂时不使用，已在上方强制清空
 
-                    if not specification and not id_text and not line1:
-                        logger.info(f"Filter Skipping completely empty component")
-                        continue
+                        # 回退逻辑（与单仓位 _process_detected_components 保持一致）：
+                        # fill_mapping_details 已完成映射匹配与 line1-4 填充，此处仅做字段清理与回退
+                        if specification and not line1:
+                            line1 = specification
 
-                    component_detections.append({
-                        "detection_id": f"{slot_id}_det_{idx:03d}",
-                        "bbox_2d": [0.0, 0.0, 0.0, 0.0],
-                        "bbox_px": [0, 0, 0, 0],
-                        "score": comp.get("confidence", 0.8),
-                        "id_text": id_text,
-                        "line_name": line_name,
-                        "description": comp.get("description", ""),
-                        "specification": specification,
-                        "line1": line1,
-                        "line2": line2,
-                        "line3": line3,
-                        "line4": line4,
-                        "top_left_corner": top_left_corner,
-                        "top_right_corner": top_right_corner,
-                        "review_reason": review_reason,
-                    })
+                        # top_left_corner 校验回退：为空或不符合 '#数字+字母' 格式时回退为 id_text
+                        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+                            top_left_corner = id_text
+
+                        # 仓号回退后仍无效 → 标记该槽位需重试
+                        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+                            slot_code_invalid = True
+
+                        # 白底颜色标记：slot 级注解（默认'白底黑字'）总是追加到 review_reason 末尾（避免重复）
+                        if slot_annotation and not review_reason.endswith(('白底红字', '白底橘字', '白底黑字')):
+                            review_reason = (review_reason + '；' + slot_annotation) if review_reason else slot_annotation
+
+                        if not specification and not id_text and not line1:
+                            logger.info(f"Filter Skipping completely empty component")
+                            continue
+
+                        slot_detections.append({
+                            "detection_id": f"{slot_id}_det_{idx:03d}",
+                            "bbox_2d": [0.0, 0.0, 0.0, 0.0],
+                            "bbox_px": [0, 0, 0, 0],
+                            "score": comp.get("confidence", 0.8),
+                            "id_text": id_text,
+                            "line_name": line_name,
+                            "description": comp.get("description", ""),
+                            "specification": specification,
+                            "line1": line1,
+                            "line2": line2,
+                            "line3": line3,
+                            "line4": line4,
+                            "top_left_corner": top_left_corner,
+                            "top_right_corner": top_right_corner,
+                            "review_reason": review_reason,
+                        })
+
+                    if not slot_code_invalid:
+                        break
+
+                if slot_code_invalid and provider_name == "doubao":
+                    logger.warning(f"[{provider_name}] {slot_id} 重试 {MAX_SLOT_RETRY} 次后仓号仍无效，使用最终结果")
+
+                component_detections = slot_detections
         except Exception as exc:
             logger.error(f"[{provider_name}] Exception for {slot_id}: {exc}")
             runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")

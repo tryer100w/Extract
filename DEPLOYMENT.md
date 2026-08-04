@@ -9,7 +9,7 @@ ui-extract-roi-3/
 │   │   ├── main.py      # 应用入口
 │   │   ├── core/        # 核心配置
 │   │   ├── models/      # 数据模型
-│   │   ├── modules/     # 业务模块（fusion_ocr、verify_slots）
+│   │   ├── modules/     # 业务模块（fusion_ocr）
 │   │   ├── routers/     # API 路由
 │   │   ├── services/    # 业务逻辑
 │   │   └── repositories/# 数据访问
@@ -29,7 +29,6 @@ ui-extract-roi-3/
 ├── .env.example         # 环境变量示例
 ├── .gitignore           # Git 忽略规则
 ├── README.md            # 项目说明
-├── PROJECT_STRUCTURE.md # 项目结构说明
 └── DEPLOYMENT.md        # 部署指南
 ```
 

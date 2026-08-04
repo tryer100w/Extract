@@ -430,9 +430,16 @@ def _process_detected_components(
     components: list,
     component_mapping: dict,
     api_provider: str,
-) -> list:
-    """处理检测到的元件列表：执行映射匹配、填充字段、格式化输出."""
+    slot_annotation: str = "",
+) -> tuple:
+    """处理检测到的元件列表：执行映射匹配、填充字段、格式化输出.
+
+    返回 (processed_components, any_slot_code_invalid)：
+    - processed_components: 处理后的元件列表
+    - any_slot_code_invalid: 是否有任意元件的仓号回退后仍不符合 '#数字+字母' 格式
+    """
     processed_components = []
+    any_slot_code_invalid = False
     for comp in components:
         id_text = _correct_slot_code(comp.get("id_text", "").strip())
         line_name = comp.get("line_name", "").strip()
@@ -551,8 +558,16 @@ def _process_detected_components(
         if specification and not line1:
             line1 = specification
 
-        if not top_left_corner:
+        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
             top_left_corner = id_text
+
+        # 仓号回退后仍无效（用于触发重试）
+        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+            any_slot_code_invalid = True
+
+        # 白底颜色标记：slot 级注解（默认'白底黑字'）总是追加到 review_reason 末尾（避免重复）
+        if slot_annotation and not review_reason.endswith(('白底红字', '白底橘字', '白底黑字')):
+            review_reason = (review_reason + '；' + slot_annotation) if review_reason else slot_annotation
 
         processed_components.append({
             "score": comp.get("confidence", 0.8),
@@ -569,7 +584,7 @@ def _process_detected_components(
             "specification": specification,
         })
 
-    return processed_components
+    return processed_components, any_slot_code_invalid
 
 
 def detect_single_slot(
@@ -634,25 +649,49 @@ def detect_single_slot(
         logger.info(f"detect_single_slot 开始检测 {slot_id}, provider={api_provider}")
 
         if api_provider == "doubao":
-            result = api_service.extract_components_from_image(
-                crop_abs_path, component_mapping=component_mapping, use_keys_only=True
-            )
-            if "error" in result:
-                logger.error(f"detect_single_slot 检测失败: {result['error']}")
-                return {
-                    "data": {
-                        "status": "ok",
-                        "roi_index": roi_index,
-                        "slot_index": slot_index,
-                        "components": [],
-                        "error": result["error"],
-                    }
-                }
+            # 重试循环：仓号不符合 '#数字+字母' 格式时重新检测（最大 3 次）
+            MAX_SLOT_RETRY = 3
+            processed_components = []
+            slot_annotation = ""
+            any_invalid = False
 
-            slot_result = {"slot_id": slot_id, **result}
-            filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
-            slot_result = filled.get(slot_id, slot_result)
-            components = slot_result.get("components", [])
+            for retry_attempt in range(MAX_SLOT_RETRY + 1):
+                if retry_attempt > 0:
+                    logger.info(f"detect_single_slot 仓号无效，重试 {slot_id} (第 {retry_attempt}/{MAX_SLOT_RETRY} 次)")
+                extra_hint = "请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。" if retry_attempt > 0 else ""
+                result = api_service.extract_components_from_image(
+                    crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                    extra_hint=extra_hint,
+                )
+                if "error" in result:
+                    logger.error(f"detect_single_slot 检测失败: {result['error']}")
+                    if retry_attempt < MAX_SLOT_RETRY:
+                        continue
+                    return {
+                        "data": {
+                            "status": "ok",
+                            "roi_index": roi_index,
+                            "slot_index": slot_index,
+                            "components": [],
+                            "error": result["error"],
+                        }
+                    }
+
+                slot_result = {"slot_id": slot_id, **result}
+                filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+                slot_result = filled.get(slot_id, slot_result)
+                components = slot_result.get("components", [])
+                slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
+                if not slot_annotation:
+                    slot_annotation = '白底黑字'
+                processed_components, any_invalid = _process_detected_components(
+                    components, component_mapping, api_provider, slot_annotation
+                )
+                if not any_invalid:
+                    break
+
+            if any_invalid:
+                logger.warning(f"detect_single_slot {slot_id} 重试 {MAX_SLOT_RETRY} 次后仓号仍无效，使用最终结果")
         else:
             result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
             if "error" in result:
@@ -666,9 +705,8 @@ def detect_single_slot(
                     }
                 }
             components = result.get("components", [])
-
-        processed_components = _process_detected_components(components, component_mapping, api_provider)
-        slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
+            slot_annotation = ""
+            processed_components, _ = _process_detected_components(components, component_mapping, api_provider, slot_annotation)
 
         logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
 
@@ -758,21 +796,57 @@ async def detect_multiple_slots(
 
             try:
                 if api_provider == "doubao":
-                    result = api_service.extract_components_from_image(
-                        crop_abs_path, component_mapping=component_mapping, use_keys_only=True
-                    )
-                    if "error" in result:
-                        return {
-                            "roi_index": roi_idx,
-                            "slot_index": slot_idx,
-                            "error": result["error"],
-                            "components": [],
-                        }
+                    # 重试循环：仓号不符合 '#数字+字母' 格式时重新检测（最大 3 次）
+                    MAX_SLOT_RETRY = 3
+                    for retry_attempt in range(MAX_SLOT_RETRY + 1):
+                        if retry_attempt > 0:
+                            logger.info(f"detect_multiple_slots 仓号无效，重试 {slot_id} (第 {retry_attempt}/{MAX_SLOT_RETRY} 次)")
+                        extra_hint = "请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。" if retry_attempt > 0 else ""
+                        result = api_service.extract_components_from_image(
+                            crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                            extra_hint=extra_hint,
+                        )
+                        if "error" in result:
+                            if retry_attempt < MAX_SLOT_RETRY:
+                                continue
+                            return {
+                                "roi_index": roi_idx,
+                                "slot_index": slot_idx,
+                                "error": result["error"],
+                                "components": [],
+                            }
 
-                    slot_result = {"slot_id": slot_id, **result}
-                    filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
-                    slot_result = filled.get(slot_id, slot_result)
-                    components = slot_result.get("components", [])
+                        slot_result = {"slot_id": slot_id, **result}
+                        filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+                        slot_result = filled.get(slot_id, slot_result)
+                        components = slot_result.get("components", [])
+
+                        # 仓号校正：修正数字与字母混淆
+                        for comp in components:
+                            if comp.get("top_left_corner"):
+                                comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                            if comp.get("id_text"):
+                                comp["id_text"] = _correct_slot_code(comp["id_text"])
+
+                        # top_left_corner 回退为 id_text + 校验是否仍无效
+                        any_invalid = False
+                        for comp in components:
+                            tlc = comp.get("top_left_corner", "").strip()
+                            if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                                comp["top_left_corner"] = comp.get("id_text", "")
+                            tlc = comp.get("top_left_corner", "").strip()
+                            if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                                any_invalid = True
+
+                        if not any_invalid:
+                            break
+
+                    if any_invalid:
+                        logger.warning(f"detect_multiple_slots {slot_id} 重试 {MAX_SLOT_RETRY} 次后仓号仍无效，使用最终结果")
+
+                    slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
+                    if not slot_annotation:
+                        slot_annotation = '白底黑字'
                 else:
                     result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
                     if "error" in result:
@@ -783,15 +857,27 @@ async def detect_multiple_slots(
                             "components": [],
                         }
                     components = result.get("components", [])
+                    slot_annotation = '白底黑字'
 
-                # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
-                for comp in components:
-                    if comp.get("top_left_corner"):
-                        comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
-                    if comp.get("id_text"):
-                        comp["id_text"] = _correct_slot_code(comp["id_text"])
+                    # 仓号校正
+                    for comp in components:
+                        if comp.get("top_left_corner"):
+                            comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                        if comp.get("id_text"):
+                            comp["id_text"] = _correct_slot_code(comp["id_text"])
 
-                slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip() if api_provider == "doubao" else ""
+                    # top_left_corner 回退为 id_text
+                    for comp in components:
+                        tlc = comp.get("top_left_corner", "").strip()
+                        if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                            comp["top_left_corner"] = comp.get("id_text", "")
+
+                # 白底颜色标记：slot 级注解（默认'白底黑字'）总是追加到每个元件的 review_reason 末尾（避免重复）
+                if slot_annotation:
+                    for comp in components:
+                        reason = comp.get("review_reason", "") or ""
+                        if not reason.endswith(('白底红字', '白底橘字', '白底黑字')):
+                            comp["review_reason"] = (reason + '；' + slot_annotation) if reason else slot_annotation
 
                 return {
                     "roi_index": roi_idx,
@@ -972,6 +1058,10 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
 
                 detections = []
                 for comp in slot.get("components", []):
+                    # 剔除未匹配到的元件，不写入 Excel 和更新后的数据文件
+                    review_reason = comp.get("review_reason", "")
+                    if "未匹配到" in review_reason:
+                        continue
                     detections.append({
                         "detection_id": comp.get("detection_id", f"{slot_id}_det_{len(detections):03d}"),
                         "bbox_2d": comp.get("bbox_2d", [0.0, 0.0, 0.0, 0.0]),

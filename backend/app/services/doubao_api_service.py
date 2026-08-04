@@ -106,8 +106,115 @@ class DoubaoAPIService:
                 return None
         return None
 
+    def _normalize_match_key(self, text: str) -> str:
+        """归一化匹配键:去除空格、统一大小写、去除常见装饰符号."""
+        if not text:
+            return ""
+        normalized = text.strip().upper()
+        # 去除常见装饰:括号、引号、空格、点
+        normalized = re.sub(r'[\s\(\)\[\]\"\'.]+', '', normalized)
+        return normalized
+
+    def _post_validate_matches(self, parsed_result: Dict[str, Any],
+                               component_mapping: Optional[Dict[str, Dict[str, str]]]) -> Dict[str, Any]:
+        """后处理校验 LLM 返回的匹配结果,防止单字符/多字符误匹配.
+
+        校验逻辑:
+        1. 如果 matched_mapping_key 不在映射表中,清空该字段.
+        2. 如果 matched_mapping_key 是多字符(如L1),但 id_text 只包含其中部分字符
+           (如"1"),且映射表中有精确单字符项(如"1"),则改为匹配单字符项.
+        3. 如果 mapped_key 的归一化形式不在映射表中(可能是LLM做了改写),
+           尝试找最接近的精确匹配,找不到则清空.
+
+        Args:
+            parsed_result: LLM 返回的解析结果.
+            component_mapping: 元件映射表(可选).
+
+        Returns:
+            校验后的结果.
+        """
+        if not component_mapping or not parsed_result:
+            return parsed_result
+
+        # 构建映射表的归一化索引,加速查找
+        norm_to_key: Dict[str, str] = {}
+        for key in component_mapping.keys():
+            norm = self._normalize_match_key(key)
+            if norm and norm not in norm_to_key:
+                norm_to_key[norm] = key
+
+        components = parsed_result.get("components", []) or []
+        for comp in components:
+            if not isinstance(comp, dict):
+                continue
+
+            matched_key = (comp.get("matched_mapping_key") or "").strip()
+            if not matched_key:
+                continue
+
+            id_text = (comp.get("id_text") or "").strip()
+
+            # 1) 归一化后是否能在映射表中找到
+            norm_matched = self._normalize_match_key(matched_key)
+            resolved_key = norm_to_key.get(norm_matched)
+
+            # 2) 防单字符/多字符误匹配:若 mapped_key 比 id_text 长很多,
+            #    且映射表中存在 id_text 精确单字符项,优先用单字符.
+            if resolved_key and id_text:
+                id_norm = self._normalize_match_key(id_text)
+                # 如果 id_text 本身归一化后是 matched_key 的真子串
+                # 且映射表中恰好存在该单字符的精确条目,则改用单字符条目
+                if (id_norm
+                        and id_norm != norm_matched
+                        and norm_matched.endswith(id_norm)
+                        and id_norm in norm_to_key):
+                    single_key = norm_to_key[id_norm]
+                    # 仅当映射表中没有原始多字符条目时,才改写;否则保留 LLM 选择
+                    # 这里保守处理:如果 LLM 选的是多字符,但识别文本只是单字符,
+                    # 强制改为单字符,因为按规则19,这是更精确的匹配.
+                    if self._normalize_match_key(single_key) != self._normalize_match_key(resolved_key):
+                        logger.info(
+                            "后处理校验: 元件id_text='%s' 被LLM匹配到'%s',"
+                            "按规则19改写为单字符精确匹配'%s'",
+                            id_text, resolved_key, single_key
+                        )
+                        resolved_key = single_key
+                        norm_matched = id_norm
+
+            if not resolved_key:
+                # 归一化找不到,尝试在映射表中搜:matched_key 是否是某项的子串
+                # (反过来:某项的归一化是否等于 matched_key 的归一化的子串)
+                for norm_key, orig_key in norm_to_key.items():
+                    if norm_key and norm_matched and (
+                        norm_matched.endswith(norm_key) or norm_key.endswith(norm_matched)
+                    ):
+                        # 选更短、更精确的那个
+                        if len(norm_key) <= len(norm_matched):
+                            resolved_key = orig_key
+                            break
+
+            if resolved_key:
+                if resolved_key != matched_key:
+                    comp["matched_mapping_key"] = resolved_key
+                # 修正 review_reason 以反映实际匹配情况
+                if comp.get("review_reason") in (None, "", "未匹配到", "未在元件映射表中找到匹配"):
+                    comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{resolved_key}）"
+            else:
+                # 实在找不到匹配,清空 matched_mapping_key
+                logger.warning(
+                    "后处理校验: LLM返回的matched_mapping_key='%s' 在映射表中找不到,"
+                    "已清空(元件id_text='%s')",
+                    matched_key, id_text
+                )
+                comp["matched_mapping_key"] = ""
+                if not comp.get("review_reason"):
+                    comp["review_reason"] = "未匹配到"
+
+        return parsed_result
+
     def extract_components_from_image(self, image_path: Path, component_mapping: Dict[str, Dict[str, str]] = None, 
-                                     use_keys_only: bool = False, matched_keys: List[str] = None) -> Dict[str, Any]:
+                                     use_keys_only: bool = False, matched_keys: List[str] = None,
+                                     extra_hint: str = "") -> Dict[str, Any]:
         """使用豆包 Seed 1.6 视觉 API 从仓位图片提取元件信息.
 
         参数:
@@ -141,7 +248,7 @@ class DoubaoAPIService:
 重要规则：
 1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方或元件内部是否有符合'#数字+字母'格式的仓号（包括(#3B)这样被括号包起来的形式），若有则该元件top_left_corner就填它（去掉括号后只保留#3B）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
 2. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
-3. slot_annotation为白底红字标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母R**的符号（包括'⚠'或带边框的警示三角内嵌R），则该仓位的slot_annotation填'白底红字'，否则填空字符串。**关键判断依据**：三角R符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记
+3. slot_annotation为仓位颜色标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母**的符号（包括'⚠'或带边框的警示三角），则根据三角形内的字母决定slot_annotation的值：内含'R'填'白底红字'，内含'O'填'白底橘字'。如果没有发现任何三角字母符号，填'白底黑字'。**关键判断依据**：三角字母符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记。**特别注意：三角内的'R'或'O'本身不是元件，不要将其作为元件返回**，它只是 slot_annotation 的判断依据
 4. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
 5. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
 7. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
@@ -156,7 +263,15 @@ class DoubaoAPIService:
 16. 被矩形包围的'A'和'V'不要识别为电流表和电压表。
 17. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
 18. 特征（feature）仅作为辅助区分手段，不能仅凭特征匹配。必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
+19. 严格精确匹配原则（重要）：matched_mapping_key 必须与元件旁/内识别到的文字**完全一致**。
+   - 若元件旁只能辨识出"1"，就必须匹配"1"，绝不能匹配到包含"1"作为子串的更长标签（如"L1"、"H1"、"T1"、"11"等）。
+   - 若元件旁只能辨识出"L"，就必须匹配"L"，绝不能匹配到"L1"、"L2"、"L3"等。
+   - 若元件旁只能辨识出"N"，就必须匹配"N"，绝不能匹配到其他包含"N"的标签。
+   - 禁止自行组合、扩展、补全或截断文字。例如元件旁只看到一个"1"字符，绝不能输出"L1"或"1A"等。
+   - 单字符元件（1、2、3、4、N、E、H、T、L、R、S、O、P 等）和多字符元件（如L1、L2、L3、H1、T1）是独立条目，必须按视觉识别到的实际字符精确匹配，不得相互替代。
+20. 单字符优先规则：当元件旁只显示一个字符时，该字符就是完整的元件标识，不要因为旁边有L1/L2/L3等同组元件就自动推断成"L"+数字的组合。L1/L2/L3 的匹配需要元件旁明确出现"L+数字"的组合文字（如"L1"），单独出现"1"不构成L1的匹配依据。
 
+{extra_hint}
 {mapping_text}
 
 请严格按照以下JSON格式返回结果，不要包含任何额外的解释或markdown格式：
@@ -237,6 +352,8 @@ class DoubaoAPIService:
                     # 线路名字段暂时不使用，强制清空（不依赖LLM识别）
                     for comp in parsed_result.get("components", []) or []:
                         comp["top_right_corner"] = ""
+                    # 后处理校验:防止单字符/多字符误匹配(如"1"被匹配到"L1")
+                    parsed_result = self._post_validate_matches(parsed_result, component_mapping)
                     if attempt > 0:
                         logger.info(f"Doubao Retry succeeded on attempt {attempt + 1}")
                     return parsed_result
@@ -358,7 +475,7 @@ class DoubaoAPIService:
 1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方是否有符合'#数字+字母'格式的文本，若有则该元件top_left_corner就填它；只有当元件正下方找不到任何符合格式的仓号文本时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
 2. top_right_corner为线路编号标识。检查仓位图片正上方中间或正下方中间位置（不是元件旁边），如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；如果正上方/正下方中间位置没有，则空字符串。**不要把元件旁边的字母数字混淆到top_right_corner**
 3. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
-4. slot_annotation为白底红字标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母R**的符号（包括'⚠'或带边框的警示三角内嵌R），则该仓位的slot_annotation填'白底红字'，否则填空字符串。**关键判断依据**：三角R符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记
+4. slot_annotation为仓位颜色标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母**的符号（包括'⚠'或带边框的警示三角），则根据三角形内的字母决定slot_annotation的值：内含'R'填'白底红字'，内含'O'填'白底橘字'。如果没有发现任何三角字母符号，填'白底黑字'。**关键判断依据**：三角字母符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记。**特别注意：三角内的'R'或'O'本身不是元件，不要将其作为元件返回**，它们只是 slot_annotation 的判断依据
 5. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
 6. 对每个元件进行识别时，必须同时结合文字信息(key)和特征(feature)进行综合判断
 7. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容

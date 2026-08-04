@@ -6,43 +6,8 @@ from typing import Any
 from .router import canonical_label
 
 
-DEFAULT_COMPONENT_IOU_THRESHOLD = 0.5
 DEFAULT_SLOT_IOU_THRESHOLD = 0.6
 DEFAULT_SLOT_CONTAINMENT_THRESHOLD = 0.85
-MCCB_EQUIVALENT_LABELS = {"MCCB", "A_T_S", "ATS"}
-SWITCH_CONFLICT_LABELS = {"F_SW", "SW"}
-DEFAULT_UNIQUE_PER_SLOT_COMPONENT_LABELS = {
-    "B_B_C",
-    "30V_DC",
-    "1_ON",
-    "2_OFF",
-    "3_TRIP",
-    "4_RESET",
-    "L_T",
-    "SPACE",
-    "L1_B",
-    "L2_B",
-    "L3_B",
-    "CLP",
-    "SUPPLY",
-    "H",
-    "T",
-    "L3_A",
-    "L2_A",
-    "L1_A",
-    "CONTROL_COMPARTMENT",
-    "DPA",
-    "DUMMY",
-    "CABLE_COMPARTMENT",
-    "M_A",
-    "BUSDUCT_COMPARTMENT",
-    "PFC",
-    "ACB",
-    "MCCB",
-    "SW",
-    "F_SW",
-    "A_T_S",
-}
 
 
 @dataclass
@@ -78,44 +43,14 @@ def containment_ratio(outer: list[int] | tuple[int, int, int, int], inner: list[
 
 
 def _bbox(item: dict[str, Any]) -> list[int]:
-    bbox = item.get("bbox_px") or item.get("bbox") or []
-    return [int(round(float(value))) for value in bbox[:4]]
+    bbox = item.get("bbox_2d") or item.get("bbox_px") or []
+    if not bbox:
+        raise ValueError(f"missing bbox in item: {item}")
+    return [int(round(float(value))) for value in bbox]
 
 
 def _score(item: dict[str, Any]) -> float:
-    try:
-        return float(item.get("score") or item.get("confidence") or 0.0)
-    except (TypeError, ValueError):
-        return 0.0
-
-
-def _label_key(label: str) -> str:
-    canonical = canonical_label(label)
-    if canonical in MCCB_EQUIVALENT_LABELS:
-        return "MCCB"
-    return canonical
-
-
-def _semantic_label_key(label: str) -> str:
-    canonical = canonical_label(label)
-    return "A_T_S" if canonical == "ATS" else canonical
-
-
-def _component_conflicts(kept: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    switch_labels = {
-        canonical_label(str(item.get("label") or ""))
-        for item in kept
-        if canonical_label(str(item.get("label") or "")) in SWITCH_CONFLICT_LABELS
-    }
-    if len(switch_labels) <= 1:
-        return []
-    return [
-        {
-            "reason": "switch_type_conflict",
-            "labels": sorted(switch_labels),
-            "review_reason": "同时识别到F_SW和SW，请审核",
-        }
-    ]
+    return float(item.get("score") or 0.0)
 
 
 def deduplicate_slots(
@@ -174,102 +109,3 @@ def deduplicate_slots(
             kept.append(candidate)
 
     return DedupResult(kept=kept, removed=removed)
-
-
-def deduplicate_components_by_iou(
-    detections: list[dict[str, Any]],
-    iou_threshold: float = DEFAULT_COMPONENT_IOU_THRESHOLD,
-) -> DedupResult:
-    kept: list[dict[str, Any]] = []
-    removed: list[dict[str, Any]] = []
-    conflicts: list[dict[str, Any]] = []
-
-    for original in sorted(detections, key=lambda item: _score(item), reverse=True):
-        candidate = dict(original)
-        candidate_label = canonical_label(str(candidate.get("label") or ""))
-        candidate_key = _label_key(candidate_label)
-        if candidate_label == "Components":
-            kept.append(candidate)
-            continue
-
-        duplicate_of: dict[str, Any] | None = None
-        for current in kept:
-            current_label = canonical_label(str(current.get("label") or ""))
-            if _label_key(current_label) != candidate_key:
-                continue
-            iou = bbox_iou(_bbox(candidate), _bbox(current))
-            if iou >= iou_threshold:
-                duplicate_of = {
-                    "removed": candidate,
-                    "kept": current,
-                    "reason": "component_iou_duplicate",
-                    "iou": round(iou, 4),
-                    "dedup_key": candidate_key,
-                }
-                break
-
-        if duplicate_of:
-            removed.append(duplicate_of)
-        else:
-            kept.append(candidate)
-
-    conflicts.extend(_component_conflicts(kept))
-
-    return DedupResult(kept=kept, removed=removed, conflicts=conflicts)
-
-
-def deduplicate_components_by_semantic_unique(
-    detections: list[dict[str, Any]],
-    unique_labels: list[str] | set[str] | tuple[str, ...] | None = None,
-) -> DedupResult:
-    configured_labels = unique_labels or DEFAULT_UNIQUE_PER_SLOT_COMPONENT_LABELS
-    unique_keys = {_semantic_label_key(label) for label in configured_labels}
-    items = [dict(item) for item in detections]
-    grouped: dict[str, list[int]] = {}
-    for index, item in enumerate(items):
-        key = _semantic_label_key(str(item.get("label") or ""))
-        if key in unique_keys:
-            grouped.setdefault(key, []).append(index)
-
-    removed_indices: set[int] = set()
-    removed: list[dict[str, Any]] = []
-    for key, indices in grouped.items():
-        if len(indices) <= 1:
-            continue
-
-        best_index = max(
-            indices,
-            key=lambda idx: (
-                _score(items[idx]),
-                bbox_area(_bbox(items[idx])),
-                -idx,
-            ),
-        )
-        best_item = items[best_index]
-        for index in indices:
-            if index == best_index:
-                continue
-            removed_indices.add(index)
-            removed.append(
-                {
-                    "removed": items[index],
-                    "kept": best_item,
-                    "reason": "component_semantic_duplicate",
-                    "dedup_key": key,
-                    "rule": "unique_per_slot_keep_highest_score_then_larger_area",
-                }
-            )
-
-    kept = [item for index, item in enumerate(items) if index not in removed_indices]
-    return DedupResult(kept=kept, removed=removed, conflicts=_component_conflicts(kept))
-
-
-def deduplicate_components(
-    detections: list[dict[str, Any]],
-    iou_threshold: float = DEFAULT_COMPONENT_IOU_THRESHOLD,
-    mode: str = "iou",
-    unique_labels: list[str] | set[str] | tuple[str, ...] | None = None,
-) -> DedupResult:
-    if str(mode or "").strip().lower() in {"semantic", "semantic_unique", "unique"}:
-        return deduplicate_components_by_semantic_unique(detections, unique_labels=unique_labels)
-    return deduplicate_components_by_iou(detections, iou_threshold=iou_threshold)
