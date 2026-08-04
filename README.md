@@ -104,7 +104,8 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 
 ### 数据存储
 
-- **PostgreSQL** — 业务数据持久化（jobs、rois、job_logs 表位于 `cabinet_extra` schema）
+- **PostgreSQL** — 业务数据持久化（jobs、rois、job_logs、component_mappings 表位于 `cabinet_extra` schema）
+- **Redis** — 元件映射表缓存（cache-aside，不可用时自动降级直连 PostgreSQL）
 - **本地文件系统** — 上传 PDF、转 PNG 图片、运行时数据（`data/runtime_data/`）
 - **YOLO 模型权重** — 本地文件（`models/slot_yolo/`、`models/component_yolo/`）
 
@@ -140,12 +141,12 @@ ui-extract-roi-3/
 ├── backend/                              # FastAPI 后端服务（端口 8018）
 │   ├── app/
 │   │   ├── core/                         # 核心模块
-│   │   │   ├── config.py                 # 应用配置加载
+│   │   │   ├── context.py                # 运行时上下文（AppContext + 路径/元数据工具）
 │   │   │   ├── db.py                     # 数据库连接管理器
 │   │   │   ├── exceptions.py             # 自定义异常类
 │   │   │   ├── logger.py                 # 日志配置（SafeTimedRotatingFileHandler）
-│   │   │   ├── response.py               # 统一响应格式
-│   │   │   └── utils.py                  # 通用工具函数
+│   │   │   ├── redis_client.py           # Redis 客户端创建（懒加载降级）
+│   │   │   └── response.py               # 统一响应格式（{code, message, data}）
 │   │   ├── models/
 │   │   │   ├── database.py              # 数据库表定义 + schema 版本常量
 │   │   │   └── orm.py                   # SQLAlchemy ORM 模型（jobs/rois/job_logs）
@@ -155,8 +156,9 @@ ui-extract-roi-3/
 │   │   │       ├── dedup.py              # 仓位检测结果去重
 │   │   │       ├── ocr_runner.py         # OCR 执行器
 │   │   │       └── router.py             # 模块路由
-│   │   ├── repositories/                 # 数据访问层
+│   │   ├── repositories/                 # 数据访问层（Session 注入）
 │   │   │   ├── job_repository.py         # 任务 CRUD
+│   │   │   ├── mapping_repository.py     # 元件映射表 CRUD
 │   │   │   └── roi_repository.py         # ROI CRUD
 │   │   ├── routers/                      # API 路由层
 │   │   │   ├── jobs.py                   # 任务相关接口（含批量检测）
@@ -166,12 +168,17 @@ ui-extract-roi-3/
 │   │   ├── schemas/                      # Pydantic 请求/响应模型
 │   │   │   └── mapping_schema.py         # 映射表模型
 │   │   ├── services/                     # 业务服务层
-│   │   │   ├── component_mapping_loader.py # 映射表加载器（线程安全）
 │   │   │   ├── component_mapping_service.py # 映射表读写服务
+│   │   │   ├── component_match.py        # 公共匹配模块（文本规范化/映射匹配/任务产物读取）
+│   │   │   ├── component_review.py       # 元件审核数据组装/保存
 │   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
+│   │   │   ├── excel_export.py           # Excel 导出
+│   │   │   ├── job_service.py            # 任务核心编排（CRUD/视图组装）
 │   │   │   ├── mock_data_service.py      # Mock 数据服务
-│   │   │   ├── pipeline_service.py       # 流水线处理（YOLO + 识别）
-│   │   │   └── roi_service.py            # ROI 标注服务
+│   │   │   ├── pipeline_service.py       # 流水线核心编排（状态机/OCR 流程）
+│   │   │   ├── roi_service.py            # ROI 标注服务
+│   │   │   ├── slot_detection.py         # 仓位检测（单/批量）
+│   │   │   └── yolo_runners.py           # YOLO 模型加载与推理
 │   │   ├── utils/                        # 工具函数
 │   │   │   ├── excel_utils.py            # Excel 写入工具
 │   │   │   ├── file_utils.py             # 文件读写工具
@@ -186,9 +193,14 @@ ui-extract-roi-3/
 │   ├── src/
 │   │   ├── api/                          # API 请求封装
 │   │   │   └── index.js                  # axios 实例 + 所有接口
+│   │   ├── composables/                  # 组合式函数
+│   │   │   ├── useJobPolling.js          # 任务状态轮询
+│   │   │   └── useCanvasAnnotation.js    # 画布标注交互
 │   │   ├── router/                       # 路由配置
 │   │   ├── store/                        # Pinia 状态管理
 │   │   │   └── jobStore.js               # 任务状态
+│   │   ├── utils/                        # 工具函数
+│   │   │   └── response.js               # 统一响应解包（unwrap）
 │   │   ├── views/                        # 页面组件
 │   │   │   ├── AnnotateView.vue          # 标注页面
 │   │   │   ├── SlotReviewView.vue        # 仓位审核
@@ -205,7 +217,9 @@ ui-extract-roi-3/
 ├── config/                               # 配置文件
 │   ├── config.yaml                       # 主配置（git 忽略，首次运行需手动创建）
 │   └── 元件映射表.md                      # 元件映射表
-├── scripts/                              # 运维脚本（模型下载/DB 检查/迁移）
+├── scripts/                              # 运维脚本（模型下载/映射加载/数据迁移）
+├── sql/
+│   └── component_mappings.sql            # 元件映射表建表与初始化数据（127 条）
 ├── .env.example                          # 环境变量示例
 ├── .gitignore                            # Git 忽略规则
 └── README.md
@@ -296,16 +310,17 @@ npm run dev
 
 ## 元件映射表
 
-元件映射表位于 `config/元件映射表.md`，包含 75 条元件定义。映射表格式：
+元件映射表（已迁入 PostgreSQL `cabinet_extra.component_mappings` 表，共 **127 条**定义，原始数据源为 `config/元件映射表.md`）。映射表格式（`特征` 字段已按需求移除）：
 
 | 字段 | 说明 | 示例 |
 | ---- | ---- | ---- |
-| 文字信息 | 元件标识 | `800A TPN D.O.T. MCCB` |
-| Line1 | 英文名称 | `800A TPN D.O.T. MCCB` |
-| Line2 | 补充英文信息 | `3 POLE` |
-| Line3 | 中文名称 | `800A TPN D.O.T. MCCB` |
-| Line4 | 补充中文信息 | — |
-| 备注 | 特征描述 | 向上拨动手柄，接上端电源 |
+| text_info | 元件标识 | `800A TPN D.O.T. MCCB` |
+| line1 | 英文名称 | `800A TPN D.O.T. MCCB` |
+| line2 | 补充英文信息 | `3 POLE` |
+| line3 | 中文名称 | `800A TPN D.O.T. MCCB` |
+| line4 | 补充中文信息 | — |
+
+建表与初始化数据见 `sql/component_mappings.sql`。
 
 ### 匹配流程
 
@@ -413,7 +428,7 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 **索引**：`job_id` 主键索引。
 
-**注意**：`pipeline_mode` 和 `error_message` 字段在实际数据库中**不存在**。如需使用需通过 `ALTER TABLE` 添加。
+**注意**：`pipeline_mode` 和 `error_message` 字段在实际数据库中**不存在**（已核实，表共 17 列）。代码（`orm.py`/`database.py`）已按远程库真实结构对齐，**不包含**这两列；运行时 mock/real 流水线模式由环境变量 `PIPELINE_MODE` / `config/config.yaml` 的 `app.pipeline_mode` 驱动（`ctx.pipeline_mode`），YOLO 模型不可用的降级信息改走日志输出。
 
 #### 2. `cabinet_extra.rois` — ROI 标注表
 
@@ -463,13 +478,18 @@ Router（HTTP） → Service（业务逻辑） → Repository（纯数据库访�
 | Repository | 职责 |
 | ---- | ---- |
 | `job_repository.py` | 任务记录的创建、查询、更新（纯 CRUD） |
+| `mapping_repository.py` | 元件映射表的增删改查与模糊搜索（纯 CRUD） |
 | `roi_repository.py` | ROI 记录的查询、批量替换、单条更新（纯 CRUD） |
 
-Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、文件读写、坐标映射、状态流转等业务逻辑统一放在 `backend/app/services/` 下的 Service 层。
+Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、文件读写、坐标映射、状态流转等业务逻辑统一放在 `backend/app/services/` 下的 Service 层。Repository 函数统一接收 SQLAlchemy `Session` 参数（Session 注入），由 Service 层通过 `AppContext.session()` 创建后传入，不直接访问 `ctx`。
 
-**元件映射表**以 JSON 文件形式存储（路径通过 `config.yaml` 配置），通过 `backend/app/services/component_mapping_service.py` 直接读写管理。
+**元件映射表**存储在 PostgreSQL `cabinet_extra.component_mappings` 表，通过 `mapping_repository`（Session 注入）与 `component_mapping_service` 读写管理，并配合 Redis 缓存加速（见"Redis 缓存"章节）。
 
 连接管理通过 `AppContext.session()` → SQLAlchemy Session 统一创建，Repository 层使用 SQLAlchemy ORM 访问数据库。
+
+### 统一响应契约
+
+业务端点（`/api/*`）统一返回 `{code, message, data}` 结构：`code` 为业务错误码（`0` 表示成功，非 0 对应 `core/response.py` 中的错误码分段，如 2xxx 参数错误、4xxx 资源错误），`message` 为提示信息，`data` 为业务数据。异常由 `core/exceptions.py` 的自定义异常抛出，前端通过 `src/utils/response.js` 的 unwrap 统一解包。
 
 ---
 
@@ -488,6 +508,22 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 | `ARK_API_KEY` | 豆包 API 密钥 | （空） |
 | `FORCE_CPU` | 强制使用 CPU | `0` |
 | `PIPELINE_MODE` | 流水线模式（mock / real） | `real` |
+| `REDIS_ENABLED` | 是否启用 Redis 缓存（设 `0`/`false`/`off`/`no` 可禁用） | `true` |
+| `REDIS_HOST` | Redis 主机地址 | `127.0.0.1` |
+| `REDIS_PORT` | Redis 端口 | `6379` |
+| `REDIS_DB` | Redis 数据库编号 | `0` |
+| `REDIS_PASSWORD` | Redis 密码（可选，默认无） | （空） |
+
+### Redis 缓存
+
+元件映射表（`cabinet_extra.component_mappings` 表）加载时使用 Redis 缓存加速（cache-aside 模式）。默认无需任何额外配置即可运行——本机存在 Redis 服务（`127.0.0.1:6379`，db0，无密码）即自动启用缓存；Redis 不可用时自动降级直连 PostgreSQL，不影响功能。
+
+**缓存一致性策略**：
+
+- **读缓存**：先读缓存，未命中时查询 PostgreSQL 并回填缓存
+- **写后失效**：增/删/改操作在数据库提交成功后立即删除对应缓存键，保证数据一致
+- **TTL 兜底**：缓存键 TTL 为 3600 秒，防止缓存长期不刷新导致数据不一致
+- **自动降级**：Redis 连接不可用时自动降级为直连 PostgreSQL，功能不受影响
 
 ### 配置文件 `config/config.yaml`
 
@@ -612,7 +648,9 @@ pip install mkl==2021.4.0
 
 ### 2026-08-04
 
-- **代码清理**：删除死文件（`models/schemas.py`、`models/__init__.py`、`schemas/job_schema.py`、`fusion_ocr/direct_name.py`、`fusion_ocr/excel_writer.py`、`fusion_ocr/hard_case_exporter.py`）；删除 `dedup.py` 中 3 个未使用的元件去重函数（~100 行）；清理 `fusion_ocr/__init__.py`、`schemas/__init__.py` 中的失效导出；删除无引用的 `config.mock.yaml`、`pip_config.ini`、过时的 `PROJECT_STRUCTURE.md`；精简 `scripts/` 目录（28 → 9 个脚本，保留每类最新版本，删除重复/硬编码密码的一次性脚本）
+- **ORM 对齐远程库真实结构（Task 6 收尾）**：远程库 `cabinet_extra.jobs` 表共 17 列，**无** `pipeline_mode`/`error_message` 列（属主 postgres，应用用户无 DDL 权限）。按"不改数据库、改代码"原则，从 `models/orm.py` 与 `models/database.py` DB_SCHEMA 中**移除**这两列，同步清理 `to_dict()`/`contract_job_meta`/`pipeline_service` 中的对应读取；mock/real 模式改由 `ctx.pipeline_mode`（`PIPELINE_MODE` 环境变量 / config 驱动）判定，YOLO 不可用降级信息改走 `logger.warning`；删除临时探查脚本与 `sql/alter_jobs_add_columns.sql`。验证：`GET /api/jobs` 返回 200（107 条，响应无 pipeline_mode 键），`POST /api/jobs/{id}/process` 正确返回 404 NotFoundError（不再被 UndefinedColumn 500 掩盖）
+- **架构重构收尾（Task 5）**：删除 `core/config.py`（约 90% 死代码，`resolve_config_path` 迁至 `app/utils/file_utils.py`）与 `core/utils.py`（纯 re-export shim，函数均已迁至 `app/utils/` 并按职责拆分）；`services/` 新增 `component_match.py`/`yolo_runners.py`/`excel_export.py`/`component_review.py`/`slot_detection.py`，`pipeline_service.py`/`job_service.py` 瘦身为核心编排；`repositories/` 新增 `mapping_repository.py`（Repository 统一 Session 注入）；`services/component_mapping_loader.py` 移至 `scripts/`；删除 4 个含硬编码密码的一次性脚本（check_db_schema/fix_all_paths/migrate_sqlite_to_pg/verify_migration），`scripts/` 现共 7 个脚本；业务端点统一 `{code, message, data}` 响应包装；前端新增 Pinia `jobStore`、`composables/useJobPolling.js`/`useCanvasAnnotation.js`、`utils/response.js`（unwrap）
+- **代码清理**：删除死文件（`models/schemas.py`、`models/__init__.py`、`schemas/job_schema.py`、`fusion_ocr/direct_name.py`、`fusion_ocr/excel_writer.py`、`fusion_ocr/hard_case_exporter.py`）；删除 `dedup.py` 中 3 个未使用的元件去重函数（~100 行）；清理 `fusion_ocr/__init__.py`、`schemas/__init__.py` 中的失效导出；删除无引用的 `config.mock.yaml`、`pip_config.ini`、过时的 `PROJECT_STRUCTURE.md`；精简 `scripts/` 目录（保留每类最新版本，删除重复/硬编码密码的一次性脚本）
 - **后处理校验**：`doubao_api_service` 新增 `_post_validate_matches`，防止单字符元件（如 `1`）被错误匹配到多字符标签（如 `L1`）；prompt 新增规则 19/20 加强精确匹配约束
 - **元件审核索引修复**：`ComponentReviewView` 编辑/删除按钮改用原始数组索引 `_origIdx`，修复过滤后索引错位导致编辑到错误元件的问题
 - **未匹配元件剔除**：`save_component_review` 在后端源头剔除 `review_reason` 含"未匹配到"的元件，确保不写入 corrected_component_summary.json 和 Excel

@@ -14,13 +14,11 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.jobs (
     updated_at TEXT NOT NULL,
     status TEXT NOT NULL,
     page_count INTEGER NOT NULL,
-    pipeline_mode TEXT NOT NULL,
     manifest_path TEXT,
     slot_summary_path TEXT,
     component_summary_path TEXT,
     ocr_summary_path TEXT,
     excel_path TEXT,
-    error_message TEXT,
     preview_dpi INTEGER NOT NULL,
     export_dpi INTEGER NOT NULL,
     project_number TEXT,
@@ -47,6 +45,17 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.rois (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(job_id, page_index, roi_index)
+);
+
+CREATE TABLE IF NOT EXISTS cabinet_extra.component_mappings (
+    id SERIAL PRIMARY KEY,
+    text_info TEXT NOT NULL UNIQUE,
+    line1 TEXT NOT NULL DEFAULT '',
+    line2 TEXT NOT NULL DEFAULT '',
+    line3 TEXT NOT NULL DEFAULT '',
+    line4 TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 """
 

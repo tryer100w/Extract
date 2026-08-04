@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from ..core.utils import ensure_dir, read_json, write_json, resolve_db_path
+from ..core.exceptions import NotFoundError
+from app.utils import ensure_dir, read_json, write_json, resolve_db_path
 from ..core.context import AppContext, artifact_relpath
 from ..repositories import get_job, list_rois, update_job
 
@@ -45,7 +46,8 @@ def render_preview_for_page(ctx: AppContext, job_row: Any, page_index: int) -> d
 
 def get_page_rois(ctx: AppContext, job_id: str, page_index: int) -> list[dict[str, Any]]:
     """Get ROIs for a specific page."""
-    rois = list_rois(ctx, job_id, page_index)
+    with ctx.session() as session:
+        rois = list_rois(session, job_id, page_index)
     return [
         {
             "roi_index": int(row["roi_index"]),
@@ -88,13 +90,14 @@ def save_page_rois(ctx: AppContext, job_id: str, page_index: int, rois: list[dic
     """Save ROIs for a page."""
     import datetime as dt
 
-    from ..core.utils import sanitize_token
+    from app.utils import sanitize_token
     from ..models.orm import Roi
     from ..repositories import replace_rois_for_page
 
-    job_row = get_job(ctx, job_id)
+    with ctx.session() as session:
+        job_row = get_job(session, job_id)
     if job_row is None:
-        raise ValueError("Job not found.")
+        raise NotFoundError(message="任务不存在")
 
     preview_meta = render_preview_for_page(ctx, job_row, page_index)
 
@@ -130,10 +133,12 @@ def save_page_rois(ctx: AppContext, job_id: str, page_index: int, rois: list[dic
             )
         )
 
-    saved_count = replace_rois_for_page(ctx, job_row["job_id"], page_index, normalized_rois)
+    with ctx.session() as session:
+        saved_count = replace_rois_for_page(session, job_row["job_id"], page_index, normalized_rois)
 
     if saved_count > 0:
-        update_job(ctx, job_id, status="waiting_slot_review")
+        with ctx.session() as session:
+            update_job(session, job_id, status="waiting_slot_review")
 
     return saved_count
 
@@ -149,7 +154,8 @@ def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
     from ..core.context import contract_artifact_paths, contract_job_meta
     from ..repositories import update_roi_artifact_path, update_job
 
-    roi_rows = list_rois(ctx, job_row["job_id"])
+    with ctx.session() as session:
+        roi_rows = list_rois(session, job_row["job_id"])
     if not roi_rows:
         raise RuntimeError("No ROI has been saved for this job.")
 
@@ -182,7 +188,8 @@ def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
             pix = page.get_pixmap(dpi=job_row["export_dpi"], clip=clip, alpha=False)
             artifact_path.write_bytes(pix.tobytes("png"))
 
-            update_roi_artifact_path(ctx, roi_row["id"], artifact_name)
+            with ctx.session() as session:
+                update_roi_artifact_path(session, roi_row["id"], artifact_name)
 
             manifest_payload["rois"].append(
                 {
@@ -209,17 +216,20 @@ def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
 
     manifest_path = roi_dir / ctx.config["pipeline"]["manifest_filename"]
     write_json(manifest_path, manifest_payload)
-    update_job(ctx, job_row["job_id"], manifest_path=str(manifest_path))
+    with ctx.session() as session:
+        update_job(session, job_row["job_id"], manifest_path=str(manifest_path))
     return manifest_path
 
 
 def get_job_result(ctx: AppContext, job_id: str) -> dict[str, Any]:
     """Get job result with all artifacts."""
-    job_row = get_job(ctx, job_id)
+    with ctx.session() as session:
+        job_row = get_job(session, job_id)
     if job_row is None:
-        raise ValueError("Job not found.")
+        raise NotFoundError(message="任务不存在")
     
-    roi_rows = list_rois(ctx, job_id)
+    with ctx.session() as session:
+        roi_rows = list_rois(session, job_id)
     pages = build_page_groups(ctx, job_row)
     
     pipeline_result_path = ctx.artifact_dir(job_row, "excel") / ctx.config["pipeline"]["pipeline_result_filename"]
@@ -241,7 +251,8 @@ def get_job_result(ctx: AppContext, job_id: str) -> dict[str, Any]:
 
 def build_page_groups(ctx: AppContext, job_row: Any) -> list[dict[str, Any]]:
     """Build page groups with ROIs."""
-    roi_rows = list_rois(ctx, job_row["job_id"])
+    with ctx.session() as session:
+        roi_rows = list_rois(session, job_row["job_id"])
     grouped: dict[int, dict[str, Any]] = {}
     
     for row in roi_rows:
@@ -270,9 +281,10 @@ def build_page_groups(ctx: AppContext, job_row: Any) -> list[dict[str, Any]]:
 
 def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
     """Get slot review payload."""
-    job_row = get_job(ctx, job_id)
+    with ctx.session() as session:
+        job_row = get_job(session, job_id)
     if job_row is None:
-        raise ValueError("Job not found.")
+        raise NotFoundError(message="任务不存在")
 
     if job_row.get("slot_summary_path"):
         slot_summary_path = resolve_db_path(ctx.storage_root, job_row["slot_summary_path"])
@@ -318,9 +330,10 @@ def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
 
 def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], decision: str) -> Path:
     """Save slot review results."""
-    job_row = get_job(ctx, job_id)
+    with ctx.session() as session:
+        job_row = get_job(session, job_id)
     if job_row is None:
-        raise ValueError("Job not found.")
+        raise NotFoundError(message="任务不存在")
     
     job_root = ctx.resolve_job_root(job_row)
     slot_summary_path = job_row.get("slot_summary_path", "")
@@ -347,7 +360,8 @@ def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], d
     }
     write_json(ctx.artifact_dir(job_row, "slot_yolo") / "slot_review.json", review_payload)
     
-    update_job(ctx, job_id, status="waiting_component_review", slot_summary_path=str(corrected_path))
+    with ctx.session() as session:
+        update_job(session, job_id, status="waiting_component_review", slot_summary_path=str(corrected_path))
     return corrected_path
 
 
@@ -394,7 +408,7 @@ def build_corrected_slot_summary(
     except ImportError:
         raise RuntimeError("OpenCV is required for slot review.")
 
-    from ..core.utils import now_iso
+    from app.utils import now_iso
     from ..core.context import artifact_relpath
 
     root = ctx.resolve_job_root(job_row)

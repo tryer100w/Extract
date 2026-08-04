@@ -14,7 +14,6 @@ from fastapi.responses import FileResponse
 from app.core.logger import get_logger
 from app.core.response import ok
 from app.services import job_service
-from app.services.pipeline_service import process_job_pipeline
 
 logger = get_logger(__name__)
 
@@ -105,8 +104,7 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
 async def process_job(request: Request, job_id: str, background_tasks: BackgroundTasks):
     """通过管道处理任务（仓位检测、OCR、元件检测、融合）."""
     ctx = request.app.state.ctx
-    job_service.ensure_job_exists(ctx, job_id)
-    background_tasks.add_task(process_job_pipeline, ctx, job_id)
+    job_service.start_pipeline(ctx, job_id, background_tasks)
     return ok(data={"status": "processing", "job_id": job_id})
 
 

@@ -22,8 +22,8 @@
           @click="handleCanvasClick"
           @mousedown="startDraw"
           @mousemove="drawing"
-          @mouseup="endDraw"
-          @mouseleave="endDraw"
+          @mouseup="endDrawHandler"
+          @mouseleave="endDrawHandler"
         ></canvas>
         <div
           v-if="selectedAnnotation !== null"
@@ -100,8 +100,10 @@
 import { ref, onMounted, onUnmounted, nextTick } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { jobApi, roiApi, pipelineApi, pdfApi } from '@/api'
+import { jobApi, roiApi, pdfApi } from '@/api'
+import { unwrap } from '@/utils/response'
 import { useJobStore } from '@/store/jobStore'
+import { useCanvasAnnotation } from '@/composables/useCanvasAnnotation'
 
 const route = useRoute()
 const router = useRouter()
@@ -114,19 +116,27 @@ const loading = ref(true)
 const pageIndex = ref(0)
 const processing = ref(false)
 const hasSaved = ref(false)
-const rotation = ref(3)
 
 const canvasRef = ref()
 const containerRef = ref()
-const imageData = ref(null)
-const image = ref(null)
-const selectedAnnotation = ref(null)
-const popupPos = ref({ x: 0, y: 0 })
-
-let isDrawing = false
-let startX = 0
-let startY = 0
 const annotations = ref([])
+
+// 复用 canvas 标注核心逻辑（画布初始化/绘制/旋转/框选交互/标注渲染）
+const {
+  rotation,
+  selectedAnnotation,
+  popupPos,
+  drawAllAnnotations,
+  drawRotatedImage,
+  loadImageFromBlob,
+  rotateLeft,
+  rotateRight,
+  handleCanvasClick,
+  startDraw,
+  drawing,
+  endDraw,
+  dispose,
+} = useCanvasAnnotation(canvasRef, annotations, pageIndex)
 
 const history = ref([])
 const historyIndex = ref(-1)
@@ -164,7 +174,8 @@ const loadJob = async () => {
       job.value = cachedJob
     } else {
       const response = await jobApi.get(jobId)
-      job.value = response.data
+      // 修复：后端契约 { code, message, data }，取 response.data.data 才是任务详情
+      job.value = unwrap(response)
       setJob(job.value)
     }
     await nextTick()
@@ -191,8 +202,12 @@ const loadSavedAnnotations = async () => {
 
   try {
     const response = await roiApi.list(jobId, 0)
-    if (response.data && response.data.length > 0) {
-      annotations.value = response.data.map((item, index) => ({
+    // 修复：兼容后端返回结构（数组 / { rois: [...] } / 统一包装壳），
+    // 修复后 ROI 可从后端正确回载，不再依赖 localStorage 兜底
+    const data = unwrap(response)
+    const rois = Array.isArray(data) ? data : (Array.isArray(data?.rois) ? data.rois : [])
+    if (rois.length > 0) {
+      annotations.value = rois.map((item, index) => ({
         ...item,
         roi_index: index,
       }))
@@ -207,126 +222,17 @@ const loadSavedAnnotations = async () => {
   }
 }
 
-const drawAllAnnotations = () => {
-  const canvas = canvasRef.value
-  const ctx = canvas.getContext('2d')
-  if (!imageData.value) return
-
-  ctx.putImageData(imageData.value, 0, 0)
-
-  annotations.value.forEach((ann, idx) => {
-    const isSelected = selectedAnnotation.value === idx
-    const screen0 = originalToScreen(ann.x0, ann.y0)
-    const screen1 = originalToScreen(ann.x1, ann.y1)
-
-    ctx.strokeStyle = isSelected ? '#f56c6c' : '#409eff'
-    ctx.lineWidth = isSelected ? 3 : 2
-    ctx.setLineDash(isSelected ? [5, 5] : [])
-    ctx.strokeRect(
-      Math.min(screen0.x, screen1.x),
-      Math.min(screen0.y, screen1.y),
-      Math.abs(screen1.x - screen0.x),
-      Math.abs(screen1.y - screen0.y)
-    )
-    ctx.setLineDash([])
-
-    ctx.fillStyle = isSelected ? '#f56c6c' : '#409eff'
-    ctx.font = '14px sans-serif'
-    ctx.fillText(`${idx + 1}. ${ann.label}`, Math.min(screen0.x, screen1.x) + 2, Math.min(screen0.y, screen1.y) + 16)
-  })
-}
-
 const loadPage = async () => {
-  const canvas = canvasRef.value
-  if (!canvas) return
-  const ctx = canvas.getContext('2d')
-
+  if (!canvasRef.value) return
   try {
     const response = await pdfApi.getPreview(jobId, pageIndex.value)
-    const blob = response.data
-    const url = URL.createObjectURL(blob)
-    image.value = new Image()
-    image.value.src = url
-
-    image.value.onload = () => {
-      drawRotatedImage()
-    }
+    // 由 composable 统一管理 objectURL 生命周期（替换/卸载时 revoke），避免内存泄漏
+    await loadImageFromBlob(response.data)
+    drawRotatedImage()
   } catch (error) {
     console.error('加载预览失败', error)
     ElMessage.error('加载预览失败: ' + (error.response?.data?.detail || error.message))
   }
-}
-
-const drawRotatedImage = () => {
-  const canvas = canvasRef.value
-  if (!canvas || !image.value) return
-  const ctx = canvas.getContext('2d')
-
-  const angle = (rotation.value * 90 * Math.PI) / 180
-  const w = image.value.width
-  const h = image.value.height
-
-  if (rotation.value % 2 === 1) {
-    canvas.width = h
-    canvas.height = w
-  } else {
-    canvas.width = w
-    canvas.height = h
-  }
-
-  ctx.clearRect(0, 0, canvas.width, canvas.height)
-  ctx.save()
-  ctx.translate(canvas.width / 2, canvas.height / 2)
-  ctx.rotate(angle)
-  ctx.drawImage(image.value, -w / 2, -h / 2)
-  ctx.restore()
-
-  imageData.value = ctx.getImageData(0, 0, canvas.width, canvas.height)
-  drawAllAnnotations()
-}
-
-const screenToOriginal = (screenX, screenY) => {
-  if (!image.value) return { x: screenX, y: screenY }
-  const w = image.value.width
-  const h = image.value.height
-  const rot = rotation.value % 4
-
-  if (rot === 0) {
-    return { x: screenX, y: screenY }
-  } else if (rot === 1) {
-    return { x: screenY, y: h - screenX }
-  } else if (rot === 2) {
-    return { x: w - screenX, y: h - screenY }
-  } else {
-    return { x: w - screenY, y: screenX }
-  }
-}
-
-const originalToScreen = (origX, origY) => {
-  if (!image.value) return { x: origX, y: origY }
-  const w = image.value.width
-  const h = image.value.height
-  const rot = rotation.value % 4
-
-  if (rot === 0) {
-    return { x: origX, y: origY }
-  } else if (rot === 1) {
-    return { x: h - origY, y: origX }
-  } else if (rot === 2) {
-    return { x: w - origX, y: h - origY }
-  } else {
-    return { x: origY, y: w - origX }
-  }
-}
-
-const rotateLeft = () => {
-  rotation.value = (rotation.value - 1 + 4) % 4
-  drawRotatedImage()
-}
-
-const rotateRight = () => {
-  rotation.value = (rotation.value + 1) % 4
-  drawRotatedImage()
 }
 
 const prevPage = () => {
@@ -343,119 +249,15 @@ const nextPage = () => {
   }
 }
 
-const handleCanvasClick = (e) => {
-  const canvas = canvasRef.value
-  const rect = canvas.getBoundingClientRect()
-  const screenX = e.clientX - rect.left
-  const screenY = e.clientY - rect.top
-
-  let clickedIndex = null
-  for (let i = 0; i < annotations.value.length; i++) {
-    const ann = annotations.value[i]
-    const screen0 = originalToScreen(ann.x0, ann.y0)
-    const screen1 = originalToScreen(ann.x1, ann.y1)
-    if (
-      screenX >= Math.min(screen0.x, screen1.x) &&
-      screenX <= Math.max(screen0.x, screen1.x) &&
-      screenY >= Math.min(screen0.y, screen1.y) &&
-      screenY <= Math.max(screen0.y, screen1.y)
-    ) {
-      clickedIndex = i
-      break
-    }
+/** 框选结束：canvas 绘制由 composable 完成，这里处理缓存/历史/提示等副作用 */
+const endDrawHandler = (e) => {
+  const newAnnotation = endDraw(e)
+  if (newAnnotation) {
+    hasSaved.value = false
+    saveHistory()
+    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
+    ElMessage.success('已添加 Component 标注')
   }
-
-  if (clickedIndex !== null) {
-    if (selectedAnnotation.value === clickedIndex) {
-      selectedAnnotation.value = null
-    } else {
-      selectedAnnotation.value = clickedIndex
-      popupPos.value = { x: screenX, y: screenY }
-    }
-    drawAllAnnotations()
-  } else {
-    selectedAnnotation.value = null
-  }
-}
-
-const startDraw = (e) => {
-  isDrawing = true
-  const rect = canvasRef.value.getBoundingClientRect()
-  const screenX = e.clientX - rect.left
-  const screenY = e.clientY - rect.top
-  const orig = screenToOriginal(screenX, screenY)
-  startX = orig.x
-  startY = orig.y
-}
-
-const drawing = (e) => {
-  if (!isDrawing) return
-  const canvas = canvasRef.value
-  const ctx = canvas.getContext('2d')
-  const rect = canvas.getBoundingClientRect()
-
-  drawAllAnnotations()
-  ctx.strokeStyle = '#409eff'
-  ctx.lineWidth = 2
-  ctx.setLineDash([5, 5])
-
-  const screenX = e.clientX - rect.left
-  const screenY = e.clientY - rect.top
-  const orig = screenToOriginal(screenX, screenY)
-
-  const screenStart = originalToScreen(startX, startY)
-  const screenEnd = originalToScreen(orig.x, orig.y)
-
-  ctx.strokeRect(
-    Math.min(screenStart.x, screenEnd.x),
-    Math.min(screenStart.y, screenEnd.y),
-    Math.abs(screenEnd.x - screenStart.x),
-    Math.abs(screenEnd.y - screenStart.y)
-  )
-  ctx.setLineDash([])
-}
-
-const endDraw = (e) => {
-  if (!isDrawing) return
-  isDrawing = false
-
-  const canvas = canvasRef.value
-  const ctx = canvas.getContext('2d')
-  const rect = canvas.getBoundingClientRect()
-
-  const screenX = e.clientX - rect.left
-  const screenY = e.clientY - rect.top
-  const orig = screenToOriginal(screenX, screenY)
-
-  const width = Math.abs(orig.x - startX)
-  const height = Math.abs(orig.y - startY)
-
-  if (width < 5 || height < 5) {
-    drawAllAnnotations()
-    return
-  }
-
-  annotations.value.push({
-    page_index: pageIndex.value,
-    roi_index: annotations.value.length,
-    label: 'Component',
-    x0: Math.min(startX, orig.x),
-    y0: Math.min(startY, orig.y),
-    x1: Math.max(startX, orig.x),
-    y1: Math.max(startY, orig.y),
-    preview_w: image.value.width,
-    preview_h: image.value.height,
-    pdf_x0: Math.min(startX, orig.x),
-    pdf_y0: Math.min(startY, orig.y),
-    pdf_x1: Math.max(startX, orig.x),
-    pdf_y1: Math.max(startY, orig.y),
-  })
-
-  hasSaved.value = false
-  saveHistory()
-  setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
-  drawAllAnnotations()
-  ElMessage.success('已添加 Component 标注')
 }
 
 const deleteAnnotationByIndex = (index) => {
@@ -484,22 +286,22 @@ const runModelExtract = async () => {
 
   processing.value = true
   try {
-    await pipelineApi.run(jobId)
+    await jobApi.process(jobId)
     ElMessage.info('正在提取仓位，请稍候...')
-    
+
     let attempts = 0
     const maxAttempts = 120
     const interval = 2000
-    
+
     while (attempts < maxAttempts) {
       await new Promise(resolve => setTimeout(resolve, interval))
       attempts++
-      
+
       try {
         const response = await jobApi.get(jobId)
         const currentStatus = response.data.data.status
         setJob(response.data.data)
-        
+
         if (currentStatus === 'waiting_slot_review') {
           ElMessage.success('模型提取完成')
           router.push(`/slot-review/${jobId}`)
@@ -527,7 +329,7 @@ const runModelExtract = async () => {
         console.error('轮询状态失败:', pollError)
       }
     }
-    
+
     ElMessage.error('模型提取超时，请稍后手动查看')
   } catch (error) {
     console.error('模型提取请求失败:', error)
@@ -575,9 +377,8 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (image.value) {
-    URL.revokeObjectURL(image.value.src)
-  }
+  // 释放 canvas 资源（revoke objectURL），防止内存泄漏
+  dispose()
   window.removeEventListener('keydown', handleKeydown)
 })
 </script>

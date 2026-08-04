@@ -28,6 +28,25 @@ class AppContext:
 
     _db_manager: DatabaseManager = None
 
+    # Redis 连接配置，默认 None 表示不可用
+    redis_config: dict[str, Any] = None
+    # Redis 客户端缓存（私有）
+    _redis: Any = None
+    # 标记是否已尝试初始化 Redis，防止 Redis 不可用时每次访问都重试连接
+    _redis_initialized: bool = False
+
+    @property
+    def redis(self) -> Any:
+        """获取 Redis 客户端实例（懒加载，可能为 None，由调用方降级处理）。"""
+        if not self._redis_initialized:
+            from app.core.redis_client import create_redis_client
+
+            # 连接尝试仅执行一次：进程运行期间 Redis 恢复后需重启才生效，
+            # 避免在热路径上反复尝试连接导致超时
+            self._redis = create_redis_client(self.redis_config)
+            self._redis_initialized = True
+        return self._redis
+
     @property
     def db(self) -> DatabaseManager:
         """获取数据库管理器实例。"""
@@ -41,7 +60,7 @@ class AppContext:
 
     def ensure_runtime_dirs(self) -> None:
         """Ensure all runtime directories exist."""
-        from .utils import ensure_dir
+        from app.utils import ensure_dir
         ensure_dir(self.storage_root)
 
     def session(self):
@@ -77,14 +96,14 @@ class AppContext:
         """Generate unique job ID."""
         import datetime as dt
         import uuid
-        from .utils import sanitize_token
+        from app.utils import sanitize_token
         prefix = sanitize_token(self.config["storage"].get("job_prefix", "job"), "job")
         stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
         return f"{prefix}_{stamp}_{uuid.uuid4().hex[:6]}"
 
     def job_root(self, employee_id: str, created_at: str, job_id: str) -> Path:
         """Get job root directory."""
-        from .utils import sanitize_token
+        from app.utils import sanitize_token
         if isinstance(created_at, datetime.datetime):
             date_part = created_at.strftime("%Y-%m-%d")
         else:
@@ -102,7 +121,7 @@ class AppContext:
 
 def artifact_relpath(ctx: AppContext, job_row: dict[str, Any], path: Path | str) -> str:
     """Get relative path from job root."""
-    from .utils import resolve_db_path
+    from app.utils import resolve_db_path
 
     root = ctx.resolve_job_root(job_row).resolve()
     p = resolve_db_path(ctx.storage_root, str(path))
@@ -123,7 +142,6 @@ def contract_job_meta(job_row: dict[str, Any]) -> dict[str, Any]:
         "job_id": job_row["job_id"],
         "employee_id": job_row["employee_id"],
         "created_at": created_at,
-        "pipeline_mode": job_row.get("pipeline_mode", "real"),
         "page_count": int(job_row["page_count"]),
     }
 

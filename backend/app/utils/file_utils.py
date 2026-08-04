@@ -55,3 +55,19 @@ def resolve_db_path(storage_root: str | Path, path_value: str) -> Path:
         return (storage_root_path / relative_part).resolve()
 
     return (storage_root_path / path_value).resolve()
+
+
+def resolve_config_path(base_dir: Path, raw_path: str) -> Path:
+    """如果路径不是绝对路径，则相对于基础目录解析.
+
+    参数:
+        base_dir: 解析相对路径的基础目录.
+        raw_path: 要解析的路径字符串.
+
+    返回:
+        解析后的绝对路径.
+    """
+    path = Path(raw_path)
+    if not path.is_absolute():
+        path = (base_dir / path).resolve()
+    return path

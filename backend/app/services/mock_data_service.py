@@ -1015,7 +1015,7 @@ class MockOcrGenerator:
 def build_enhanced_mock_pipeline_contract(ctx, job_row, manifest_path):
     generator = MockOcrGenerator(random_seed=42)
 
-    from ..core.utils import read_json
+    from app.utils import read_json
     manifest_payload = read_json(manifest_path, {}) or {}
 
     artifact_paths = contract_artifact_paths(ctx, job_row)

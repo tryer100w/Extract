@@ -4,6 +4,9 @@
     - 表格格式（|key（文字信息）|line1|line2|...|）
     - 新版段落格式（### 序号 + 文字信息/Line1/Line2/...）
     - 旧版段落格式（工牌名称/第一行/第二行/...）
+
+注: 本模块仅供 scripts/ 下的一次性生成脚本使用（如 generate_mapping_sql.py），
+运行时后端不依赖它，因此归档在 scripts/ 目录。
 """
 
 from __future__ import annotations

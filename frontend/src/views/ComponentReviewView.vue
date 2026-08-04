@@ -172,6 +172,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi, componentMappingApi } from '@/api'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
+import { useJobPolling } from '@/composables/useJobPolling'
 
 const route = useRoute()
 const router = useRouter()
@@ -182,7 +183,6 @@ const { setJob, getJob, setComponentData, getComponentData, setProcessingState, 
 const job = ref(null)
 const componentData = ref({ rois: [] })
 const isProcessing = ref(true)
-let pollTimer = null
 
 // 批量检测每批的仓位数量
 const BATCH_SIZE = 8
@@ -705,10 +705,8 @@ const checkProcessing = async () => {
       isProcessing.value = false
       setProcessingState(jobId, false)
       await loadComponentData(true)
-      if (pollTimer) {
-        clearInterval(pollTimer)
-        pollTimer = null
-      }
+      // 处理完成，停止轮询
+      stop()
       ElMessage.success('元件检测完成')
     }
   } else if (job.value?.status === 'processing_component_yolo' || 
@@ -727,11 +725,15 @@ const checkProcessing = async () => {
   }
 }
 
+// 复用通用轮询逻辑（约 3 秒间隔），组件卸载时自动清理定时器
+const { start, stop } = useJobPolling({
+  fetchFn: checkProcessing,
+  intervalMs: 3000,
+  immediate: false,
+})
+
 const goBack = () => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  stop()
   router.push(`/slot-review/${jobId}`)
 }
 
@@ -765,14 +767,10 @@ onMounted(async () => {
     batchDetectAll()
   }
   
-  pollTimer = setInterval(checkProcessing, 3000)
+  start()
 })
 
 onUnmounted(() => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
   if (searchTimeout) {
     clearTimeout(searchTimeout)
     searchTimeout = null

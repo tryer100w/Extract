@@ -44,7 +44,8 @@ RUN python3 -m pip install -r /app/requirements.txt --retries 5 --timeout 60
 
 # Copy application code
 COPY backend /app/backend
-COPY config /app/config
+# 说明: 不再 COPY config（含真实 MiniMax/Doubao API key 的 config/config.yaml 不进镜像）。
+# 运行时配置由 docker-compose.yml 的 volume 挂载 ./config:/app/config 提供。
 
 EXPOSE 8018
 

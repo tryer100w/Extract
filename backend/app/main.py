@@ -130,12 +130,23 @@ def init_app_context():
         "sslmode": os.getenv("DB_SSLMODE", "disable"),
     }
 
+    # Redis 连接配置：从环境变量读取，默认启用（REDIS_ENABLED 可取 0/false/off/no 关闭）
+    redis_config = {
+        "enabled": str(os.getenv("REDIS_ENABLED", "true")).lower() not in {"0", "false", "off", "no"},
+        "host": os.getenv("REDIS_HOST", "127.0.0.1"),
+        "port": int(os.getenv("REDIS_PORT", "6379")),
+        "db": int(os.getenv("REDIS_DB", "0")),
+        "password": os.getenv("REDIS_PASSWORD") or None,
+    }
+
     ctx = AppContext(
         base_dir=base_dir,
         config_path=config_path,
         config=config,
         storage_root=storage_root,
         db_config=db_config,
+        # Redis 配置来自环境变量（redis_config），供 AppContext.redis 懒加载使用
+        redis_config=redis_config,
         preview_dpi=int(os.getenv("PREVIEW_DPI", config.get("app", {}).get("preview_dpi", 120))),
         export_dpi=int(os.getenv("EXPORT_DPI", config.get("app", {}).get("export_dpi", 450))),
         pipeline_mode=os.getenv("PIPELINE_MODE", config.get("app", {}).get("pipeline_mode", "real")),

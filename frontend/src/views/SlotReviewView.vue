@@ -79,6 +79,7 @@ import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi } from '@/api'
+import { unwrap } from '@/utils/response'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 
 const route = useRoute()
@@ -90,7 +91,6 @@ const { setJob, getJob, setSlotData, getSlotData, setProcessingState, getProcess
 const job = ref(null)
 const slotData = ref({ rois: [] })
 const isProcessing = ref(true)
-let pollTimer = null
 
 const canvasRefs = ref([])
 const images = ref([])
@@ -516,8 +516,10 @@ const loadSlotData = async (forceRefresh = false) => {
 
   try {
     const response = await reviewApi.getSlotReview(jobId)
-    slotData.value = response.data
-    setSlotData(jobId, JSON.parse(JSON.stringify(response.data)))
+    // 后端 /slot-review 已统一 ok() 包装，unwrap 解出业务数据 { job, rois }
+    const data = unwrap(response)
+    slotData.value = data
+    setSlotData(jobId, JSON.parse(JSON.stringify(data)))
   } catch (error) {
     console.error('加载仓位数据失败', error)
   }
@@ -533,16 +535,21 @@ const checkProcessing = async () => {
       isProcessing.value = false
       setProcessingState(jobId, false)
       await loadSlotData(true)
-      if (pollTimer) {
-        clearInterval(pollTimer)
-        pollTimer = null
-      }
+      // 处理完成，停止轮询
+      stop()
     }
   } else {
     isProcessing.value = cachedProcessing || true
     setProcessingState(jobId, isProcessing.value)
   }
 }
+
+// 复用通用轮询逻辑（约 3 秒间隔），组件卸载时自动清理定时器
+const { start, stop } = useJobPolling({
+  fetchFn: checkProcessing,
+  intervalMs: 3000,
+  immediate: false,
+})
 
 watch([() => slotData.value, isProcessing], async () => {
   if (!isProcessing.value && slotData.value.rois && slotData.value.rois.length > 0) {
@@ -552,10 +559,7 @@ watch([() => slotData.value, isProcessing], async () => {
 }, { deep: true })
 
 const goToAnnotate = () => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  stop()
   router.push(`/annotate/${jobId}`)
 }
 
@@ -581,14 +585,7 @@ const confirmAndContinue = async () => {
 onMounted(() => {
   loadJob()
   loadSlotData()
-  pollTimer = setInterval(checkProcessing, 3000)
-})
-
-onUnmounted(() => {
-  if (pollTimer) {
-    clearInterval(pollTimer)
-    pollTimer = null
-  }
+  start()
 })
 </script>
 

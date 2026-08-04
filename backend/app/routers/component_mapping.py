@@ -2,9 +2,8 @@
 from __future__ import annotations
 
 from typing import Optional
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
-from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.logger import get_logger
 from app.core.response import ok
 from app.schemas.mapping_schema import (
@@ -30,8 +29,9 @@ router = APIRouter(prefix="/api/component-mapping", tags=["component-mapping"])
     response_description="返回元件映射项列表（支持关键字搜索）",
     responses={400: {"description": "请求参数错误"}},
 )
-async def list_mappings_endpoint(keyword: Optional[str] = None):
-    items = list_mappings(keyword)
+async def list_mappings_endpoint(request: Request, keyword: Optional[str] = None):
+    ctx = request.app.state.ctx
+    items = list_mappings(ctx, keyword)
     return ok(data=items)
 
 
@@ -41,8 +41,9 @@ async def list_mappings_endpoint(keyword: Optional[str] = None):
     response_description="成功添加元件映射项",
     responses={400: {"description": "请求参数错误（文字信息为空或已存在）"}},
 )
-async def create_mapping_endpoint(item: MappingItemCreate):
-    result = create_mapping_item(item)
+async def create_mapping_endpoint(request: Request, item: MappingItemCreate):
+    ctx = request.app.state.ctx
+    result = create_mapping_item(ctx, item)
     return ok(data=result)
 
 
@@ -55,8 +56,9 @@ async def create_mapping_endpoint(item: MappingItemCreate):
         404: {"description": "映射项不存在"},
     },
 )
-async def update_mapping_endpoint(item_id: str, item: MappingItemUpdate):
-    result = update_mapping_item(item_id, item)
+async def update_mapping_endpoint(request: Request, item_id: str, item: MappingItemUpdate):
+    ctx = request.app.state.ctx
+    result = update_mapping_item(ctx, item_id, item)
     return ok(data=result)
 
 
@@ -66,6 +68,7 @@ async def update_mapping_endpoint(item_id: str, item: MappingItemUpdate):
     response_description="成功删除元件映射项",
     responses={404: {"description": "映射项不存在"}},
 )
-async def delete_mapping_endpoint(item_id: str):
-    delete_mapping_item(item_id)
+async def delete_mapping_endpoint(request: Request, item_id: str):
+    ctx = request.app.state.ctx
+    delete_mapping_item(ctx, item_id)
     return ok(message="删除成功")

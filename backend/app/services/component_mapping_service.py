@@ -1,15 +1,11 @@
-"""元件映射表服务 - 封装映射表的读写业务逻辑."""
+"""元件映射表服务 - 封装映射表在 PostgreSQL 中的读写业务逻辑."""
 from __future__ import annotations
 
-import contextlib
-import os
-import re
-import tempfile
-import threading
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+import json
+from typing import Dict, List, Optional
 
-from app.core.config import resolve_config_path
+from sqlalchemy.exc import IntegrityError
+
 from app.core.logger import get_logger
 from app.schemas.mapping_schema import (
     MappingItem,
@@ -17,270 +13,186 @@ from app.schemas.mapping_schema import (
     MappingItemUpdate,
 )
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.repositories import mapping_repository
 
 logger = get_logger(__name__)
 
-# 缓存
-_mapping_cache: Dict[str, Dict[str, str]] = {}
-_cache_timestamp: float = 0
-
-# 线程锁：保护同进程内"读-改-写"映射表操作的原子性
-_MAPPING_LOCK = threading.Lock()
+# Redis 缓存键与 TTL（TTL 兜底，防止失效失败导致缓存长期陈旧）
+_CACHE_KEY = "cabinet_extra:component_mappings:v1"
+_CACHE_TTL = 3600
 
 
-@contextlib.contextmanager
-def _mapping_file_lock() -> None:
-    """跨进程文件锁：防止多进程/多实例并发修改映射表导致丢项。
-
-    使用系统临时目录下的锁文件，Windows 用 msvcrt，Linux 用 fcntl。
-    """
-    mapping_path = _get_mapping_file_path()
-    lock_path = Path(tempfile.gettempdir()) / "ui_extract_roi_mapping.lock"
-    fh = open(lock_path, "a+")
+def _load_from_cache(ctx) -> Optional[Dict[str, Dict[str, str]]]:
+    """从 Redis 缓存读取全量映射, 缓存未命中或异常时返回 None（异常仅记日志, 绝不抛出）."""
     try:
-        # Windows msvcrt.locking 要求文件非空才能加锁
-        if fh.seek(0, os.SEEK_END) == 0:
-            fh.write(" ")
-            fh.flush()
-        fh.seek(0)
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-        yield
-    finally:
-        try:
-            if os.name == "nt":
-                import msvcrt
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        finally:
-            fh.close()
+        redis_client = ctx.redis
+        if redis_client is None:
+            return None
+        raw = redis_client.get(_CACHE_KEY)
+        if raw is None:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning(f"Mapping Failed to load component mapping from Redis cache: {exc}")
+        return None
 
 
-def _get_mapping_file_path() -> Path:
-    """获取映射表文件路径."""
-    base_dir = Path(__file__).resolve().parent.parent.parent.parent
-    path_str = os.getenv("COMPONENT_MAPPING_PATH", "config/元件映射表.md")
-    return resolve_config_path(base_dir, path_str)
+def _store_to_cache(ctx, mapping: Dict[str, Dict[str, str]]) -> None:
+    """回填全量映射到 Redis 缓存, 异常仅记日志, 绝不抛出."""
+    try:
+        redis_client = ctx.redis
+        if redis_client is None:
+            return
+        redis_client.setex(_CACHE_KEY, _CACHE_TTL, json.dumps(mapping, ensure_ascii=False))
+    except Exception as exc:
+        logger.warning(f"Mapping 回填 Redis 缓存失败: {exc}")
 
 
-def load_component_mapping(use_cache: bool = True) -> Dict[str, Dict[str, str]]:
-    """加载元件映射表.
+def _invalidate_cache(ctx) -> None:
+    """删除 Redis 缓存键（写后失效）, 异常仅记日志, 删除失败将由 TTL 兜底."""
+    try:
+        redis_client = ctx.redis
+        if redis_client is None:
+            return
+        redis_client.delete(_CACHE_KEY)
+    except Exception as exc:
+        logger.warning(f"Mapping 删除 Redis 缓存失败, 将由TTL兜底: {exc}")
 
-    委托给 component_mapping_loader（支持表格/段落多格式），
-    并将结果归一化为统一的 text_info/feature/line1-4 结构。
-    """
-    global _mapping_cache, _cache_timestamp
-    mapping_path = _get_mapping_file_path()
-    logger.info(f"Mapping Loading mapping from: {mapping_path}, exists={mapping_path.exists()}")
 
-    if not mapping_path.exists():
+def _load_from_db(ctx) -> Dict[str, Dict[str, str]]:
+    """从 PostgreSQL 加载全部元件映射表（不含缓存逻辑）."""
+    try:
+        with ctx.session() as session:
+            mapping = mapping_repository.load_all(session)
+    except Exception as exc:
+        logger.error(f"Mapping Failed to load component mapping from DB: {exc}")
         return {}
-
-    if use_cache and mapping_path.stat().st_mtime <= _cache_timestamp:
-        return _mapping_cache
-
-    from .component_mapping_loader import load_component_mapping as _loader
-
-    raw = _loader(mapping_path)
-    mapping: Dict[str, Dict[str, str]] = {}
-    for key, item in raw.items():
-        mapping[key] = {
-            "text_info": item.get("text_info") or key,
-            "feature": item.get("feature", ""),
-            "line1": item.get("line1", ""),
-            "line2": item.get("line2", ""),
-            "line3": item.get("line3", ""),
-            "line4": item.get("line4", ""),
-        }
-
-    _mapping_cache = mapping
-    _cache_timestamp = mapping_path.stat().st_mtime
-    logger.info(f"Mapping Loaded {len(mapping)} items")
     return mapping
 
 
-def save_component_mapping(mapping: Dict[str, Dict[str, str]]) -> None:
-    """保存元件映射表到文件."""
-    global _cache_timestamp
-    mapping_path = _get_mapping_file_path()
-    lines = ["# 电气元件工牌映射表", ""]
+def load_component_mapping(ctx) -> Dict[str, Dict[str, str]]:
+    """加载全部元件映射表（cache-aside: 先读 Redis 缓存, 未命中则查 PostgreSQL 并回填）.
 
-    default_sections = ["开关类", "漏电表、电子表", "指示灯", "其他"]
-    section_items: Dict[str, List[Tuple[str, Dict[str, str]]]] = {sec: [] for sec in default_sections}
+    返回结构: {text_info: {"text_info": ..., "line1": ..., "line2": ..., "line3": ..., "line4": ...}}
+    与历史文件加载的返回结构保持一致, 供 doubao/job 等服务使用.
+    """
+    mapping = _load_from_cache(ctx)
+    if mapping is not None:
+        logger.info(f"Mapping Loaded {len(mapping)} items from Redis cache")
+        return mapping
 
-    for key, item in mapping.items():
-        section_items["其他"].append((key, item))
-
-    for section_name in default_sections:
-        items = section_items.get(section_name, [])
-        if not items:
-            continue
-
-        lines.append(f"## {section_name}")
-        lines.append("")
-
-        idx = 1
-        for _key, item in items:
-            lines.append(f"### {idx}. {item['text_info']}")
-            lines.append("")
-            lines.append(f"• 特征：{item['feature'] if item['feature'] else '无'}")
-            lines.append("")
-            lines.append(f"• Line1：{item['line1'] if item['line1'] else '无'}")
-            lines.append("")
-            lines.append(f"• Line2：{item['line2'] if item['line2'] else '无'}")
-            lines.append("")
-            lines.append(f"• Line3：{item['line3'] if item['line3'] else '无'}")
-            lines.append("")
-            lines.append(f"• Line4：{item['line4'] if item['line4'] else '无'}")
-            lines.append("")
-            idx += 1
-
-    # 原子写入：先写临时文件再替换，避免写入中断导致文件损坏/清空
-    tmp_path = mapping_path.with_name(mapping_path.name + ".tmp")
-    tmp_path.write_text("\n".join(lines), encoding="utf-8")
-    os.replace(tmp_path, mapping_path)
-    _cache_timestamp = 0
-    logger.info(f"Mapping Saved {len(mapping)} items to {mapping_path}")
+    mapping = _load_from_db(ctx)
+    if mapping:
+        _store_to_cache(ctx, mapping)
+        logger.info(f"Mapping Loaded {len(mapping)} items from DB")
+    return mapping
 
 
-def _resolve_mapping_key_by_id(mapping: Dict[str, Dict[str, str]], item_id: str) -> Optional[str]:
-    """通过 item_id（列表序号）查找实际的 mapping key."""
-    keys = list(mapping.keys())
-    try:
-        idx = int(item_id)
-        if 0 <= idx < len(keys):
-            return keys[idx]
-    except ValueError:
-        pass
-    return None
+def list_mappings(ctx, keyword: Optional[str] = None) -> List[MappingItem]:
+    """列出映射表（支持关键字搜索，匹配 text_info/line1-4）."""
+    with ctx.session() as session:
+        rows = mapping_repository.list_mappings(session, keyword=keyword)
 
-
-def list_mappings(keyword: Optional[str] = None) -> List[MappingItem]:
-    """列出映射表（支持关键字搜索）."""
-    mapping = load_component_mapping()
-    items: List[MappingItem] = []
-    for idx, (key, item) in enumerate(mapping.items()):
-        if keyword:
-            kw_lower = keyword.lower()
-            text_lower = item.get("text_info", "").lower()
-            feature_lower = item.get("feature", "").lower()
-            line1_lower = item.get("line1", "").lower()
-            if kw_lower not in text_lower and kw_lower not in feature_lower and kw_lower not in line1_lower:
-                continue
-        items.append(
-            MappingItem(
-                id=str(idx),
-                text_info=item.get("text_info", ""),
-                feature=item.get("feature", ""),
-                line1=item.get("line1", ""),
-                line2=item.get("line2", ""),
-                line3=item.get("line3", ""),
-                line4=item.get("line4", ""),
-            )
+    return [
+        MappingItem(
+            id=str(row["id"]),
+            text_info=row["text_info"],
+            line1=row["line1"] or "",
+            line2=row["line2"] or "",
+            line3=row["line3"] or "",
+            line4=row["line4"] or "",
         )
-    return items
+        for row in rows
+    ]
 
 
-def create_mapping_item(item: MappingItemCreate) -> MappingItem:
+def create_mapping_item(ctx, item: MappingItemCreate) -> MappingItem:
     """添加新的映射项."""
-    if not item.text_info:
+    text_info = (item.text_info or "").strip()
+    if not text_info:
         raise BadRequestError(message="文字信息不能为空")
 
-    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
-    with _MAPPING_LOCK, _mapping_file_lock():
-        mapping = load_component_mapping()
+    with ctx.session() as session:
+        if mapping_repository.get_by_text(session, text_info):
+            raise BadRequestError(message="该文字信息已存在")
+        try:
+            row = mapping_repository.create(
+                session,
+                text_info,
+                item.line1,
+                item.line2,
+                item.line3,
+                item.line4,
+            )
+            session.commit()
+        except IntegrityError:
+            session.rollback()
+            raise BadRequestError(message="该文字信息已存在")
 
-        for key in mapping:
-            if mapping[key].get("text_info") == item.text_info:
+    _invalidate_cache(ctx)
+    return MappingItem(
+        id=str(row["id"]),
+        text_info=text_info,
+        line1=row["line1"] or "",
+        line2=row["line2"] or "",
+        line3=row["line3"] or "",
+        line4=row["line4"] or "",
+    )
+
+
+def update_mapping_item(ctx, item_id: str, item: MappingItemUpdate) -> MappingItem:
+    """更新映射项."""
+    try:
+        numeric_id = int(item_id)
+    except (TypeError, ValueError):
+        raise NotFoundError(message="映射项不存在")
+
+    with ctx.session() as session:
+        # 更新前先取完整行，供部分字段更新时保留数据库原值
+        row = mapping_repository.get_by_id(session, numeric_id)
+        if not row:
+            raise NotFoundError(message="映射项不存在")
+
+        new_text_info = item.text_info if item.text_info is not None else row["text_info"]
+        if item.text_info is not None and item.text_info.strip() != row["text_info"]:
+            existing = mapping_repository.get_by_text(session, item.text_info)
+            if existing and existing["id"] != numeric_id:
                 raise BadRequestError(message="该文字信息已存在")
 
-        new_id = len(mapping)
+        updated = mapping_repository.update(
+            session,
+            numeric_id,
+            new_text_info,
+            item.line1 if item.line1 is not None else row["line1"],
+            item.line2 if item.line2 is not None else row["line2"],
+            item.line3 if item.line3 is not None else row["line3"],
+            item.line4 if item.line4 is not None else row["line4"],
+        )
+        session.commit()
 
-        mapping[item.text_info] = {
-            "text_info": item.text_info,
-            "feature": item.feature,
-            "line1": item.line1,
-            "line2": item.line2,
-            "line3": item.line3,
-            "line4": item.line4,
-        }
-
-        save_component_mapping(mapping)
-
+    _invalidate_cache(ctx)
     return MappingItem(
-        id=str(new_id),
-        text_info=item.text_info,
-        feature=item.feature,
-        line1=item.line1,
-        line2=item.line2,
-        line3=item.line3,
-        line4=item.line4,
+        id=str(updated["id"]),
+        text_info=updated["text_info"],
+        line1=updated["line1"] or "",
+        line2=updated["line2"] or "",
+        line3=updated["line3"] or "",
+        line4=updated["line4"] or "",
     )
 
 
-def update_mapping_item(item_id: str, item: MappingItemUpdate) -> MappingItem:
-    """更新映射项."""
-    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
-    with _MAPPING_LOCK, _mapping_file_lock():
-        mapping = load_component_mapping()
-
-        target_key = _resolve_mapping_key_by_id(mapping, item_id)
-        if not target_key:
-            raise NotFoundError(message="映射项不存在")
-
-        current_item = mapping[target_key]
-
-        if item.text_info is not None and item.text_info != current_item["text_info"]:
-            for key in mapping:
-                if key != target_key and mapping[key].get("text_info") == item.text_info:
-                    raise BadRequestError(message="该文字信息已存在")
-            old_key = target_key
-            target_key = item.text_info
-            current_item["text_info"] = item.text_info
-            mapping[target_key] = current_item
-            del mapping[old_key]
-
-        if item.feature is not None:
-            current_item["feature"] = item.feature
-        if item.line1 is not None:
-            current_item["line1"] = item.line1
-        if item.line2 is not None:
-            current_item["line2"] = item.line2
-        if item.line3 is not None:
-            current_item["line3"] = item.line3
-        if item.line4 is not None:
-            current_item["line4"] = item.line4
-
-        save_component_mapping(mapping)
-
-    return MappingItem(
-        id=item_id,
-        text_info=current_item["text_info"],
-        feature=current_item["feature"],
-        line1=current_item["line1"],
-        line2=current_item["line2"],
-        line3=current_item["line3"],
-        line4=current_item["line4"],
-    )
-
-
-def delete_mapping_item(item_id: str) -> None:
+def delete_mapping_item(ctx, item_id: str) -> None:
     """删除映射项."""
-    # 线程锁 + 文件锁：保证"读-改-写"原子性，防止并发时互相覆盖丢失映射项
-    with _MAPPING_LOCK, _mapping_file_lock():
-        mapping = load_component_mapping()
+    try:
+        numeric_id = int(item_id)
+    except (TypeError, ValueError):
+        raise NotFoundError(message="映射项不存在")
 
-        target_key = _resolve_mapping_key_by_id(mapping, item_id)
-        if not target_key:
+    with ctx.session() as session:
+        deleted = mapping_repository.delete(session, numeric_id)
+        if not deleted:
             raise NotFoundError(message="映射项不存在")
+        session.commit()
 
-        del mapping[target_key]
-
-        save_component_mapping(mapping)
+    _invalidate_cache(ctx)

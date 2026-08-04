@@ -5,6 +5,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
 from app.core.exceptions import NotFoundError
+from app.core.response import ok
 
 from ..core.context import AppContext
 from ..services.roi_service import (
@@ -15,7 +16,7 @@ from ..services.roi_service import (
     save_page_rois,
     save_slot_review,
 )
-from ..repositories import get_job
+from app.services import job_service
 
 router = APIRouter(prefix="/api/jobs", tags=["rois"])
 
@@ -34,13 +35,13 @@ def get_ctx(request: Request) -> AppContext:
 async def get_page_preview(request: Request, job_id: str, page_index: int):
     """Get preview image for a page."""
     ctx = get_ctx(request)
-    job_row = get_job(ctx, job_id)
+    job_row = job_service.get_job_row(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
     
     meta = render_preview_for_page(ctx, job_row, page_index)
     
-    from ..core.utils import resolve_db_path
+    from app.utils.file_utils import resolve_db_path
     image_path = resolve_db_path(ctx.storage_root, meta["image_path"])
     if not image_path.exists():
         raise NotFoundError(message="Preview image not found.")
@@ -58,7 +59,7 @@ async def get_rois(request: Request, job_id: str, page_index: int):
     """Get ROIs for a page."""
     ctx = get_ctx(request)
     rois = get_page_rois(ctx, job_id, page_index)
-    return {"job_id": job_id, "page_index": page_index, "rois": rois}
+    return ok(data={"job_id": job_id, "page_index": page_index, "rois": rois})
 
 
 @router.post(
@@ -72,17 +73,13 @@ async def save_rois(request: Request, job_id: str, page_index: int):
     ctx = get_ctx(request)
     payload = await request.json()
     rois = payload.get("rois", [])
-    
-    try:
-        saved_count = save_page_rois(ctx, job_id, page_index, rois)
-        return {
-            "status": "ok",
-            "job_id": job_id,
-            "page_index": page_index,
-            "saved_count": saved_count,
-        }
-    except ValueError as e:
-        raise NotFoundError(message=str(e))
+    saved_count = save_page_rois(ctx, job_id, page_index, rois)
+    return ok(data={
+        "status": "ok",
+        "job_id": job_id,
+        "page_index": page_index,
+        "saved_count": saved_count,
+    })
 
 
 @router.get(
@@ -94,11 +91,8 @@ async def save_rois(request: Request, job_id: str, page_index: int):
 async def get_result(request: Request, job_id: str):
     """Get job result with all artifacts."""
     ctx = get_ctx(request)
-    try:
-        result = get_job_result(ctx, job_id)
-        return result
-    except ValueError as e:
-        raise NotFoundError(message=str(e))
+    result = get_job_result(ctx, job_id)
+    return ok(data=result)
 
 
 @router.get(
@@ -110,11 +104,8 @@ async def get_result(request: Request, job_id: str):
 async def get_slot_review(request: Request, job_id: str):
     """Get slot review payload."""
     ctx = get_ctx(request)
-    try:
-        payload = get_slot_review_payload(ctx, job_id)
-        return payload
-    except ValueError as e:
-        raise NotFoundError(message=str(e))
+    payload = get_slot_review_payload(ctx, job_id)
+    return ok(data=payload)
 
 
 @router.post(
@@ -129,16 +120,12 @@ async def save_slot_review_route(request: Request, job_id: str):
     payload = await request.json()
     rois = payload.get("rois", [])
     decision = payload.get("decision", "corrected")
-    
-    try:
-        corrected_path = save_slot_review(ctx, job_id, rois, decision)
-        return {
-            "status": "ok",
-            "job_id": job_id,
-            "corrected_path": str(corrected_path),
-        }
-    except ValueError as e:
-        raise NotFoundError(message=str(e))
+    corrected_path = save_slot_review(ctx, job_id, rois, decision)
+    return ok(data={
+        "status": "ok",
+        "job_id": job_id,
+        "corrected_path": str(corrected_path),
+    })
 
 
 @router.get(
@@ -150,7 +137,7 @@ async def save_slot_review_route(request: Request, job_id: str):
 async def get_artifact(request: Request, job_id: str, artifact_path: str):
     """Get artifact file."""
     ctx = get_ctx(request)
-    job_row = get_job(ctx, job_id)
+    job_row = job_service.get_job_row(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
     

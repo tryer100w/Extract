@@ -129,3 +129,31 @@ class JobLog(Base):
             "message": self.message,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class ComponentMapping(Base):
+    """元件映射 ORM 模型 - 对应 cabinet_extra.component_mappings 表."""
+    __tablename__ = "component_mappings"
+    __table_args__ = {"schema": "cabinet_extra"}
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    text_info = Column(String(256), unique=True, nullable=False)
+    line1 = Column(String(256), nullable=False, default="")
+    line2 = Column(String(256), nullable=False, default="")
+    line3 = Column(String(256), nullable=False, default="")
+    line4 = Column(String(256), nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
+
+    def to_dict(self) -> dict:
+        """转换为字典."""
+        return {
+            "id": self.id,
+            "text_info": self.text_info,
+            "line1": self.line1,
+            "line2": self.line2,
+            "line3": self.line3,
+            "line4": self.line4,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }

@@ -1,83 +1,71 @@
-import { reactive } from 'vue'
+import { defineStore } from 'pinia'
 
-const jobStore = reactive({
-  job: null,
-  annotations: {},
-  slotData: {},
-  componentData: {},
-  processingStates: {},
+/**
+ * 任务（Job）状态 Pinia store。
+ * 维护当前任务、标注、仓位数据、元件数据与处理状态缓存。
+ * 通过 defineStore 定义，支持跨组件共享响应式状态。
+ */
+export const useJobStore = defineStore('job', {
+  state: () => ({
+    job: null,
+    annotations: {},
+    slotData: {},
+    componentData: {},
+    processingStates: {},
+  }),
+
+  actions: {
+    setJob(job) {
+      this.job = job
+    },
+    getJob() {
+      return this.job
+    },
+    setAnnotations(jobId, annotations) {
+      this.annotations[jobId] = annotations
+    },
+    getAnnotations(jobId) {
+      return this.annotations[jobId] || null
+    },
+    setSlotData(jobId, data) {
+      this.slotData[jobId] = data
+    },
+    getSlotData(jobId) {
+      return this.slotData[jobId] || null
+    },
+    setComponentData(jobId, data) {
+      this.componentData[jobId] = data
+    },
+    getComponentData(jobId) {
+      return this.componentData[jobId] || null
+    },
+    setProcessingState(jobId, isProcessing) {
+      this.processingStates[jobId] = isProcessing
+    },
+    getProcessingState(jobId) {
+      return this.processingStates[jobId] || false
+    },
+    /**
+     * 清理任务缓存，避免缓存只增不减。
+     * 传入 jobId 时仅清理该任务对应的缓存；
+     * 不传时清空全部状态（保持现有调用兼容）。
+     */
+    clearJobData(jobId) {
+      if (jobId) {
+        delete this.annotations[jobId]
+        delete this.slotData[jobId]
+        delete this.componentData[jobId]
+        delete this.processingStates[jobId]
+      } else {
+        this.job = null
+        this.annotations = {}
+        this.slotData = {}
+        this.componentData = {}
+        this.processingStates = {}
+      }
+    },
+  },
 })
-
-export const useJobStore = () => {
-  const setJob = (job) => {
-    jobStore.job = job
-  }
-
-  const getJob = () => {
-    return jobStore.job
-  }
-
-  const setAnnotations = (jobId, annotations) => {
-    jobStore.annotations[jobId] = annotations
-  }
-
-  const getAnnotations = (jobId) => {
-    return jobStore.annotations[jobId] || null
-  }
-
-  const setSlotData = (jobId, data) => {
-    jobStore.slotData[jobId] = data
-  }
-
-  const getSlotData = (jobId) => {
-    return jobStore.slotData[jobId] || null
-  }
-
-  const setComponentData = (jobId, data) => {
-    jobStore.componentData[jobId] = data
-  }
-
-  const getComponentData = (jobId) => {
-    return jobStore.componentData[jobId] || null
-  }
-
-  const setProcessingState = (jobId, isProcessing) => {
-    jobStore.processingStates[jobId] = isProcessing
-  }
-
-  const getProcessingState = (jobId) => {
-    return jobStore.processingStates[jobId] || false
-  }
-
-  const clearJobData = (jobId) => {
-    if (jobId) {
-      delete jobStore.annotations[jobId]
-      delete jobStore.slotData[jobId]
-      delete jobStore.componentData[jobId]
-      delete jobStore.processingStates[jobId]
-    } else {
-      jobStore.job = null
-      jobStore.annotations = {}
-      jobStore.slotData = {}
-      jobStore.componentData = {}
-      jobStore.processingStates = {}
-    }
-  }
-
-  return {
-    setJob,
-    getJob,
-    setAnnotations,
-    getAnnotations,
-    setSlotData,
-    getSlotData,
-    setComponentData,
-    getComponentData,
-    setProcessingState,
-    getProcessingState,
-    clearJobData,
-  }
-}
 
 export const getStatusText = (status) => {
   const statusMap = {

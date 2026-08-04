@@ -20,7 +20,6 @@
 
       <el-table :data="mappings" v-loading="loading" stripe>
         <el-table-column prop="text_info" label="文字信息" min-width="200" />
-        <el-table-column prop="feature" label="特征" min-width="150" />
         <el-table-column prop="line1" label="Line1" min-width="150" />
         <el-table-column prop="line2" label="Line2" min-width="150" />
         <el-table-column prop="line3" label="Line3" min-width="150" />
@@ -39,9 +38,6 @@
       <el-form :model="formData" label-width="100px">
         <el-form-item label="文字信息" required>
           <el-input v-model="formData.text_info" placeholder="请输入文字信息" />
-        </el-form-item>
-        <el-form-item label="特征">
-          <el-input v-model="formData.feature" placeholder="请输入特征描述" />
         </el-form-item>
         <el-form-item label="Line1">
           <el-input v-model="formData.line1" placeholder="请输入Line1内容" />
@@ -79,7 +75,6 @@ const editingId = ref('')
 
 const formData = reactive({
   text_info: '',
-  feature: '',
   line1: '',
   line2: '',
   line3: '',
@@ -109,7 +104,6 @@ const editMapping = (row) => {
   isEdit.value = true
   editingId.value = row.id
   formData.text_info = row.text_info
-  formData.feature = row.feature
   formData.line1 = row.line1
   formData.line2 = row.line2
   formData.line3 = row.line3

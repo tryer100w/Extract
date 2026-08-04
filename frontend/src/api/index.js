@@ -102,15 +102,9 @@ export const reviewApi = {
   saveSlotReview: (jobId, rois, decision = 'corrected') =>
     api.post(`/jobs/${jobId}/slot-review`, { rois, decision }),
 
-  getResult: (jobId) => dedupedGet(`/jobs/${jobId}/result`),
-
   getComponentReview: (jobId) => dedupedGet(`/jobs/${jobId}/component-review`),
 
   saveComponentReview: (jobId, data) => api.post(`/jobs/${jobId}/component-review`, data),
-
-  getSlotResult: (jobId) => dedupedGet(`/jobs/${jobId}/slot-result`),
-
-  getComponentResult: (jobId) => dedupedGet(`/jobs/${jobId}/component-result`),
 
   detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
     timeout: 300000
@@ -119,11 +113,6 @@ export const reviewApi = {
   detectSlots: (jobId, data) => api.post(`/jobs/${jobId}/detect-slots`, data, {
     timeout: 600000  // 批量检测超时时间更长
   })
-}
-
-// Pipeline（run 和 extractSlots 指向同一接口，保留一个即可）
-export const pipelineApi = {
-  run: (jobId) => api.post(`/jobs/${jobId}/process`)
 }
 
 // 下载
