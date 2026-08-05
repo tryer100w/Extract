@@ -646,6 +646,13 @@ pip install mkl==2021.4.0
 
 按日期**倒序**排列。
 
+### 2026-08-05
+
+- **LLM JSON 解析抽工具类**：将原 `doubao_api_service._extract_json_from_response` 的 10 行手写解析逻辑迁移至新模块 `backend/app/utils/llm_json_parser.py`（含 `parse_llm_json` / `try_parse_llm_json` / `LLMJSONParseError`）；补强容错：剥离 Markdown 代码块（` ```json ... ``` ` 与裸 ` ``` ` 两种）、去除 `//` 行注释和 `/* */` 块注释、修复末尾多余逗号、用括号配对定位首个完整 JSON 子串（支持 `{}` 与 `[]`）；`doubao_api_service` 改为委托调用，调用方代码与"失败返回 None"语义保持不变
+- **L1/L2/L3 母线标识样式区分规则**：当映射表中同一母线标识存在多个样式变体（如 `L1（实心圆元件）` 与 `L1（空心圆元件）`），新增 Prompt + 后处理双重保证：① Prompt 层 `_build_style_disambiguation_rule` 自动检测映射表中的样式变体并动态追加"按图中样式选择完整键名"规则（单图/多图路径均生效）；② 后处理层 `_post_validate_matches` 新增规则 4 `_resolve_style_variant`，按 `matched_mapping_key` / `review_reason` / `specification` / `id_text` 中的样式关键词（实心/填充/solid/filled 与 空心/描边/hollow/open）挑选最匹配变体，无任何线索时默认首变体并 warning，找不到变体时退回裸键；③ `fill_mapping_details` 多候选前缀匹配改用 `_pick_style_candidate_from_list` 按样式挑选，避免盲目选首候选丢失样式区分
+- **修复正则词边界 bug**：`_resolve_style_variant` 最初用 `\b` 匹配母线标识后缀边界，Python `re` 在 ASCII 与中文之间不构成词边界，导致 `L1空心圆` 这类键匹配失败；改用显式 lookahead `(?=[^A-Za-z0-9]|$)` 修复
+- **修复 `fill_mapping_details` 多候选匹配回写 bug**：原代码多候选前缀匹配只更新局部变量 `matched_key`，未回写到 `comp["matched_mapping_key"]`，导致字段停留在原始裸键；新增 `comp["matched_mapping_key"] = best_candidate` 同步
+
 ### 2026-08-04
 
 - **ORM 对齐远程库真实结构（Task 6 收尾）**：远程库 `cabinet_extra.jobs` 表共 17 列，**无** `pipeline_mode`/`error_message` 列（属主 postgres，应用用户无 DDL 权限）。按"不改数据库、改代码"原则，从 `models/orm.py` 与 `models/database.py` DB_SCHEMA 中**移除**这两列，同步清理 `to_dict()`/`contract_job_meta`/`pipeline_service` 中的对应读取；mock/real 模式改由 `ctx.pipeline_mode`（`PIPELINE_MODE` 环境变量 / config 驱动）判定，YOLO 不可用降级信息改走 `logger.warning`；删除临时探查脚本与 `sql/alter_jobs_add_columns.sql`。验证：`GET /api/jobs` 返回 200（107 条，响应无 pipeline_mode 键），`POST /api/jobs/{id}/process` 正确返回 404 NotFoundError（不再被 UndefinedColumn 500 掩盖）

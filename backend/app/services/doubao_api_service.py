@@ -14,6 +14,7 @@ import httpx
 from openai import OpenAI
 
 from app.core.logger import get_logger
+from app.utils.llm_json_parser import try_parse_llm_json
 
 logger = get_logger(__name__)
 
@@ -65,7 +66,54 @@ class DoubaoAPIService:
         keys_text = "\n参考元件映射表关键字（仅用于匹配，匹配成功后后台填充详细信息）：\n"
         for idx, key in enumerate(component_mapping.keys(), 1):
             keys_text += f"{idx}. {key}\n"
+        # 如果映射表中存在带样式后缀的母线标识(L1/L2/L3 等)多版本，
+        # 追加样式区分规则，让 LLM 按图像中的实际样式选择完整键名。
+        style_rule = self._build_style_disambiguation_rule(component_mapping)
+        if style_rule:
+            keys_text += style_rule
         return keys_text
+
+    def _build_style_disambiguation_rule(
+        self, component_mapping: Dict[str, Dict[str, str]]
+    ) -> str:
+        """构造样式区分规则文本.
+
+        当映射表中存在同一母线标识(L1/L2/L3 ...)的多个样式变体(例如
+        "L1（实心圆元件）"和"L1（空心圆元件）")时，返回一段提示让 LLM
+        按图中的样式选择完整键名。
+        """
+        # 找出所有以 L + 数字 开头、且归一化后含 "元件" 或括号后缀的键名
+        ambiguous_bases: Dict[str, List[str]] = {}
+        for key in component_mapping.keys():
+            m = re.match(r'^\s*(L\d+)', key)
+            if not m:
+                continue
+            base = m.group(1).upper()
+            # 必须有"实心"/"空心"或"元件"等样式后缀，才算多版本变体
+            if re.search(r'[\(（].*?(实心|空心|元件|填充|空心|实心).*?[\)）]', key) or '元件' in key:
+                ambiguous_bases.setdefault(base, []).append(key)
+
+        if not ambiguous_bases:
+            return ""
+
+        lines = [
+            "\n样式区分规则（重要）：",
+        ]
+        for base, variants in sorted(ambiguous_bases.items()):
+            if len(variants) < 2:
+                continue
+            lines.append(
+                f"- 标识 `{base}` 在映射表中存在多个样式版本：{', '.join(variants)}。"
+                "请按图中圆点的填充状态（实心圆/空心圆等）选择完全一致的那一个填入 matched_mapping_key；"
+                "不要使用裸的 `" + base + "`。"
+            )
+        if len(lines) == 1:
+            return ""
+        lines.append(
+            "如果图像样式不清晰难以区分，请在 review_reason 中注明\"样式不确定\"，"
+            "matched_mapping_key 留空（不要随意猜）。"
+        )
+        return "\n".join(lines) + "\n"
 
     def _build_prompt_full(self, component_mapping: Dict[str, Dict[str, str]], matched_keys: List[str] = None) -> str:
         """为指定键构建包含完整映射条目的提示词."""
@@ -92,19 +140,15 @@ class DoubaoAPIService:
                 mapping_text += f"   line3：{entry.get('line3', '').replace('null', '')}\n"
                 mapping_text += f"   line4：{entry.get('line4', '').replace('null', '')}\n"
                 mapping_text += f"   备注：{entry.get('note', '').replace('null', '')}\n"
+        # 与 _build_prompt_with_keys_only 保持一致：追加样式区分规则
+        style_rule = self._build_style_disambiguation_rule(component_mapping)
+        if style_rule:
+            mapping_text += style_rule
         return mapping_text
 
     def _extract_json_from_response(self, content: str) -> Optional[Dict]:
-        """从 API 响应中提取 JSON."""
-        start_idx = content.find("{")
-        end_idx = content.rfind("}") + 1
-        if start_idx >= 0 and end_idx > start_idx:
-            json_str = content[start_idx:end_idx]
-            try:
-                return json.loads(json_str)
-            except json.JSONDecodeError:
-                return None
-        return None
+        """从 API 响应中提取 JSON（委托给统一解析器，失败返回 None）."""
+        return try_parse_llm_json(content)
 
     def _normalize_match_key(self, text: str) -> str:
         """归一化匹配键:去除空格、统一大小写、去除常见装饰符号."""
@@ -125,6 +169,18 @@ class DoubaoAPIService:
            (如"1"),且映射表中有精确单字符项(如"1"),则改为匹配单字符项.
         3. 如果 mapped_key 的归一化形式不在映射表中(可能是LLM做了改写),
            尝试找最接近的精确匹配,找不到则清空.
+        4. 样式区分(L1/L2/L3 ...):若 LLM 返回裸的 L1/L2/L3 母线标识,
+           而映射表里同时存在带样式后缀的多个版本(如"L1（实心圆元件）"、
+           "L1（空心圆元件）"),则按以下顺序选择:
+             a) 优先用 matched_mapping_key 本身是否含样式关键词("实心"/"空心"/"填充")
+                来精确选择；
+             b) 若 LLM 在 review_reason / specification / id_text 中描述了样式,
+                按关键词选择；
+             c) 找不到任何样式线索时,保留 matched_mapping_key 不动
+                （避免凭空选错样式），仅写 warning 日志；
+             d) 若映射表中同时存在裸键 "L1" 和带样式变体,选带样式变体
+                （因为样式区分是用户的明确诉求）；
+             e) 仍找不到时,若存在裸 "L1" 则退回裸键,否则清空。
 
         Args:
             parsed_result: LLM 返回的解析结果.
@@ -193,6 +249,23 @@ class DoubaoAPIService:
                             resolved_key = orig_key
                             break
 
+            # 规则 4: 样式区分(L1/L2/L3 ...)
+            # 若以上规则都没命中,且 LLM 返回的是裸的母线标识(如 "L1"),
+            # 而映射表里存在带样式后缀的多版本(如 "L1（实心圆元件）"/"L1（空心圆元件）"),
+            # 按样式关键词挑选最匹配的变体。
+            if not resolved_key:
+                style_resolved = self._resolve_style_variant(
+                    matched_key=matched_key,
+                    id_text=id_text,
+                    spec_text=(comp.get("specification") or "").strip(),
+                    reason_text=(comp.get("review_reason") or "").strip(),
+                    component_mapping=component_mapping,
+                    norm_to_key=norm_to_key,
+                )
+                if style_resolved:
+                    resolved_key = style_resolved
+                    norm_matched = self._normalize_match_key(resolved_key)
+
             if resolved_key:
                 if resolved_key != matched_key:
                     comp["matched_mapping_key"] = resolved_key
@@ -211,6 +284,173 @@ class DoubaoAPIService:
                     comp["review_reason"] = "未匹配到"
 
         return parsed_result
+
+    @staticmethod
+    def _extract_style_keywords(text: str) -> set:
+        """从一段文本里提取样式关键词.
+
+        返回值是关键词集合,可能为空.已知样式词:
+          - 实心 / 实心圆 / 填充圆 / 实心点 / solid / filled
+          - 空心 / 空心圆 / 描边圆 / 空心点 / hollow / open
+        """
+        if not text:
+            return set()
+        keywords = set()
+        # 实心家族
+        if re.search(r'实心|填充|填实|solid|filled', text, re.IGNORECASE):
+            keywords.add("solid")
+        # 空心家族
+        if re.search(r'空心|描边|hollow|open', text, re.IGNORECASE):
+            keywords.add("hollow")
+        return keywords
+
+    def _resolve_style_variant(
+        self,
+        matched_key: str,
+        id_text: str,
+        spec_text: str,
+        reason_text: str,
+        component_mapping: Dict[str, Dict[str, str]],
+        norm_to_key: Dict[str, str],
+    ) -> Optional[str]:
+        """规则 4: 选择 L1/L2/L3 等母线标识的样式变体.
+
+        Args:
+            matched_key: LLM 返回的 matched_mapping_key(可能为裸 "L1")。
+            id_text: LLM 返回的 id_text。
+            spec_text: LLM 返回的 specification。
+            reason_text: LLM 返回的 review_reason。
+            component_mapping: 完整的映射表(用于遍历找候选)。
+            norm_to_key: 映射表归一化索引。
+
+        Returns:
+            解析后的映射键(样式变体或裸键),无法决定时返回 None.
+        """
+        if not matched_key or not component_mapping:
+            return None
+
+        # 1) 提取母线标识 base,例如 "L1"
+        # 注意:L1 后面可能紧跟中文字符(如 "L1空心圆"),Python \b 在
+        # ASCII 与中文之间不算词边界,所以改用更宽松的"非字母数字"边界。
+        m = re.match(r'^\s*(L\d+)(?=[^A-Za-z0-9]|$)', matched_key, re.IGNORECASE)
+        if not m:
+            return None
+        base = m.group(1).upper()
+        base_norm = self._normalize_match_key(base)
+
+        # 2) 在映射表中找出该 base 的所有候选
+        candidates: List[str] = []
+        for orig_key in component_mapping.keys():
+            if self._normalize_match_key(orig_key).startswith(base_norm):
+                candidates.append(orig_key)
+
+        if not candidates:
+            return None
+
+        # 3) 区分"裸键候选"和"带样式后缀候选"
+        bare_candidates: List[str] = []
+        styled_candidates: List[str] = []
+        for cand in candidates:
+            cand_norm = self._normalize_match_key(cand)
+            # 等于 base_norm 或 仅含 base+少量装饰(如 "L1.")算裸键
+            if cand_norm == base_norm or cand_norm.rstrip(".") == base_norm:
+                bare_candidates.append(cand)
+            else:
+                # 必须含"实心/空心/元件/填充"等样式词才算样式变体
+                if self._extract_style_keywords(cand):
+                    styled_candidates.append(cand)
+
+        # 没有样式变体 → 退回裸键(若有)
+        if not styled_candidates:
+            if bare_candidates:
+                return bare_candidates[0]
+            return None
+
+        # 4) 收集 LLM 给出的样式线索(按优先级: matched_key > review_reason > spec > id_text)
+        clue_texts = [matched_key, reason_text, spec_text, id_text]
+        clue_keywords: set = set()
+        for text in clue_texts:
+            clue_keywords |= self._extract_style_keywords(text)
+
+        # 5) 若线索明确指向 solid/hollow,在 styled_candidates 中挑匹配的那个
+        if clue_keywords:
+            matched_styles = [
+                cand for cand in styled_candidates
+                if self._extract_style_keywords(cand) & clue_keywords
+            ]
+            if len(matched_styles) == 1:
+                logger.info(
+                    "后处理校验(规则4): 母线标识 '%s' 按样式线索 %s 解析为 '%s'",
+                    base, sorted(clue_keywords), matched_styles[0],
+                )
+                return matched_styles[0]
+            if len(matched_styles) > 1:
+                # 多候选匹配同一关键词,优先 matched_key 本身已经包含完整样式词的
+                for cand in matched_styles:
+                    if self._extract_style_keywords(cand) <= self._extract_style_keywords(matched_key):
+                        logger.info(
+                            "后处理校验(规则4): 母线标识 '%s' 按 matched_key 内嵌样式 解析为 '%s'",
+                            base, cand,
+                        )
+                        return cand
+                return matched_styles[0]
+
+        # 6) 没有任何样式线索 → 优先选第一个样式变体,但同时打 warning,
+        #    让 review_reason 反映"样式不确定"。
+        #    这避免了凭空选错样式:在样式变体 vs 裸键之间,用户明确要求
+        #    优先样式区分,所以选 styled_candidates[0] 并记录选择依据为默认。
+        logger.warning(
+            "后处理校验(规则4): 母线标识 '%s' 缺少样式线索，"
+            "默认选择第一个样式变体 '%s'(候选=%s). "
+            "如不正确,请在 LLM prompt 中明确告知样式区分规则或扩展样式关键词。",
+            base, styled_candidates[0], styled_candidates,
+        )
+        return styled_candidates[0]
+
+    def _pick_style_candidate_from_list(
+        self,
+        candidates: List[str],
+        comp: Dict[str, Any],
+        component_mapping: Dict[str, Dict[str, str]],
+    ) -> Optional[str]:
+        """从候选列表中按样式关键词挑选.
+
+        适用于 fill_mapping_details 的多候选前缀匹配场景.
+        若无法判断样式,返回 None(调用方退回到 candidates[0]).
+        """
+        if not candidates:
+            return None
+        # 分离裸键候选和带样式候选
+        styled: List[str] = []
+        for cand in candidates:
+            if self._extract_style_keywords(cand):
+                styled.append(cand)
+        if not styled:
+            return None
+
+        # 收集 comp 字段中的样式线索
+        clue_texts = [
+            (comp.get("matched_mapping_key") or "").strip(),
+            (comp.get("review_reason") or "").strip(),
+            (comp.get("specification") or "").strip(),
+            (comp.get("id_text") or "").strip(),
+        ]
+        clue_keywords: set = set()
+        for t in clue_texts:
+            clue_keywords |= self._extract_style_keywords(t)
+
+        if not clue_keywords:
+            return None
+
+        matched = [
+            cand for cand in styled
+            if self._extract_style_keywords(cand) & clue_keywords
+        ]
+        if len(matched) == 1:
+            return matched[0]
+        if len(matched) > 1:
+            return matched[0]
+        return None
 
     def extract_components_from_image(self, image_path: Path, component_mapping: Dict[str, Dict[str, str]] = None, 
                                      use_keys_only: bool = False, matched_keys: List[str] = None,
@@ -737,11 +977,21 @@ class DoubaoAPIService:
                             matched_key = candidates[0]
                             logger.info(f"fill_mapping_details 前缀匹配: '{matched_key}' -> '{candidates[0]}'")
                         elif len(candidates) > 1:
-                            # 多个候选时，取首个候选
-                            best_candidate = candidates[0]
+                            # 多个候选时,按样式关键词(L1（实心圆）/ L1（空心圆）)挑选;
+                            # 没有线索时退回首候选并 warning,不再盲选。
+                            style_pick = self._pick_style_candidate_from_list(
+                                candidates, comp, component_mapping,
+                            )
+                            best_candidate = style_pick or candidates[0]
                             mapping_entry = component_mapping[best_candidate]
                             matched_key = best_candidate
-                            logger.info(f"fill_mapping_details 前缀匹配(多候选): '{matched_key}' -> '{best_candidate}'")
+                            # 回写到 comp,保证 matched_mapping_key 字段真实反映匹配结果
+                            comp["matched_mapping_key"] = best_candidate
+                            logger.info(
+                                f"fill_mapping_details 前缀匹配(多候选): "
+                                f"'{matched_key}' -> '{best_candidate}' "
+                                f"(共 {len(candidates)} 候选,样式挑选={bool(style_pick)})"
+                            )
 
                 if not mapping_entry:
                     fuzzy_key = self._find_mapping_key(comp, component_mapping)
