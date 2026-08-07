@@ -347,3 +347,235 @@ class Roi(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 ```
+
+## 变更记录：风格字段独立持久化 + 旧路径字段待删除
+
+### 1. 业务变更说明（2026-08-06）
+
+-- ============================================================
+-- 任务一:删除 jobs 表三个无用路径字段
+-- ============================================================
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS slot_summary_path;
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS component_summary_path;
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS ocr_summary_path;
+
+-- ============================================================
+-- 任务二:新建 component_detections 元件明细表(style字段)
+--  字段类型严格按 cabinet_extra.* 现有约定:
+--     - varchar(64)  job_id(同 jobs.job_id)
+--     - integer id 主键(同 component_mappings/rois)
+--     - varchar(128) slot_id(同 job_logs.step_name)
+--     - varchar(160) detection_id(类似 step_name 但稍长以容纳 slot索引)
+--     - double precision score(同 rois.pdf_*)
+--     - text          长文本字段
+--     - varchar(32)   top_left_corner / top_right_corner(同 rois.label)
+--     - varchar(16)   style(枚举值最长"白底橘字"为 4 字符,留余量)
+--     - timestamp with time zone + DEFAULT CURRENT_TIMESTAMP(同 jobs/rois)
+-- ============================================================
+CREATE TABLE IF NOT EXISTS cabinet_extra.component_detections (
+    id               INTEGER       NOT NULL DEFAULT nextval('cabinet_extra.component_detections_id_seq'::regclass),
+    job_id           VARCHAR(64)   NOT NULL,
+    slot_id          VARCHAR(128)  NOT NULL,
+    detection_id     VARCHAR(160)  NOT NULL,
+    score DOUBLE PRECISION,
+    id_text          TEXT,
+    specification TEXT,
+    line1            TEXT,
+    line2            TEXT,
+    line3            TEXT,
+    line4            TEXT,
+    top_left_corner  VARCHAR(32),
+    top_right_corner VARCHAR(32),
+    review_reason    TEXT,
+    style VARCHAR(16)   NOT NULL DEFAULT '白底黑字',
+    created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT component_detections_pkey PRIMARY KEY (id),
+    CONSTRAINT component_detections_detection_id_key UNIQUE (detection_id)
+);
+
+-- 自增序列(若上面 nextval 失败,可手动建)
+CREATE SEQUENCE IF NOT EXISTS cabinet_extra.component_detections_id_seq;
+
+-- 外键(同 jobs.job_id,模式为 cabinet_extra)
+ALTER TABLE cabinet_extra.component_detections
+    ADD CONSTRAINT fk_component_detections_job_id
+    FOREIGN KEY (job_id)
+    REFERENCES cabinet_extra.jobs (job_id)
+    ON DELETE CASCADE
+    NOT VALID;
+
+-- 索引CREATE INDEX IF NOT EXISTS idx_component_detections_job_id
+    ON cabinet_extra.component_detections(job_id);
+CREATE INDEX IF NOT EXISTS idx_component_detections_slot_id
+    ON cabinet_extra.component_detections(job_id, slot_id);
+
+-- style 取值约束ALTER TABLE cabinet_extra.component_detections
+    DROP CONSTRAINT IF EXISTS component_detections_style_check;
+ALTER TABLE cabinet_extra.component_detections
+    ADD CONSTRAINT component_detections_style_check
+    CHECK (style IN ('白底红字', '白底橘字', '白底黑字'));
+
+---
+
+## 变更记录:元件明细迁库(方案 A · 2026-08-06)
+
+### 背景
+
+- `cabinet_extra` schema 原本只有 4 张表(`component_mappings` / `job_logs` / `jobs` / `rois`),无任何表存元件明细。
+- 全部元件明细以 JSON 文件落盘于 `<job_dir>/component_yolo/component_summary.json`(LLM 原始)与 `<job_dir>/component_yolo/corrected_component_summary.json`(用户审核后)。
+- 无法 SQL 聚合/跨任务查询/`style` 字段无 CHECK 约束。
+
+### 已完成事项
+
+#### 1. 删除三列(代码层全部清理,DDL 待用户执行)
+
+- `slot_summary_path` / `component_summary_path` / `ocr_summary_path` 三个 jobs 字段均已从 ORM、database.py、pipeline_service.py、roi_service.py、component_review.py 中清除引用。
+- 实际产物路径由 `ctx.artifact_dir(job_row, '<sub>') / <summary_filename>` 推导,不再依赖 DB 字段。
+- `corrected_component_summary.json` 路径统一约定为 `<job_dir>/component_yolo/corrected_component_summary.json`。
+
+#### 2. 新建 component_detections 表(代码已完成,DDL 待用户执行)
+
+- ORM 新增 `backend/app/models/orm.py::ComponentDetection`,字段顺序/类型/约束与 SQL 一致。
+- DB_SCHEMA(`backend/app/models/database.py`)同步。
+- 新增 `backend/app/repositories/component_detection_repository.py`,提供:
+  - `bulk_upsert(session, detections)` —— 用 `INSERT ... ON CONFLICT (detection_id) DO UPDATE` 保证幂等
+  - `list_by_job(session, job_id)` —— 按 `(slot_id, id)` 排序读出
+  - `delete_by_job(session, job_id)` —— 删除某 job 全部元件
+- 风格字段 `style` 在 repository 中归一化(`白底红字`/`白底橘字`/`白底黑字`),非法值兜底为 `白底黑字`。
+
+#### 3. 应用层改造
+
+- `save_component_review()`(component_review.py)在写 `corrected_component_summary.json` 的同时,把每个 `detection` 平铺为 `(job_id, slot_id, detection_id, score, ...)` 元组并 `bulk_upsert`,DB 写入失败仅记录告警不影响 JSON/Excel 落盘。
+- 新增 `read_component_detections()`(component_match.py):从 DB 读出并组装为 `roi_results[].slot_results[].detections[]` 等价结构。
+- `read_component_summary()` 改为三段式优先级:`component_detections` DB → `component_summary.json` → `corrected_component_summary.json`,DB 无记录时自动 fallback JSON。
+
+#### 4. 历史数据回填
+
+- 新增 `scripts/backfill_component_detections.py`:
+  - `--dry-run`:扫描 `STORAGE_ROOT_DIR` 统计各任务 detection 数,不写入。
+  - `--apply`:把 JSON 平铺批量 `bulk_upsert` 到 `component_detections`,500 行/批。
+  - 幂等:`ON CONFLICT (detection_id) DO UPDATE`,重复执行无副作用。
+  - 自动跳过 schema 不识别的 JSON 文件,失败清单打印前 20 条。
+
+#### 5. 文档同步
+
+- `README.md` 数据表结构章节追加 `component_detections` 表结构与索引;Repository 表格追加 `component_detection_repository.py`;三列路径字段标"已删除"。
+- 完整的可执行 DDL 在 `docs/DB_MIGRATION_component_detections.md`(由用户执行)。
+
+### 待执行(需要具备 cabinet_extra DDL 权限)
+
+```sql
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS slot_summary_path;
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS component_summary_path;
+ALTER TABLE cabinet_extra.jobs DROP COLUMN IF EXISTS ocr_summary_path;
+
+CREATE SEQUENCE IF NOT EXISTS cabinet_extra.component_detections_id_seq;
+
+CREATE TABLE IF NOT EXISTS cabinet_extra.component_detections (
+    id               INTEGER       NOT NULL DEFAULT nextval('cabinet_extra.component_detections_id_seq'::regclass) PRIMARY KEY,
+    job_id           VARCHAR(64)   NOT NULL,
+    slot_id          VARCHAR(128)  NOT NULL,
+    detection_id     VARCHAR(160)  NOT NULL,
+    score DOUBLE PRECISION,
+    id_text          TEXT,
+    specification TEXT,
+    line1            TEXT,
+    line2            TEXT,
+    line3            TEXT,
+    line4            TEXT,
+    top_left_corner  VARCHAR(32),
+    top_right_corner VARCHAR(32),
+    review_reason    TEXT,
+    style VARCHAR(16)   NOT NULL DEFAULT '白底黑字'
+                    CHECK (style IN ('白底红字', '白底橘字', '白底黑字')),
+    created_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+ALTER TABLE cabinet_extra.component_detections
+    ADD CONSTRAINT fk_component_detections_job_id
+    FOREIGN KEY (job_id) REFERENCES cabinet_extra.jobs (job_id) ON DELETE CASCADE NOT VALID;
+
+ALTER TABLE cabinet_extra.component_detections
+    ADD CONSTRAINT component_detections_detection_id_key UNIQUE (detection_id);
+
+CREATE INDEX IF NOT EXISTS idx_component_detections_job_id
+    ON cabinet_extra.component_detections(job_id);
+CREATE INDEX IF NOT EXISTS idx_component_detections_slot_id
+    ON cabinet_extra.component_detections(job_id, slot_id);
+```
+
+### 验证 checklist
+
+- [ ] 用户执行完上述 DDL
+- [ ] 运行 `python scripts/backfill_component_detections.py --dry-run` 统计应回填的 detection 数
+- [ ] 运行 `python scripts/backfill_component_detections.py --apply` 把历史 corrected_component_summary.json 全部入库
+- [ ] 在 psql 执行 `SELECT COUNT(*) FROM cabinet_extra.component_detections;` 核对入库条数
+- [ ] 测试用例:前端 `GET /api/jobs/{id}/component-review` 返回数据与回填后 DB 一致
+- [ ] 测试非法值:在 psql 执行 `INSERT INTO cabinet_extra.component_detections(...) VALUES (..., '黑底红字', ...);` 应被 CHECK 拒绝
+- [ ] 测试 ON DELETE CASCADE:`DELETE FROM cabinet_extra.jobs WHERE job_id='xxx';` 后对应 `component_detections` 行自动删除
+
+---
+
+## 变更记录:仓位明细迁库(slot_detections · 2026-08-06)
+
+### 背景
+
+- 当前仓位检测结果以 JSON 文件落盘在 `<job_dir>/slot_yolo/slot_summary.json`(YOLO 原始)、`<job_dir>/slot_yolo/corrected_slot_summary.json`(用户审核后)、`<job_dir>/slot_yolo/slot_review.json`(决策汇总)。
+- 无法 SQL 聚合/跨任务查询/`bbox` 与 `confidence` 无 CHECK 约束。
+- 用户决策也以孤立 JSON 落盘,无法按时间窗统计。
+
+### 已完成事项
+
+#### 1. 新建 slot_detections 表(代码已完成,DDL 待用户执行)
+
+- ORM 新增 `backend/app/models/orm.py::SlotDetection`,字段顺序/类型/约束与 SQL 一致。
+- DB_SCHEMA(`backend/app/models/database.py`)同步。
+- 新增 `backend/app/repositories/slot_detection_repository.py`,提供:
+  - `bulk_upsert(session, slots)` —— 用 `INSERT ... ON CONFLICT (job_id, roi_id, slot_index, version) DO UPDATE` 保证幂等
+  - `list_by_job(session, job_id, version=None)` —— 按 `(roi_id, slot_index, version)` 排序读出,可按版本过滤
+  - `delete_by_job(session, job_id)` —— 删除某 job 全部仓位
+- version 枚举: `raw`(YOLO 原始) / `corrected`(用户审核后) / `decision`(决策汇总)
+- decision 字段允许 NULL,仅 `version='decision'` 行非空
+- bbox/confidence 在 repository 中归一化,非法值丢弃/置 NULL
+
+#### 2. 应用层改造
+
+- `save_slot_review()`(roi_service.py)在写 `corrected_slot_summary.json` + `slot_review.json` 的同时,把每个 slot 写一行(version=`corrected`)+ 决策汇总行(version=`decision`,`roi_id='__decision__'`,`slot_index=0`)。
+- 新增 `_sync_slot_summary_to_db()`(pipeline_service.py):YOLO 跑完后写 `slot_summary.json` 的同时把每 slot 入库(version=`raw`)。
+- 新增 `read_slot_detections()`(component_match.py):从 DB 读出并组装为 `roi_results[].records[]` 等价结构。
+- `read_slot_summary()` 改为四段优先级:`slot_detections.corrected` → `slot_detections.raw` → `corrected_slot_summary.json` → `slot_summary.json`。
+- `get_slot_review_payload()` 改为四段优先级同 `read_slot_summary`,额外把决策汇总到顶层 `decision` 字段。
+
+#### 3. 历史数据回填
+
+- 新增 `scripts/backfill_slot_detections.py`:
+  - `--dry-run`:扫描 STORAGE_ROOT_DIR 统计每任务行数,不写入。
+  - `--apply`:三份 JSON 平铺批量 `bulk_upsert`,500 行/批。
+  - 幂等:`ON CONFLICT (job_id, roi_id, slot_index, version) DO UPDATE`,重复执行无副作用。
+
+#### 4. 文档同步
+
+- `README.md` 数据表结构章节追加 `slot_detections` 表结构与索引;Repository 表格追加 `slot_detection_repository.py`。
+- 完整的可执行 DDL 在 `docs/DB_MIGRATION_slot_detections.md`(由用户执行)。
+
+### 待执行(需要具备 cabinet_extra DDL 权限)
+
+见 `docs/DB_MIGRATION_slot_detections.md`,包含:
+- `CREATE TABLE cabinet_extra.slot_detections (...)` 含 `UNIQUE (job_id, roi_id, slot_index, version)`
+- 4 个 CHECK 约束(version / bbox / confidence / decision)
+- FK 到 `jobs(job_id)` ON DELETE CASCADE
+- 两个索引(`job_id`、`(job_id, version)`)
+
+### 验证 checklist
+
+- [ ] 用户执行完 DDL
+- [ ] 运行 `python scripts/backfill_slot_detections.py --dry-run` 统计每任务应回填行数
+- [ ] 运行 `python scripts/backfill_slot_detections.py --apply` 把历史 JSON 全部入库
+- [ ] 在 psql 执行 `SELECT version, COUNT(*) FROM cabinet_extra.slot_detections GROUP BY version;` 核对入库分布
+- [ ] 测试非法值:`INSERT INTO cabinet_extra.slot_detections(..., version='draft', ...)` 应被 CHECK 拒绝
+- [ ] 测试 bbox 非法:`INSERT INTO cabinet_extra.slot_detections(..., bbox_x0=100, bbox_x1=50, ...)` 应被 CHECK 拒绝
+- [ ] 测试 confidence 非法:`INSERT INTO cabinet_extra.slot_detections(..., confidence=1.5, ...)` 应被 CHECK 拒绝
+- [ ] 测试 ON DELETE CASCADE:`DELETE FROM cabinet_extra.jobs WHERE job_id='xxx';` 后对应 `slot_detections` 行自动删除
+- [ ] 前端 `GET /api/jobs/{id}/slot-review` 调用后端读取 `slot_detections` 表返回,与原 JSON 数据一致

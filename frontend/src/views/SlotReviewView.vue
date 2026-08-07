@@ -1,7 +1,7 @@
 <template>
   <div class="slot-review-view">
-    <el-card v-if="job">
-      <template #header>
+    <el-card>
+      <template v-if="job" #header>
         <div class="card-header">
           <h2>仓位审核 - {{ job.source_pdf_name }}</h2>
           <div class="status-badge">
@@ -11,7 +11,14 @@
       </template>
 
       <el-result
-        v-if="isProcessing"
+        v-if="!job"
+        icon="loading"
+        title="正在加载任务..."
+        sub-title="请稍候">
+      </el-result>
+
+      <el-result
+        v-else-if="isProcessing"
         icon="loading"
         title="正在提取仓位..."
         sub-title="请等待模型检测完成">
@@ -22,6 +29,17 @@
           icon="warning"
           title="未检测仓位"
           sub-title="YOLO模型不可用，请手动标注仓位">
+          <template #extra>
+            <el-button type="primary" @click="goToAnnotate">返回标注</el-button>
+          </template>
+        </el-result>
+      </template>
+
+      <template v-else-if="!slotData.rois || slotData.rois.length === 0">
+        <el-result
+          icon="info"
+          title="暂无可审核仓位"
+          sub-title="请确认 PDF 已完成仓位检测，或前往标注页补标">
           <template #extra>
             <el-button type="primary" @click="goToAnnotate">返回标注</el-button>
           </template>
@@ -78,9 +96,10 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { jobApi, reviewApi } from '@/api'
+import { jobApi, reviewApi, roiApi } from '@/api'
 import { unwrap } from '@/utils/response'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
+import { useJobPolling } from '@/composables/useJobPolling'
 
 const route = useRoute()
 const router = useRouter()
@@ -108,7 +127,8 @@ const drawingEnd = ref({ x: 0, y: 0 })
 const drawingRoiIndex = ref(-1)
 const pendingSlot = ref(null)
 
-const ROTATION = 3
+// 页面旋转角度（0-3，表示 0/90/180/270 度）：与标注页共用同一份（存 Redis），保持一致的显示方向
+const rotation = ref(3)
 
 const canConfirm = computed(() => {
   return !isProcessing.value && 
@@ -150,7 +170,7 @@ const screenToOriginal = (screenX, screenY, roiIndex) => {
   if (!image) return { x: screenX, y: screenY }
   const w = image.naturalWidth
   const h = image.naturalHeight
-  const rot = ROTATION % 4
+  const rot = rotation.value % 4
 
   if (rot === 0) {
     return { x: Math.round(screenX), y: Math.round(screenY) }
@@ -168,7 +188,7 @@ const originalToScreen = (origX, origY, roiIndex) => {
   if (!image) return { x: origX, y: origY }
   const w = image.naturalWidth
   const h = image.naturalHeight
-  const rot = ROTATION % 4
+  const rot = rotation.value % 4
 
   if (rot === 0) {
     return { x: origX, y: origY }
@@ -215,9 +235,9 @@ const drawRotatedImage = (roiIndex) => {
   
   const w = image.naturalWidth
   const h = image.naturalHeight
-  const angle = (ROTATION * 90 * Math.PI) / 180
+  const angle = (rotation.value * 90 * Math.PI) / 180
   
-  if (ROTATION % 2 === 1) {
+  if (rotation.value % 2 === 1) {
     canvas.width = h
     canvas.height = w
   } else {
@@ -525,6 +545,17 @@ const loadSlotData = async (forceRefresh = false) => {
   }
 }
 
+/** 从后端加载标注页保存的旋转角度，保持与标注页一致的显示方向 */
+const loadRotation = async () => {
+  try {
+    const response = await roiApi.getRotation(jobId)
+    const data = unwrap(response)
+    rotation.value = Number(data?.rotation ?? 3) % 4
+  } catch (error) {
+    console.error('加载旋转角度失败', error)
+  }
+}
+
 const checkProcessing = async () => {
   await loadJob()
   const cachedProcessing = getProcessingState(jobId)
@@ -558,6 +589,13 @@ watch([() => slotData.value, isProcessing], async () => {
   }
 }, { deep: true })
 
+// 旋转角度变化后重新绘制所有画布，保持与标注页一致的显示方向
+watch(rotation, async () => {
+  if (isProcessing.value || !slotData.value.rois || slotData.value.rois.length === 0) return
+  await nextTick()
+  await renderAllCanvases()
+})
+
 const goToAnnotate = () => {
   stop()
   router.push(`/annotate/${jobId}`)
@@ -582,9 +620,10 @@ const confirmAndContinue = async () => {
   }
 }
 
-onMounted(() => {
-  loadJob()
-  loadSlotData()
+onMounted(async () => {
+  await loadJob()
+  await loadRotation()
+  await loadSlotData()
   start()
 })
 </script>

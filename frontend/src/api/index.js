@@ -92,7 +92,12 @@ export const roiApi = {
     dedupedGet(`/jobs/${jobId}/pages/${pageIndex}/rois`),
 
   save: (jobId, pageIndex, rois) =>
-    api.post(`/jobs/${jobId}/pages/${pageIndex}/rois`, { rois })
+    api.post(`/jobs/${jobId}/pages/${pageIndex}/rois`, { rois }),
+
+  getRotation: (jobId) => dedupedGet(`/jobs/${jobId}/rotation`),
+
+  saveRotation: (jobId, rotation) =>
+    api.put(`/jobs/${jobId}/rotation`, { rotation })
 }
 
 // 审核管理
@@ -109,10 +114,16 @@ export const reviewApi = {
   detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
     timeout: 300000
   }),
-  
+
   detectSlots: (jobId, data) => api.post(`/jobs/${jobId}/detect-slots`, data, {
     timeout: 600000  // 批量检测超时时间更长
-  })
+  }),
+
+  // MQ 异步化:按 task_id 查询检测任务状态(轮询使用)
+  getDetectTask: (jobId, taskId) => dedupedGet(`/jobs/${jobId}/detect-tasks/${taskId}`),
+
+  // MQ 异步化:取消检测任务
+  cancelDetectTask: (jobId, taskId) => api.post(`/jobs/${jobId}/detect-tasks/${taskId}/cancel`, {})
 }
 
 // 下载

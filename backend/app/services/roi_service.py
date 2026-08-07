@@ -5,9 +5,12 @@ from pathlib import Path
 from typing import Any
 
 from ..core.exceptions import NotFoundError
+from app.core.logger import get_logger
 from app.utils import ensure_dir, read_json, write_json, resolve_db_path
 from ..core.context import AppContext, artifact_relpath
 from ..repositories import get_job, list_rois, update_job
+
+logger = get_logger(__name__)
 
 
 def render_preview_for_page(ctx: AppContext, job_row: Any, page_index: int) -> dict[str, Any]:
@@ -141,6 +144,45 @@ def save_page_rois(ctx: AppContext, job_id: str, page_index: int, rois: list[dic
             update_job(session, job_id, status="waiting_slot_review")
 
     return saved_count
+
+
+# 标注旋转角度 Redis 缓存键前缀与 TTL（任务生命周期内有效，TTL 兜底清理）
+_ROTATION_KEY_PREFIX = "roi_rotation:"
+_ROTATION_TTL = 30 * 24 * 3600  # 30 天
+_DEFAULT_ROTATION = 3
+
+
+def get_annotate_rotation(ctx: AppContext, job_id: str) -> int:
+    """从 Redis 读取标注页旋转角度（0-3，表示 0/90/180/270 度）.
+
+    Redis 不可用或未保存过时返回默认值 3（与历史写死行为一致）.
+    """
+    try:
+        redis_client = ctx.redis
+        if redis_client is None:
+            return _DEFAULT_ROTATION
+        raw = redis_client.get(f"{_ROTATION_KEY_PREFIX}{job_id}")
+        if raw is None:
+            return _DEFAULT_ROTATION
+        return int(raw) % 4
+    except Exception as exc:
+        logger.warning(f"读取标注旋转角度失败，使用默认值 {_DEFAULT_ROTATION}: {exc}")
+        return _DEFAULT_ROTATION
+
+
+def save_annotate_rotation(ctx: AppContext, job_id: str, rotation: int) -> None:
+    """将标注页旋转角度写入 Redis（0-3，表示 0/90/180/270 度）.
+
+    Redis 不可用时仅记录日志，不抛出异常（不阻塞主流程）.
+    """
+    try:
+        redis_client = ctx.redis
+        if redis_client is None:
+            logger.warning("Redis 不可用，标注旋转角度未持久化")
+            return
+        redis_client.setex(f"{_ROTATION_KEY_PREFIX}{job_id}", _ROTATION_TTL, str(int(rotation) % 4))
+    except Exception as exc:
+        logger.warning(f"保存标注旋转角度失败: {exc}")
 
 
 def export_rois_and_manifest(ctx: AppContext, job_row: dict[str, Any]) -> Path:
@@ -280,19 +322,51 @@ def build_page_groups(ctx: AppContext, job_row: Any) -> list[dict[str, Any]]:
 
 
 def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
-    """Get slot review payload."""
+    """Get slot review payload.
+
+    数据源优先级:
+      1. slot_detections DB 表 version='corrected'(用户审核后)
+      2. <job_dir>/slot_yolo/corrected_slot_summary.json
+      3. slot_detections DB 表 version='raw'(YOLO 原始)
+      4. <job_dir>/slot_yolo/slot_summary.json
+    """
+    from app.services.component_match import read_slot_detections
+
     with ctx.session() as session:
         job_row = get_job(session, job_id)
     if job_row is None:
         raise NotFoundError(message="任务不存在")
 
-    if job_row.get("slot_summary_path"):
-        slot_summary_path = resolve_db_path(ctx.storage_root, job_row["slot_summary_path"])
-    else:
-        slot_summary_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
+    slot_summary: dict = {}
+    used_db = False
+    try:
+        db_payload = read_slot_detections(ctx, job_id, version="corrected")
+        if db_payload and db_payload.get("roi_results"):
+            slot_summary = db_payload
+            used_db = True
+    except Exception as db_exc:
+        logger.warning(
+            f"get_slot_review_payload DB corrected path failed, fallback JSON: {db_exc}"
+        )
 
-    slot_summary = read_json(slot_summary_path, {}) or {}
-    
+    if not used_db:
+        corrected_slot_path = ctx.artifact_dir(job_row, "slot_yolo") / "corrected_slot_summary.json"
+        if corrected_slot_path.exists():
+            slot_summary = read_json(corrected_slot_path, {}) or {}
+        else:
+            try:
+                db_payload = read_slot_detections(ctx, job_id, version="raw")
+                if db_payload and db_payload.get("roi_results"):
+                    slot_summary = db_payload
+                    used_db = True
+            except Exception as db_exc:
+                logger.warning(
+                    f"get_slot_review_payload DB raw path failed, fallback JSON: {db_exc}"
+                )
+            if not used_db:
+                slot_summary_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
+                slot_summary = read_json(slot_summary_path, {}) or {}
+
     roi_payloads = []
     for roi_entry in slot_summary.get("roi_results") or []:
         roi_png_path = str(roi_entry.get("roi_png_path") or "")
@@ -321,34 +395,37 @@ def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
             "image_url": f"/api/jobs/{job_id}/artifacts/{roi_png_path}",
             "slots": slots,
         })
-    
+
     return {
         "job": dict(job_row),
         "rois": roi_payloads,
+        "decision": slot_summary.get("decision"),
     }
 
 
 def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], decision: str) -> Path:
-    """Save slot review results."""
+    """Save slot review results.
+
+    1) 写出 corrected_slot_summary.json + slot_review.json(供 Excel 导出 + 前端回放)
+    2) 平铺 slot 到 slot_detections 表(version='corrected' 每 slot 一行 + version='decision' 一行)
+    3) 更新 jobs.status='waiting_component_review'
+    """
     with ctx.session() as session:
         job_row = get_job(session, job_id)
     if job_row is None:
         raise NotFoundError(message="任务不存在")
-    
+
     job_root = ctx.resolve_job_root(job_row)
-    slot_summary_path = job_row.get("slot_summary_path", "")
-    if slot_summary_path:
-        original_path = resolve_db_path(ctx.storage_root, slot_summary_path)
-    else:
-        original_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
-    
+    # 不再依赖 jobs.slot_summary_path(已删除),按约定路径推导原始 summary
+    original_path = ctx.artifact_dir(job_row, "slot_yolo") / ctx.config["pipeline"]["slot_summary_filename"]
+
     original_summary = read_json(original_path, {}) or {}
     reviewed_rois = normalize_slot_review_rois(rois)
     corrected_summary = build_corrected_slot_summary(ctx, job_row, original_summary, reviewed_rois, decision)
-    
+
     corrected_path = ctx.artifact_dir(job_row, "slot_yolo") / "corrected_slot_summary.json"
     write_json(corrected_path, corrected_summary)
-    
+
     review_payload = {
         "stage": "slot_review",
         "job_id": job_id,
@@ -359,9 +436,81 @@ def save_slot_review(ctx: AppContext, job_id: str, rois: list[dict[str, Any]], d
         "rois": reviewed_rois,
     }
     write_json(ctx.artifact_dir(job_row, "slot_yolo") / "slot_review.json", review_payload)
-    
+
+    # 双写:slot_detections
+    from app.repositories import (
+        bulk_upsert_slot_detections as repo_bulk_upsert_slot,
+        update_job as repo_update_job,
+    )
+
+    flat_slots: list[dict] = []
+    for roi_entry in reviewed_rois:
+        roi_id = str(roi_entry.get("roi_id") or "").strip()
+        if not roi_id:
+            continue
+        page_index = roi_entry.get("page_index")
+        page_number = roi_entry.get("page_number")
+        for slot_idx, slot in enumerate(roi_entry.get("slots") or [], start=1):
+            bbox_px = slot.get("bbox_px") or [0, 0, 0, 0]
+            try:
+                bbox_x0 = int(bbox_px[0])
+                bbox_y0 = int(bbox_px[1])
+                bbox_x1 = int(bbox_px[2])
+                bbox_y1 = int(bbox_px[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if bbox_x1 <= bbox_x0 or bbox_y1 <= bbox_y0:
+                continue
+            flat_slots.append({
+                "job_id": job_id,
+                "roi_id": roi_id,
+                "slot_index": slot_idx,
+                "version": "corrected",
+                "bbox_x0": bbox_x0,
+                "bbox_y0": bbox_y0,
+                "bbox_x1": bbox_x1,
+                "bbox_y1": bbox_y1,
+                "confidence": slot.get("score"),
+                "source_label": slot.get("source"),
+                "slot_crop_path": "",
+                "decision": None,
+                "page_index": page_index,
+                "page_number": page_number,
+            })
+
+    # 决策汇总行:用 roi_id='__decision__' + slot_index=0 标记,仅一行
+    if flat_slots:
+        flat_slots.append({
+            "job_id": job_id,
+            "roi_id": "__decision__",
+            "slot_index": 0,
+            "version": "decision",
+            "bbox_x0": 1,
+            "bbox_y0": 1,
+            "bbox_x1": 2,
+            "bbox_y1": 2,
+            "confidence": None,
+            "source_label": "",
+            "slot_crop_path": "",
+            "decision": decision if decision in ("approved", "rejected", "modified") else None,
+            "page_index": None,
+            "page_number": None,
+        })
+
     with ctx.session() as session:
-        update_job(session, job_id, status="waiting_component_review", slot_summary_path=str(corrected_path))
+        try:
+            if flat_slots:
+                upserted = repo_bulk_upsert_slot(session, flat_slots)
+                logger.info(
+                    "save_slot_review 双写 DB: job_id=%s slots=%d",
+                    job_id, upserted,
+                )
+        except Exception as db_exc:
+            logger.error(
+                "save_slot_review 双写 DB 失败(不影响 JSON 落盘): job_id=%s err=%s",
+                job_id, db_exc,
+            )
+        repo_update_job(session, job_id, status="waiting_component_review")
     return corrected_path
 
 

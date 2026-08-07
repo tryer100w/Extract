@@ -35,16 +35,68 @@ from app.core.response import ErrorCode
 
 logger = get_logger(__name__)
 
+
+def _resolve_app_env() -> str:
+    """解析运行环境标识.
+
+    APP_ENV 取值范围: development | production
+    - development: 开发模式(默认),Swagger UI 暴露,CORS 放行 *
+    - production:  生产模式,Swagger 默认关闭,CORS 使用白名单,日志精简
+    其他值会被警告并回落为 development,避免因拼写错误导致意外行为.
+    """
+    from app.core.context import VALID_ENVS, ENV_DEVELOPMENT
+    raw = os.getenv("APP_ENV", ENV_DEVELOPMENT).strip().lower()
+    if raw not in VALID_ENVS:
+        print(
+            f"[startup][WARN] APP_ENV={raw!r} 无效,回落为 'development'."
+            f" 有效值: {sorted(VALID_ENVS)}",
+            flush=True,
+        )
+        return ENV_DEVELOPMENT
+    return raw
+
+
+# 在 import 阶段就确定运行环境,因为 FastAPI 实例必须在模块加载时构造
+APP_ENV = _resolve_app_env()
+IS_PRODUCTION = APP_ENV == "production"
+# /docs 与 /redoc 在 production 默认关闭;SWAGGER_ENABLED=true 可强制开启
+SWAGGER_ENABLED = (
+    os.getenv("SWAGGER_ENABLED", "false" if IS_PRODUCTION else "true").lower()
+    in {"1", "true", "yes", "on"}
+)
+
+print(f"[startup] APP_ENV={APP_ENV} swagger_enabled={SWAGGER_ENABLED}", flush=True)
+
 app = FastAPI(
     title="UI Extract ROI API",
     description="API for extracting ROI from UI screenshots",
-    version="1.0.0"
+    version="1.0.0",
+    docs_url="/docs" if SWAGGER_ENABLED else None,
+    redoc_url="/redoc" if SWAGGER_ENABLED else None,
+    openapi_url="/openapi.json",  # 始终保留 openapi.json,供代码生成与外部探测
 )
 
-# 跨域中间件配置
+# 跨域中间件配置:开发环境放行 *,生产环境从 CORS_ALLOWED_ORIGINS 读取白名单
+def _resolve_cors_origins() -> list[str]:
+    if not IS_PRODUCTION:
+        return ["*"]
+    raw = os.getenv("CORS_ALLOWED_ORIGINS", "").strip()
+    if not raw:
+        print(
+            "[startup][WARN] APP_ENV=production 但 CORS_ALLOWED_ORIGINS 未配置,"
+            " 回落为 ['*'](不推荐生产使用)",
+            flush=True,
+        )
+        return ["*"]
+    # 逗号分隔,支持 "https://a.com,https://b.com"
+    origins = [o.strip() for o in raw.split(",") if o.strip()]
+    return origins or ["*"]
+
+
+_cors_origins = _resolve_cors_origins()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -139,6 +191,20 @@ def init_app_context():
         "password": os.getenv("REDIS_PASSWORD") or None,
     }
 
+    # RabbitMQ 连接配置：从环境变量读取，默认关闭（保护现有部署）
+    mq_config = {
+        "enabled": str(os.getenv("MQ_ENABLED", "false")).lower() in {"1", "true", "yes", "on"},
+        "host": os.getenv("MQ_HOST", "127.0.0.1"),
+        "port": int(os.getenv("MQ_PORT", "5672")),
+        "user": os.getenv("MQ_USER", "guest"),
+        "password": os.getenv("MQ_PASSWORD", "guest") or None,
+        "vhost": os.getenv("MQ_VHOST", "/"),
+        "queue_component_detect": os.getenv("MQ_QUEUE_COMPONENT_DETECT", "component.detect.queue"),
+        "prefetch_count": int(os.getenv("MQ_PREFETCH_COUNT", "4")),
+        "reconnect_max_attempts": int(os.getenv("MQ_RECONNECT_MAX_ATTEMPTS", "5")),
+        "reconnect_interval_sec": int(os.getenv("MQ_RECONNECT_INTERVAL_SEC", "5")),
+    }
+
     ctx = AppContext(
         base_dir=base_dir,
         config_path=config_path,
@@ -147,13 +213,46 @@ def init_app_context():
         db_config=db_config,
         # Redis 配置来自环境变量（redis_config），供 AppContext.redis 懒加载使用
         redis_config=redis_config,
+        # RabbitMQ 配置来自环境变量（mq_config），供 AppContext.mq 懒加载使用
+        mq_config=mq_config,
         preview_dpi=int(os.getenv("PREVIEW_DPI", config.get("app", {}).get("preview_dpi", 120))),
         export_dpi=int(os.getenv("EXPORT_DPI", config.get("app", {}).get("export_dpi", 450))),
         pipeline_mode=os.getenv("PIPELINE_MODE", config.get("app", {}).get("pipeline_mode", "real")),
         poll_interval_ms=int(os.getenv("POLL_INTERVAL_MS", config.get("app", {}).get("job_poll_interval_ms", 1000))),
+        # 运行环境与 CORS 白名单,已在模块顶部解析,这里直接传入
+        app_env=APP_ENV,
+        cors_allowed_origins=_cors_origins,
     )
 
     ctx.ensure_runtime_dirs()
+
+    # 启动摘要:生产环境不打印敏感字段(数据库/Redis 密码),开发环境完整打印
+    def _mask(value: Any) -> str:
+        if value is None or value == "":
+            return "<unset>"
+        return "***"
+
+    env_label = f"[{'PRODUCTION' if IS_PRODUCTION else 'DEVELOPMENT'}]"
+    logger.info(f"{env_label} startup Storage root: {storage_root}")
+    logger.info(
+        f"{env_label} DB host={db_config.get('host')}:{db_config.get('port')} "
+        f"db={db_config.get('dbname')} user={db_config.get('user')} password={_mask(db_config.get('password'))}"
+    )
+    logger.info(
+        f"{env_label} Redis enabled={redis_config['enabled']} "
+        f"host={redis_config['host']}:{redis_config['port']} "
+        f"db={redis_config['db']} password={_mask(redis_config.get('password'))}"
+    )
+    logger.info(
+        f"{env_label} MQ enabled={mq_config['enabled']} "
+        f"host={mq_config['host']}:{mq_config['port']} "
+        f"vhost={mq_config['vhost']} user={mq_config['user']} password={_mask(mq_config.get('password'))} "
+        f"queue={mq_config['queue_component_detect']}"
+    )
+    logger.info(
+        f"{env_label} CORS allowed_origins={_cors_origins} "
+        f"swagger_enabled={SWAGGER_ENABLED}"
+    )
 
     force_cpu = str(os.getenv("FORCE_CPU", "")).lower() in {"1", "true", "yes", "on"}
     if force_cpu:
@@ -170,14 +269,22 @@ def init_app_context():
         except Exception as exc:
             logger.error(f"startup torch check failed: {exc}, models will run on CPU")
 
-    logger.info(f"startup OCR det model: {config.get('models', {}).get('ocr_det_model', 'N/A')}")
-    logger.info(f"startup OCR rec model: {config.get('models', {}).get('ocr_rec_model', 'N/A')}")
-    
+    # 模型路径只在开发环境打印,生产环境可能涉及内部路径
+    if not IS_PRODUCTION:
+        logger.info(f"startup OCR det model: {config.get('models', {}).get('ocr_det_model', 'N/A')}")
+        logger.info(f"startup OCR rec model: {config.get('models', {}).get('ocr_rec_model', 'N/A')}")
+
     return ctx
 
 @app.on_event("startup")
 async def startup_event():
     app.state.ctx = init_app_context()
+    # MQ 异步初始化(失败自动降级,不影响启动)
+    mq = await app.state.ctx.ensure_mq()
+    if mq is not None:
+        logger.info("[startup] MQ client ready queue=%s", mq.queue_component_detect)
+    else:
+        logger.info("[startup] MQ client not available; detect endpoints will use sync fallback")
 
 # 包含路由模块
 app.include_router(health.router)

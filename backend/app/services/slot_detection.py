@@ -1,28 +1,38 @@
-"""仓位检测模块。
+"""仓位检测与元件识别模块。
 
-承载从 job_service 中拆出的仓位检测相关职责：
+承载从 job_service / yolo_runners 中拆出的检测编排职责：
 - 单个/批量仓位元件检测：detect_single_slot / detect_multiple_slots
+- 全任务元件识别流水线：run_real_component_pipeline（Doubao 视觉 API 批量识别 + 映射填充）
 - 仓位/元件检测历史结果：get_slot_result_data / get_component_result_data
 
-依赖方向：本模块 → component_match / component_review / core / component_mapping_service（单向，不反向依赖 job_service）。
+依赖方向：本模块 → component_match / component_review / component_mapping_service / core（单向，不反向依赖 job_service / pipeline_service）。
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import re
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
 
-from app.core.context import AppContext
+from app.core.context import (
+    AppContext,
+    contract_job_meta,
+)
 from app.core.exceptions import (
     BadRequestError,
     DatabaseError,
     NotFoundError,
 )
 from app.core.logger import get_logger
+from app.models.database import PIPELINE_SCHEMA_VERSION
+from app.utils import write_json, build_detection_id
 from app.services.component_match import (
     _get_component_api_service,
     _correct_slot_code,
+    _simplify_specification,
     resolve_job_dir_by_id,
     read_component_summary,
     read_slot_summary,
@@ -66,14 +76,10 @@ def detect_single_slot(
     try:
         job_dir = resolve_job_dir_by_id(ctx, job_id)
 
-        slot_summary_path = job_dir / "slot_yolo" / "slot_summary.json"
-        if not slot_summary_path.exists():
-            slot_summary_path = job_dir / "slot_yolo" / "corrected_slot_summary.json"
-            if not slot_summary_path.exists():
-                raise NotFoundError(message="仓位摘要不存在")
-
-        with open(slot_summary_path, "r", encoding="utf-8") as f:
-            slot_summary = json.load(f)
+        # 统一使用 read_slot_summary 读取（优先 corrected_slot_summary.json，与前端审核数据源一致）
+        slot_summary = read_slot_summary(ctx, job_id)
+        if not slot_summary.get("roi_results"):
+            raise NotFoundError(message="仓位摘要不存在")
 
         slot_crop_path = None
         for roi_entry in slot_summary.get("roi_results", []):
@@ -97,11 +103,17 @@ def detect_single_slot(
         try:
             api_service = _get_component_api_service(ctx.config, api_provider)
         except Exception as exc:
+            logger.error(
+                f"detect_single_slot API service 初始化失败 provider={api_provider}: "
+                f"{type(exc).__name__}: {exc}",
+                exc_info=True,
+            )
             return {
                 "data": {
                     "status": "ok",
                     "roi_index": roi_index,
                     "slot_index": slot_index,
+                    "slot_id": f"roi_{roi_index}_slot_{slot_index:03d}",
                     "components": [],
                     "error": f"API service initialization failed: {exc}",
                 }
@@ -111,7 +123,18 @@ def detect_single_slot(
 
         component_mapping = load_component_mapping(ctx)
 
-        slot_id = f"roi_{roi_index}_slot_{slot_index:03d}"
+        # slot_id 使用 slot_summary 的真实 roi_id(全格式,如 page_001_roi_001_slot_002),
+        # 保证与 component_review 的 bbox_map join 对齐;找不到 roi 时回退短格式.
+        roi_id_full = ""
+        for roi_entry in slot_summary.get("roi_results", []):
+            if roi_entry.get("roi_index") == roi_index:
+                roi_id_full = str(roi_entry.get("roi_id") or "").strip()
+                break
+        slot_id = (
+            f"{roi_id_full}_slot_{slot_index:03d}"
+            if roi_id_full
+            else f"roi_{roi_index}_slot_{slot_index:03d}"
+        )
         logger.info(f"detect_single_slot 开始检测 {slot_id}, provider={api_provider}")
 
         if api_provider == "doubao":
@@ -138,6 +161,7 @@ def detect_single_slot(
                             "status": "ok",
                             "roi_index": roi_index,
                             "slot_index": slot_index,
+                            "slot_id": slot_id,
                             "components": [],
                             "error": result["error"],
                         }
@@ -181,6 +205,7 @@ def detect_single_slot(
                 "status": "ok",
                 "roi_index": roi_index,
                 "slot_index": slot_index,
+                "slot_id": slot_id,
                 "components": processed_components,
                 "slot_annotation": slot_annotation,
             }
@@ -191,6 +216,54 @@ def detect_single_slot(
     except Exception as exc:
         logger.error(f"Service detect_single_slot failed: {exc}", exc_info=True)
         raise DatabaseError(message=str(exc))
+
+
+def detect_one_slot(
+    ctx: AppContext,
+    job_id: str,
+    roi_index: int,
+    slot_index: int,
+) -> dict[str, Any]:
+    """MQ consumer 友好的纯同步入口.
+
+    与 detect_single_slot 的差异:
+    - 严格同步(不依赖线程池/MQ);
+    - 抛出未捕获的异常(由 consumer 捕获并写 component_detection_tasks.error_message),
+      而不是封装为 DatabaseError(便于区分业务/系统错误).
+
+    返回结构:
+      {
+        "slot_id": "roi_{roi_index}_slot_{slot_index}",
+        "roi_index": int,
+        "slot_index": int,
+        "components": [...],     # 已 mapping 的元件列表
+        "elapsed_sec": float,
+      }
+    """
+    import time as _time
+
+    started = _time.monotonic()
+    result = detect_single_slot(ctx, job_id, roi_index, slot_index)
+    elapsed = _time.monotonic() - started
+    # detect_single_slot 顶层 data.data 形如 {status, slot_id, components, ...} 或直接是 dict,
+    # slot_id 优先取内部真实全格式(如 page_001_roi_001_slot_002),保证写库命名空间与 slot_summary 一致.
+    inner = (result.get("data") or {}) if isinstance(result.get("data"), dict) else {}
+    slot_id = result.get("slot_id") or inner.get("slot_id") or f"roi_{roi_index}_slot_{slot_index}"
+    # 同时兼容两种情况,优先取 data 字段的 components,再回退到 processed_components,
+    # 最后从顶层 components 取.
+    components = (
+        inner.get("components")
+        or result.get("processed_components")
+        or result.get("components")
+        or []
+    )
+    return {
+        "slot_id": slot_id,
+        "roi_index": int(roi_index),
+        "slot_index": int(slot_index),
+        "components": components,
+        "elapsed_sec": round(elapsed, 3),
+    }
 
 
 async def detect_multiple_slots(
@@ -204,16 +277,14 @@ async def detect_multiple_slots(
         return {"data": {"results": []}}
 
     try:
+        # 批次开始时间，用于统计整批检测耗时
+        batch_start_ts = time.time()
         job_dir = resolve_job_dir_by_id(ctx, job_id)
 
-        slot_summary_path = job_dir / "slot_yolo" / "slot_summary.json"
-        if not slot_summary_path.exists():
-            slot_summary_path = job_dir / "slot_yolo" / "corrected_slot_summary.json"
-            if not slot_summary_path.exists():
-                raise NotFoundError(message="仓位摘要不存在")
-
-        with open(slot_summary_path, "r", encoding="utf-8") as f:
-            slot_summary = json.load(f)
+        # 统一使用 read_slot_summary 读取（优先 corrected_slot_summary.json，与前端审核数据源一致）
+        slot_summary = read_slot_summary(ctx, job_id)
+        if not slot_summary.get("roi_results"):
+            raise NotFoundError(message="仓位摘要不存在")
 
         slot_crop_map = {}
         for roi_entry in slot_summary.get("roi_results", []):
@@ -232,6 +303,8 @@ async def detect_multiple_slots(
         component_mapping = load_component_mapping(ctx)
 
         def detect_one_sync(slot_info):
+            # 单仓位检测开始时间，用于统计每个仓位的 API 耗时
+            slot_start_ts = time.time()
             roi_idx = slot_info["roi_index"]
             slot_idx = slot_info["slot_index"]
             slot_key = f"{roi_idx}_{slot_idx}"
@@ -255,64 +328,69 @@ async def detect_multiple_slots(
                 }
 
             slot_id = f"roi_{roi_idx}_slot_{slot_idx:03d}"
-            logger.info(f"detect_multiple_slots 检测 {slot_id}, provider={api_provider}")
+            logger.info(f"detect_multiple_slots 开始检测 {slot_id}, provider={api_provider}")
 
             try:
                 if api_provider == "doubao":
-                    # 重试循环：仓号不符合 '#数字+字母' 格式时重新检测（最大 3 次）
-                    MAX_SLOT_RETRY = 3
-                    for retry_attempt in range(MAX_SLOT_RETRY + 1):
-                        if retry_attempt > 0:
-                            logger.info(f"detect_multiple_slots 仓号无效，重试 {slot_id} (第 {retry_attempt}/{MAX_SLOT_RETRY} 次)")
-                        extra_hint = "请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。" if retry_attempt > 0 else ""
-                        result = api_service.extract_components_from_image(
-                            crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
-                            extra_hint=extra_hint,
+                    result = api_service.extract_components_from_image(
+                        crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                    )
+                    if "error" in result:
+                        logger.error(
+                            f"detect_multiple_slots 检测 {slot_id} API 失败"
+                            f"（耗时 {time.time() - slot_start_ts:.1f}s）: {result['error']}"
                         )
-                        if "error" in result:
-                            if retry_attempt < MAX_SLOT_RETRY:
-                                continue
-                            return {
-                                "roi_index": roi_idx,
-                                "slot_index": slot_idx,
-                                "error": result["error"],
-                                "components": [],
-                            }
+                        return {
+                            "roi_index": roi_idx,
+                            "slot_index": slot_idx,
+                            "error": result["error"],
+                            "components": [],
+                        }
 
-                        slot_result = {"slot_id": slot_id, **result}
-                        filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
-                        slot_result = filled.get(slot_id, slot_result)
-                        components = slot_result.get("components", [])
+                    slot_result = {"slot_id": slot_id, **result}
+                    filled = api_service.fill_mapping_details({slot_id: slot_result}, component_mapping)
+                    slot_result = filled.get(slot_id, slot_result)
+                    components = slot_result.get("components", [])
 
-                        # 仓号校正：修正数字与字母混淆
-                        for comp in components:
-                            if comp.get("top_left_corner"):
-                                comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
-                            if comp.get("id_text"):
-                                comp["id_text"] = _correct_slot_code(comp["id_text"])
+                    # 仓号校正：修正数字与字母混淆
+                    for comp in components:
+                        if comp.get("top_left_corner"):
+                            comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                        if comp.get("id_text"):
+                            comp["id_text"] = _correct_slot_code(comp["id_text"])
 
-                        # top_left_corner 回退为 id_text + 校验是否仍无效
-                        any_invalid = False
-                        for comp in components:
-                            tlc = comp.get("top_left_corner", "").strip()
-                            if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
-                                comp["top_left_corner"] = comp.get("id_text", "")
-                            tlc = comp.get("top_left_corner", "").strip()
-                            if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
-                                any_invalid = True
-
-                        if not any_invalid:
-                            break
-
-                    if any_invalid:
-                        logger.warning(f"detect_multiple_slots {slot_id} 重试 {MAX_SLOT_RETRY} 次后仓号仍无效，使用最终结果")
+                    # top_left_corner 回退为 id_text + 校验是否仍无效
+                    any_invalid = False
+                    for comp in components:
+                        tlc = comp.get("top_left_corner", "").strip()
+                        if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                            comp["top_left_corner"] = comp.get("id_text", "")
+                        tlc = comp.get("top_left_corner", "").strip()
+                        if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                            any_invalid = True
 
                     slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                     if not slot_annotation:
                         slot_annotation = '白底黑字'
+
+                    # 仓号无效：不占用当前线程原地重试，标记后由批量检测统一调用单仓位检测重试
+                    if any_invalid:
+                        logger.info(f"detect_multiple_slots {slot_id} 仓号无效，标记待重试（不占用当前线程）")
+                        return {
+                            "roi_index": roi_idx,
+                            "slot_index": slot_idx,
+                            "slot_id": slot_id,
+                            "components": components,
+                            "slot_annotation": slot_annotation,
+                            "retry_required": True,
+                        }
                 else:
                     result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
                     if "error" in result:
+                        logger.error(
+                            f"detect_multiple_slots 检测 {slot_id} API 失败"
+                            f"（耗时 {time.time() - slot_start_ts:.1f}s）: {result['error']}"
+                        )
                         return {
                             "roi_index": roi_idx,
                             "slot_index": slot_idx,
@@ -335,12 +413,25 @@ async def detect_multiple_slots(
                         if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
                             comp["top_left_corner"] = comp.get("id_text", "")
 
-                # 白底颜色标记：slot 级注解（默认'白底黑字'）总是追加到每个元件的 review_reason 末尾（避免重复）
+                # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
                 if slot_annotation:
                     for comp in components:
+                        # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
                         reason = comp.get("review_reason", "") or ""
-                        if not reason.endswith(('白底红字', '白底橘字', '白底黑字')):
-                            comp["review_reason"] = (reason + '；' + slot_annotation) if reason else slot_annotation
+                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+                            if reason.endswith(legacy_tag):
+                                reason = reason[: -len(legacy_tag)].rstrip('；').rstrip()
+                            elif legacy_tag in reason:
+                                reason = reason.replace('；' + legacy_tag, '').replace(legacy_tag, '').strip()
+                        comp["review_reason"] = reason
+                        # 注入 style 字段，未匹配到映射表的元件允许为空字符串（前端按 slot 级兜底）
+                        comp["style"] = slot_annotation
+
+                # 单仓位检测成功：输出识别结果摘要（元件数 + 耗时）
+                logger.info(
+                    f"detect_multiple_slots 检测完成 {slot_id}: 成功识别 {len(components)} 个元件，"
+                    f"耗时 {time.time() - slot_start_ts:.1f}s"
+                )
 
                 return {
                     "roi_index": roi_idx,
@@ -350,7 +441,10 @@ async def detect_multiple_slots(
                     "slot_annotation": slot_annotation,
                 }
             except Exception as e:
-                logger.error(f"detect_multiple_slots 检测 {slot_id} 异常: {e}")
+                logger.error(
+                    f"detect_multiple_slots 检测 {slot_id} 异常"
+                    f"（耗时 {time.time() - slot_start_ts:.1f}s）: {e}"
+                )
                 return {
                     "roi_index": roi_idx,
                     "slot_index": slot_idx,
@@ -358,16 +452,86 @@ async def detect_multiple_slots(
                     "components": [],
                 }
 
+        def retry_one_sync(slot_info):
+            """对仓号无效的仓位调用单仓位检测进行重试（单仓位检测自带仓号重试循环）."""
+            roi_idx = slot_info["roi_index"]
+            slot_idx = slot_info["slot_index"]
+            slot_id = f"roi_{roi_idx}_slot_{slot_idx:03d}"
+            logger.info(f"detect_multiple_slots 单仓位重试 {slot_id}")
+            try:
+                single = detect_single_slot(ctx, job_id, roi_idx, slot_idx)
+                data = single.get("data", {})
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "slot_id": slot_id,
+                    "components": data.get("components", []),
+                    "slot_annotation": data.get("slot_annotation", ""),
+                    "error": data.get("error", ""),
+                }
+            except Exception as e:
+                logger.error(f"detect_multiple_slots 单仓位重试 {slot_id} 异常: {e}")
+                return {
+                    "roi_index": roi_idx,
+                    "slot_index": slot_idx,
+                    "slot_id": slot_id,
+                    "components": [],
+                    "error": str(e),
+                }
+
         total_slots = len(slots_to_detect)
-        logger.info(f"detect_multiple_slots 开始并行检测: 共 {total_slots} 个仓位")
+        # 本批待检测仓位明细（用于日志追踪批次边界与仓位范围）
+        batch_slot_ids = [f"roi_{s['roi_index']}_slot_{s['slot_index']:03d}" for s in slots_to_detect]
+        logger.info(
+            f"detect_multiple_slots 开始批量检测: 共 {total_slots} 个仓位"
+            f"[{', '.join(batch_slot_ids)}]，批内最大并发 {min(batch_size, total_slots)}，provider={api_provider}"
+        )
 
         loop = asyncio.get_event_loop()
         with ThreadPoolExecutor(max_workers=min(batch_size, total_slots)) as executor:
             futures = [loop.run_in_executor(executor, detect_one_sync, s) for s in slots_to_detect]
             all_results = await asyncio.gather(*futures)
 
+        # 仓号无效的仓位：不阻塞批次主流程，之后单独调用单仓位检测重试（最多 batch_size 并发）
+        retry_slots = [r for r in all_results if r.get("retry_required")]
+        if retry_slots:
+            retry_slot_ids = [r.get("slot_id", "") for r in retry_slots]
+            logger.info(
+                f"detect_multiple_slots 有 {len(retry_slots)} 个仓位仓号无效"
+                f"（{', '.join(retry_slot_ids)}），调用单仓位检测重试"
+            )
+            with ThreadPoolExecutor(max_workers=min(batch_size, len(retry_slots))) as executor:
+                retry_futures = [loop.run_in_executor(executor, retry_one_sync, r) for r in retry_slots]
+                retry_results = await asyncio.gather(*retry_futures)
+
+            retry_map = {f"{r['roi_index']}_{r['slot_index']}": r for r in retry_results}
+            for idx, r in enumerate(all_results):
+                if r.get("retry_required"):
+                    key = f"{r['roi_index']}_{r['slot_index']}"
+                    replaced = retry_map.get(key)
+                    if replaced:
+                        all_results[idx] = replaced
+                    else:
+                        # 兜底：重试结果缺失时转为失败，避免将 retry_required 标记返回给前端
+                        all_results[idx] = {
+                            "roi_index": r["roi_index"],
+                            "slot_index": r["slot_index"],
+                            "slot_id": r.get("slot_id", ""),
+                            "components": [],
+                            "error": "单仓位重试失败：重试结果缺失",
+                        }
+
         success_count = sum(1 for r in all_results if not r.get("error"))
-        logger.info(f"detect_multiple_slots 并行检测完成: 共 {total_slots} 个仓位，成功 {success_count}/{total_slots}")
+        # 批次完成摘要：成功率 + 整批耗时 + 失败仓位明细
+        failed_slot_ids = [
+            r.get("slot_id") or f"roi_{r['roi_index']}_slot_{r['slot_index']:03d}"
+            for r in all_results if r.get("error")
+        ]
+        batch_elapsed = time.time() - batch_start_ts
+        logger.info(
+            f"detect_multiple_slots 批次完成: 成功 {success_count}/{total_slots}，"
+            f"耗时 {batch_elapsed:.1f}s，失败仓位: {', '.join(failed_slot_ids) if failed_slot_ids else '无'}"
+        )
 
         return {"data": {"results": all_results}}
 
@@ -376,3 +540,334 @@ async def detect_multiple_slots(
     except Exception as exc:
         logger.error(f"Service detect_multiple_slots failed: {exc}", exc_info=True)
         raise DatabaseError(message=str(exc))
+
+
+def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summary: dict) -> dict[str, Any]:
+    """Run component detection pipeline using Doubao Seed 1.6 Vision (default) or MiniMax M3."""
+    roi_results = []
+    runtime_notes = []
+    component_backend_error = None
+
+    component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / ctx.config["pipeline"]["component_summary_filename"]
+    
+    api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
+    logger.info(f"[{api_provider.upper()}] Starting component detection pipeline for job: {job_row['job_id']}")
+
+    component_mapping = {}
+    try:
+        from app.services.component_mapping_service import load_component_mapping
+        component_mapping = load_component_mapping(ctx)
+        logger.info(f"Mapping Loaded {len(component_mapping)} component mapping entries")
+        runtime_notes.append(f"Loaded {len(component_mapping)} component mapping entries")
+        if component_mapping:
+            first_entry = list(component_mapping.keys())[0]
+            logger.info(f"Mapping First mapping entry: {first_entry}")
+    except Exception as exc:
+        logger.error(f"Mapping Failed to load component mapping: {exc}")
+        runtime_notes.append(f"Failed to load component mapping: {exc}")
+
+    try:
+        logger.info(f"[{api_provider.upper()}] Creating API service...")
+        api_service = _get_component_api_service(ctx.config, api_provider)
+        logger.info(f"[{api_provider.upper()}] API service created successfully")
+        runtime_notes.append(f"Using {api_provider} for component extraction")
+    except Exception as exc:
+        component_backend_error = f"{api_provider} service initialization failed: {exc}"
+        logger.error(f"[{api_provider.upper()}] Error: {component_backend_error}")
+        runtime_notes.append(component_backend_error)
+        return {
+            "schema_version": PIPELINE_SCHEMA_VERSION,
+            "artifact_type": "component_summary",
+            "stage": "component_yolo",
+            "job": contract_job_meta(job_row),
+            "source_manifest_path": str(manifest_path),
+            "summary": {
+                "roi_count": 0,
+                "slot_count_total": 0,
+                "detection_count_total": 0,
+            },
+            "roi_results": [],
+            "component_backend_error": component_backend_error,
+            "notes": runtime_notes,
+        }
+
+    total_slots = sum(len(r.get("records", [])) for r in slot_summary.get("roi_results", []))
+    processed_slots = 0
+    
+    slot_tasks = []
+    for roi_entry in slot_summary.get("roi_results", []):
+        roi_id = str(roi_entry["roi_id"])
+        roi_png_path = str(roi_entry["roi_png_path"])
+        roi_index = roi_entry.get("roi_index", 0)
+
+        for slot_record in roi_entry.get("records", []):
+            slot_id = f"{roi_id}_slot_{slot_record['slot_index']:03d}"
+            slot_crop_path = slot_record.get("slot_crop_path", "")
+            
+            if slot_crop_path:
+                crop_abs_path = ctx.resolve_job_root(job_row) / slot_crop_path
+                if crop_abs_path.exists():
+                    slot_tasks.append({
+                        "roi_id": roi_id,
+                        "roi_png_path": roi_png_path,
+                        "roi_index": roi_index,
+                        "slot_id": slot_id,
+                        "slot_record": slot_record,
+                        "crop_abs_path": crop_abs_path,
+                    })
+    
+    provider_name = "Doubao"
+    
+    results = {}
+    
+    if api_provider == "doubao":
+        total = len(slot_tasks)
+        # 单次 API 调用最多识别的图片数，默认4（图片不够时按实际数量）
+        max_images_per_request = int(ctx.config.get("pipeline", {}).get("component_batch_size", 4))
+        # 并行调用 API 的线程数
+        parallel_workers = 4
+
+        # 将仓位按每 max_images_per_request 个一组切分，每组对应一次多图 API 调用
+        groups = [
+            slot_tasks[i:i + max_images_per_request]
+            for i in range(0, total, max_images_per_request)
+        ]
+
+        logger.info(
+            f"Doubao 开始批量检测: 共 {total} 个仓位，"
+            f"单次调用最多 {max_images_per_request} 张图，共 {len(groups)} 组，并行线程数 {parallel_workers}"
+        )
+
+        def process_group(group_tasks: list) -> dict:
+            """处理一组仓位：单次 API 调用识别该组所有图片."""
+            image_paths = [task["crop_abs_path"] for task in group_tasks]
+            slot_ids = [task["slot_id"] for task in group_tasks]
+            try:
+                return api_service.extract_components_multi_slot(
+                    image_paths,
+                    slot_ids,
+                    component_mapping=component_mapping,
+                    max_images_per_request=max_images_per_request,
+                )
+            except Exception as exc:
+                logger.error(f"Doubao 多图组检测异常: {exc}")
+                return {sid: {"slot_id": sid, "error": str(exc), "components": []} for sid in slot_ids}
+
+        # 使用线程池并行处理各组（并行数=parallel_workers）
+        with ThreadPoolExecutor(max_workers=parallel_workers) as executor:
+            future_to_group = {
+                executor.submit(process_group, group): group for group in groups
+            }
+            for future in as_completed(future_to_group):
+                try:
+                    group_results = future.result()
+                    # 填充映射详情（line1-line4）
+                    filled = api_service.fill_mapping_details(group_results, component_mapping)
+                    results.update(filled)
+                except Exception as exc:
+                    logger.error(f"Doubao 并行组处理异常: {exc}")
+                    for task in future_to_group[future]:
+                        slot_id = task["slot_id"]
+                        results.setdefault(
+                            slot_id, {"slot_id": slot_id, "error": str(exc), "components": []}
+                        )
+
+        logger.info(f"Doubao 批量检测完成: 共 {total} 个仓位")
+    else:
+        image_paths = [task["crop_abs_path"] for task in slot_tasks]
+        slot_ids = [task["slot_id"] for task in slot_tasks]
+        logger.info(f"[{provider_name}] Starting parallel processing of {len(slot_tasks)} slots with {4} workers...")
+        results_list = api_service.extract_components_batch(image_paths, component_mapping=component_mapping, max_workers=4)
+        results = {slot_ids[i]: {"slot_id": slot_ids[i], **results_list[i]} for i in range(len(slot_ids))}
+    
+    roi_results_dict = {}
+    
+    for task in slot_tasks:
+        roi_id = task["roi_id"]
+        roi_png_path = task["roi_png_path"]
+        roi_index = task["roi_index"]
+        slot_id = task["slot_id"]
+        slot_record = task["slot_record"]
+        
+        component_detections = []
+        
+        try:
+            logger.info(f"[{provider_name}] Processing slot {processed_slots + 1}/{total_slots}: {slot_id}")
+            
+            if slot_id not in results:
+                logger.warning(f"[{provider_name}] No result for {slot_id}")
+                processed_slots += 1
+                continue
+                
+            result = results[slot_id]
+
+            # 读取 slot 级注解（如'白底红字'等人工标注信息）。无值时强制默认'白底黑字'，确保下游每条 review_reason 都有颜色标记
+            slot_annotation = str(result.get("slot_annotation", "") or "").strip()
+            if not slot_annotation:
+                slot_annotation = '白底黑字'
+
+            if "error" in result:
+                logger.error(f"[{provider_name}] Error for {slot_id}: {result['error']}")
+                runtime_notes.append(f"{provider_name} failed for {slot_id}: {result['error']}")
+            else:
+                # 重试循环：仓号不符合 '#数字+字母' 格式时重新检测（仅 doubao，最大 3 次）
+                MAX_SLOT_RETRY = 3 if provider_name == "doubao" else 0
+                for retry_attempt in range(MAX_SLOT_RETRY + 1):
+                    if retry_attempt > 0:
+                        if provider_name == "doubao":
+                            logger.info(f"[{provider_name}] 仓号无效，重试 {slot_id} (第 {retry_attempt}/{MAX_SLOT_RETRY} 次)")
+                            single_result = api_service.extract_components_from_image(
+                                crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                                extra_hint="请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。",
+                            )
+                            single_wrapped = {slot_id: {"slot_id": slot_id, **single_result}}
+                            filled_single = api_service.fill_mapping_details(single_wrapped, component_mapping)
+                            result = filled_single.get(slot_id, single_result)
+                        else:
+                            break
+
+                    components = result.get("components", [])
+                    if retry_attempt == 0:
+                        logger.info(f"[{provider_name}] Success for {slot_id}: detected {len(components)} components")
+
+                    slot_detections = []
+                    slot_code_invalid = False
+
+                    for idx, comp in enumerate(components):
+                        id_text = comp.get("id_text", "").strip()
+                        line_name = comp.get("line_name", "").strip()
+                        specification = comp.get("specification", "").strip()
+                        line1 = comp.get("line1", "").strip()
+                        line2 = comp.get("line2", "").strip()
+                        line3 = comp.get("line3", "").strip()
+                        line4 = comp.get("line4", "").strip()
+                        top_left_corner = comp.get("top_left_corner", "").strip()
+                        # 线路名字段暂时不使用，强制清空
+                        top_right_corner = ""
+                        review_reason = comp.get("review_reason", "").strip()
+
+                        # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
+                        id_text = _correct_slot_code(id_text)
+                        top_left_corner = _correct_slot_code(top_left_corner)
+
+                        # 规格型号精简：用精简结果覆盖原 specification（用于后续匹配、line1 填充与输出）
+                        simplified_spec = _simplify_specification(specification)
+                        if simplified_spec:
+                            specification = simplified_spec
+
+                        # 线路名字段暂时不使用，已在上方强制清空
+
+                        # 回退逻辑（与单仓位 _process_detected_components 保持一致）：
+                        # fill_mapping_details 已完成映射匹配与 line1-4 填充，此处仅做字段清理与回退
+                        if specification and not line1:
+                            line1 = specification
+
+                        # top_left_corner 校验回退：为空或不符合 '#数字+字母' 格式时回退为 id_text
+                        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+                            top_left_corner = id_text
+
+                        # 仓号回退后仍无效 → 标记该槽位需重试
+                        if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+                            slot_code_invalid = True
+
+                        # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
+                        # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
+                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+                            if review_reason.endswith(legacy_tag):
+                                review_reason = review_reason[: -len(legacy_tag)].rstrip('；').rstrip()
+                            elif legacy_tag in review_reason:
+                                review_reason = review_reason.replace('；' + legacy_tag, '').replace(legacy_tag, '').strip()
+
+                        if not specification and not id_text and not line1:
+                            logger.info(f"Filter Skipping completely empty component")
+                            continue
+
+                        slot_detections.append({
+                            "detection_id": build_detection_id(slot_id, idx),
+                            "bbox_2d": [0.0, 0.0, 0.0, 0.0],
+                            "bbox_px": [0, 0, 0, 0],
+                            "score": comp.get("confidence", 0.8),
+                            "id_text": id_text,
+                            "line_name": line_name,
+                            "description": comp.get("description", ""),
+                            "specification": specification,
+                            "line1": line1,
+                            "line2": line2,
+                            "line3": line3,
+                            "line4": line4,
+                            "top_left_corner": top_left_corner,
+                            "top_right_corner": top_right_corner,
+                            "review_reason": review_reason,
+                            "style": slot_annotation or "白底黑字",
+                        })
+
+                    if not slot_code_invalid:
+                        break
+
+                if slot_code_invalid and provider_name == "doubao":
+                    logger.warning(f"[{provider_name}] {slot_id} 重试 {MAX_SLOT_RETRY} 次后仓号仍无效，使用最终结果")
+
+                component_detections = slot_detections
+        except Exception as exc:
+            logger.error(f"[{provider_name}] Exception for {slot_id}: {exc}")
+            runtime_notes.append(f"Component extraction failed for {slot_id}: {exc}")
+        
+        processed_slots += 1
+
+        if roi_id not in roi_results_dict:
+            roi_results_dict[roi_id] = {
+                "roi_id": roi_id,
+                "page_index": task.get("page_index", 0),
+                "page_number": task.get("page_number", 1),
+                "roi_index": roi_index,
+                "roi_png_path": roi_png_path,
+                "slot_results": [],
+            }
+        
+        roi_results_dict[roi_id]["slot_results"].append({
+            "slot_id": slot_id,
+            "slot_index": slot_record["slot_index"],
+            "component_count": len(component_detections),
+            "detections": component_detections,
+            "slot_annotation": slot_annotation,
+        })
+
+    roi_results = list(roi_results_dict.values())
+    
+    for roi_result in roi_results:
+        partial_result = {
+            "schema_version": PIPELINE_SCHEMA_VERSION,
+            "artifact_type": "component_summary",
+            "stage": "component_yolo",
+            "job": contract_job_meta(job_row),
+            "source_manifest_path": str(manifest_path),
+            "summary": {
+                "roi_count": len(roi_results),
+                "slot_count_total": sum(len(r["slot_results"]) for r in roi_results),
+                "detection_count_total": sum(len(s["detections"]) for r in roi_results for s in r["slot_results"]),
+            },
+            "roi_results": roi_results,
+            "component_backend_error": component_backend_error,
+            "notes": runtime_notes,
+            "is_complete": False,
+        }
+        write_json(component_summary_path, partial_result)
+        logger.info(f"[{provider_name}] Saved partial results for ROI {roi_result['roi_index']}")
+
+    total_detections = sum(len(s["detections"]) for r in roi_results for s in r["slot_results"])
+
+    return {
+        "schema_version": PIPELINE_SCHEMA_VERSION,
+        "artifact_type": "component_summary",
+        "stage": "component_yolo",
+        "job": contract_job_meta(job_row),
+        "source_manifest_path": str(manifest_path),
+        "summary": {
+            "roi_count": len(roi_results),
+            "slot_count_total": sum(len(r["slot_results"]) for r in roi_results),
+            "detection_count_total": total_detections,
+        },
+        "roi_results": roi_results,
+        "component_backend_error": component_backend_error,
+        "notes": runtime_notes,
+    }

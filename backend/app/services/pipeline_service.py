@@ -2,8 +2,8 @@
 
 本模块保留核心编排职责：process_job_pipeline 状态机编排、run_real_pipeline/run_mock_pipeline 编排、
 OCR 流程（run_real_ocr_pipeline）与手工标注仓位摘要构建（_build_slot_summary_from_db）。
-YOLO 模型加载与推理已迁至 yolo_runners，Excel 生成已迁至 excel_export，
-公共文本处理与任务产物读取辅助已迁至 component_match；本模块对已迁移的公共函数做 re-export，
+YOLO 模型加载与推理已迁至 yolo_runners，元件识别编排（run_real_component_pipeline）已迁至 slot_detection，
+Excel 生成已迁至 excel_export，公共文本处理与任务产物读取辅助已迁至 component_match；本模块对已迁移的公共函数做 re-export，
 保持 `from app.services.pipeline_service import xxx` 式引用的兼容。
 """
 from __future__ import annotations
@@ -29,9 +29,9 @@ from .component_match import (
     _get_component_api_service,
 )
 from .excel_export import generate_excel, generate_demo_excel
+from .slot_detection import run_real_component_pipeline
 from .yolo_runners import (
     run_real_slot_pipeline,
-    run_real_component_pipeline,
     sort_detections_reading_order,
     _resolve_inference_device,
 )
@@ -82,6 +82,74 @@ def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
             update_job(session, job_id, status="failed")
 
 
+def _sync_slot_summary_to_db(ctx: AppContext, job_id: str, slot_summary: dict, version: str = "raw") -> int:
+    """把 slot_summary 的 roi_results[].records[] 平铺入 cabinet_extra.slot_detections.
+
+    Returns:
+        受影响行数(INSERT + UPDATE 累计).
+    注:
+        - DB 写入失败不影响主流程,仅记录告警.
+        - bbox 非法或 confidence 非法会被 repository 内部兜底(归一/丢弃).
+    """
+    from app.repositories import bulk_upsert_slot_detections
+
+    flat_slots: list[dict] = []
+    for roi_entry in slot_summary.get("roi_results") or []:
+        roi_id = str(roi_entry.get("roi_id") or "").strip()
+        if not roi_id:
+            continue
+        page_index = roi_entry.get("page_index")
+        page_number = roi_entry.get("page_number")
+        for record in roi_entry.get("records") or []:
+            bbox = record.get("bbox") or {}
+            try:
+                bbox_x0 = int(bbox.get("x0") or 0)
+                bbox_y0 = int(bbox.get("y0") or 0)
+                bbox_x1 = int(bbox.get("x1") or 0)
+                bbox_y1 = int(bbox.get("y1") or 0)
+            except (TypeError, ValueError):
+                continue
+            if bbox_x1 <= bbox_x0 or bbox_y1 <= bbox_y0:
+                continue
+            try:
+                slot_index = int(record.get("slot_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            flat_slots.append({
+                "job_id": job_id,
+                "roi_id": roi_id,
+                "slot_index": slot_index,
+                "version": version,
+                "bbox_x0": bbox_x0,
+                "bbox_y0": bbox_y0,
+                "bbox_x1": bbox_x1,
+                "bbox_y1": bbox_y1,
+                "confidence": record.get("confidence"),
+                "source_label": record.get("source_label") or record.get("source") or "",
+                "slot_crop_path": record.get("slot_crop_path") or "",
+                "decision": None,
+                "page_index": page_index,
+                "page_number": page_number,
+            })
+
+    if not flat_slots:
+        return 0
+    try:
+        with ctx.session() as session:
+            affected = bulk_upsert_slot_detections(session, flat_slots)
+        logger.info(
+            "pipeline_service 同步入库 slot_detections: job_id=%s version=%s rows=%d",
+            job_id, version, affected,
+        )
+        return affected
+    except Exception as db_exc:
+        logger.error(
+            "pipeline_service 同步入库失败(不影响 JSON 落盘): job_id=%s err=%s",
+            job_id, db_exc,
+        )
+        return 0
+
+
 def run_mock_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> None:
     """Run mock pipeline for testing."""
     mock_delay = max(0, int(ctx.config["pipeline"]["mock_delay_ms"])) / 1000.0
@@ -96,19 +164,19 @@ def run_mock_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
     write_json(slot_summary_path, pipeline_payload["slot_summary"])
 
     with ctx.session() as session:
-        update_job(session, job_row["job_id"], status="processing_component_yolo", slot_summary_path=str(slot_summary_path))
+        update_job(session, job_row["job_id"], status="processing_component_yolo")
     time.sleep(mock_delay)
     component_summary_path = ctx.artifact_dir(job_row, "component_yolo") / pipeline_cfg["component_summary_filename"]
     write_json(component_summary_path, pipeline_payload["component_summary"])
 
     with ctx.session() as session:
-        update_job(session, job_row["job_id"], status="processing_ocr", component_summary_path=str(component_summary_path))
+        update_job(session, job_row["job_id"], status="processing_ocr")
     time.sleep(mock_delay)
     ocr_summary_path = ctx.artifact_dir(job_row, "ocr") / pipeline_cfg["ocr_summary_filename"]
     write_json(ocr_summary_path, pipeline_payload["ocr_summary"])
 
     with ctx.session() as session:
-        update_job(session, job_row["job_id"], status="processing_excel", ocr_summary_path=str(ocr_summary_path))
+        update_job(session, job_row["job_id"], status="processing_excel")
     time.sleep(mock_delay)
     excel_dir = ctx.artifact_dir(job_row, "excel")
     excel_path = excel_dir / pipeline_cfg["excel_filename"]
@@ -138,9 +206,10 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
             update_job(session, job_row["job_id"], status="processing_slot_yolo", error_message=None)
         slot_summary = run_real_slot_pipeline(ctx, job_row, manifest_path)
         write_json(slot_summary_path, slot_summary)
-        
+        _sync_slot_summary_to_db(ctx, job_row["job_id"], slot_summary, version="raw")
+
         slot_backend_error = slot_summary.get("slot_backend_error") or (slot_summary.get("notes") and any("model" in note.lower() or "backend" in note.lower() for note in slot_summary["notes"]))
-        
+
         if slot_backend_error:
             logger.warning("Slot detection skipped: YOLO model not available. Using demo data for Excel export.")
             generate_demo_excel(ctx, job_row, manifest_path)
@@ -150,17 +219,15 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
                     job_row["job_id"],
                     status="pending_slot_detection",
                     manifest_path=str(manifest_path),
-                    slot_summary_path=str(slot_summary_path),
                 )
             return
-        
+
         with ctx.session() as session:
             update_job(
                 session,
                 job_row["job_id"],
                 status="waiting_slot_review",
                 manifest_path=str(manifest_path),
-                slot_summary_path=str(slot_summary_path),
                 error_message=None,
             )
         return
@@ -172,6 +239,7 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
         if not slot_summary_path.exists():
             slot_summary = run_real_slot_pipeline(ctx, job_row, manifest_path)
             write_json(slot_summary_path, slot_summary)
+            _sync_slot_summary_to_db(ctx, job_row["job_id"], slot_summary, version="raw")
         
         with open(slot_summary_path, "r", encoding="utf-8") as f:
             slot_summary = json.load(f)
@@ -182,14 +250,13 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
                 job_row["job_id"],
                 status="processing_component_yolo",
                 manifest_path=str(manifest_path),
-                slot_summary_path=str(slot_summary_path),
                 error_message=None,
             )
     else:
         if not slot_summary_path.exists():
             slot_summary = _build_slot_summary_from_db(ctx, job_row, manifest_path)
             write_json(slot_summary_path, slot_summary)
-        
+
         with open(slot_summary_path, "r", encoding="utf-8") as f:
             slot_summary = json.load(f)
 
@@ -202,7 +269,6 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
             session,
             job_row["job_id"],
             status="processing_excel",
-            component_summary_path=str(component_summary_path),
             error_message=None,
         )
 
@@ -224,8 +290,6 @@ def run_real_pipeline(ctx: AppContext, job_row: Any, manifest_path: Path) -> Non
             session,
             job_row["job_id"],
             status="completed",
-            component_summary_path=str(component_summary_path),
-            ocr_summary_path=str(ocr_summary_path),
             excel_path=str(excel_path),
             error_message=None,
         )

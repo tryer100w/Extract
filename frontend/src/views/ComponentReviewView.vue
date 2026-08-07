@@ -52,7 +52,10 @@
                 <img
                   :src="slot.slot_image_url"
                   class="slot-image"
-                  :style="slotImageStyles[`${roiIndex}-${slotIndex}`]"
+                  :style="{
+                    ...slotImageStyles[`${roiIndex}-${slotIndex}`],
+                    '--rotation-deg': rotation * 90 + 'deg',
+                  }"
                   @load="onSlotImageLoad($event, roiIndex, slotIndex)" />
               </div>
             </div>
@@ -64,6 +67,7 @@
               <el-table-column prop="line4" label="line4" min-width="120" />
               <el-table-column prop="top_left_corner" label="仓号" width="80" />
               <el-table-column prop="top_right_corner" label="线路名" width="80" />
+              <el-table-column prop="style" label="风格" width="110" />
               <el-table-column prop="review_reason" label="审核备注" min-width="200" />
               <el-table-column label="操作" width="150" fixed="right">
                 <template #default="scope">
@@ -153,6 +157,13 @@
         <el-form-item label="线路名">
           <el-input v-model="editComponentForm.top_right_corner" placeholder="线路名" />
         </el-form-item>
+        <el-form-item label="风格">
+          <el-select v-model="editComponentForm.style" placeholder="请选择风格" clearable>
+            <el-option label="白底红字" value="白底红字" />
+            <el-option label="白底橘字" value="白底橘字" />
+            <el-option label="白底黑字" value="白底黑字" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="审核备注">
           <el-input v-model="editComponentForm.review_reason" type="textarea" rows="3" />
         </el-form-item>
@@ -170,7 +181,7 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, reactive, triggerRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
-import { jobApi, reviewApi, componentMappingApi } from '@/api'
+import { jobApi, reviewApi, componentMappingApi, roiApi } from '@/api'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 import { useJobPolling } from '@/composables/useJobPolling'
 
@@ -239,6 +250,7 @@ const editComponentForm = reactive({
   line4: '',
   top_left_corner: '',
   top_right_corner: '',
+  style: '',
   review_reason: '',
 })
 
@@ -254,18 +266,33 @@ const showMappingSelector = ref(true)
 const MIN_SCALE = 0.1
 const MAX_SCALE = 3
 
+// 页面旋转角度（0-3，表示 0/90/180/270 度）：与标注页共用同一份（存 Redis），保持一致的显示方向
+const rotation = ref(3)
+
 const slotImageStyles = reactive({})
 
 const onSlotImageLoad = (event, roiIndex, slotIndex) => {
   const img = event.target
   const containerWidth = 200
   const containerHeight = 200
-  
+
   const scale = Math.min(containerWidth / img.naturalWidth, containerHeight / img.naturalHeight, 1)
-  
+
   slotImageStyles[`${roiIndex}-${slotIndex}`] = {
     width: `${img.naturalWidth * scale}px`,
     height: `${img.naturalHeight * scale}px`,
+    // 旋转角度由父容器 .slot-image-wrapper 的 --rotation-deg CSS 变量驱动，
+    // 这样 rotation 在 loadRotation 完成后再变化也能自动同步，无需重算此对象。
+  }
+}
+
+/** 从后端加载标注页保存的旋转角度，用于仓位图显示 */
+const loadRotation = async () => {
+  try {
+    const response = await roiApi.getRotation(jobId)
+    rotation.value = Number(response.data.data?.rotation ?? 3) % 4
+  } catch (error) {
+    console.error('加载旋转角度失败', error)
   }
 }
 
@@ -288,8 +315,10 @@ const processingDesc = computed(() => {
 const getSlotComponents = (slot) => {
   return (slot.components || []).reduce((result, comp, origIdx) => {
     const reviewReason = comp.review_reason || ''
-    // 过滤掉未匹配到映射表和明确标注为非元件标识的元件
+    // 过滤掉未匹配到映射表（兼容"未匹配到"和"未在元件映射表中找到匹配"两种写法）
+    // 和明确标注为非元件标识的元件
     if (reviewReason.includes('未匹配到')) return result
+    if (reviewReason.includes('未在元件映射表中找到匹配')) return result
     if (reviewReason.includes('非元件标识')) return result
     result.push({
       specification: comp.specification || '',
@@ -299,6 +328,7 @@ const getSlotComponents = (slot) => {
       line4: comp.line4 || '',
       top_left_corner: comp.top_left_corner || '',
       top_right_corner: comp.top_right_corner || '',
+      style: comp.style || '',
       review_reason: comp.review_reason || '',
       _origIdx: origIdx,
     })
@@ -326,19 +356,20 @@ const addComponent = (roiIndex, slotIndex) => {
   editingRoiIndex.value = roiIndex
   editingSlotIndex.value = slotIndex
   editingCompIndex.value = -1
-  
+
   editComponentForm.line1 = ''
   editComponentForm.line2 = ''
   editComponentForm.line3 = ''
   editComponentForm.line4 = ''
   editComponentForm.top_left_corner = ''
   editComponentForm.top_right_corner = ''
+  editComponentForm.style = ''
   editComponentForm.review_reason = ''
-  
+
   selectedMappingId.value = null
   showMappingSelector.value = true
   mappingSearchKeyword.value = ''
-  
+
   loadMappingItems()
   showEditForm.value = true
 }
@@ -347,19 +378,20 @@ const editComponent = (roiIndex, slotIndex, compIndex) => {
   const roi = componentData.value.rois[roiIndex]
   const slot = roi.slots[slotIndex]
   const comp = slot.components[compIndex]
-  
+
   editingRoiIndex.value = roiIndex
   editingSlotIndex.value = slotIndex
   editingCompIndex.value = compIndex
-  
+
   editComponentForm.line1 = comp.line1 || ''
   editComponentForm.line2 = comp.line2 || ''
   editComponentForm.line3 = comp.line3 || ''
   editComponentForm.line4 = comp.line4 || ''
   editComponentForm.top_left_corner = comp.top_left_corner || ''
   editComponentForm.top_right_corner = comp.top_right_corner || ''
+  editComponentForm.style = comp.style || ''
   editComponentForm.review_reason = comp.review_reason || ''
-  
+
   showMappingSelector.value = false
   showEditForm.value = true
 }
@@ -394,7 +426,7 @@ const deleteComponent = async (roiIndex, slotIndex, compIndex) => {
 const saveComponentEdit = async () => {
   const roi = componentData.value.rois[editingRoiIndex.value]
   const slot = roi.slots[editingSlotIndex.value]
-  
+
   if (editingCompIndex.value >= 0) {
     const comp = slot.components[editingCompIndex.value]
     comp.line1 = editComponentForm.line1
@@ -403,6 +435,7 @@ const saveComponentEdit = async () => {
     comp.line4 = editComponentForm.line4
     comp.top_left_corner = editComponentForm.top_left_corner
     comp.top_right_corner = editComponentForm.top_right_corner
+    comp.style = editComponentForm.style
     comp.review_reason = editComponentForm.review_reason
   } else {
     const newComp = {
@@ -412,6 +445,7 @@ const saveComponentEdit = async () => {
       line4: editComponentForm.line4,
       top_left_corner: editComponentForm.top_left_corner,
       top_right_corner: editComponentForm.top_right_corner,
+      style: editComponentForm.style,
       review_reason: editComponentForm.review_reason,
       bbox_px: [0, 0, 0, 0],
       score: 1.0,
@@ -419,9 +453,9 @@ const saveComponentEdit = async () => {
     }
     slot.components.push(newComp)
   }
-  
+
   setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
-  
+
   try {
     await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
     ElMessage.success('元件信息已保存')
@@ -429,33 +463,68 @@ const saveComponentEdit = async () => {
     console.error('保存元件信息失败:', error)
     ElMessage.error('保存元件信息失败')
   }
-  
+
   showEditForm.value = false
+}
+
+// MQ 异步路径:轮询单个 task_id 直到 succeeded/failed
+const pollDetectTask = async (taskId, { timeoutMs = 5 * 60 * 1000, intervalMs = 1800 } = {}) => {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+    try {
+      const resp = await reviewApi.getDetectTask(jobId, taskId)
+      const data = resp?.data?.data
+      if (!data) continue
+      if (data.status === 'succeeded' || data.status === 'failed' || data.status === 'cancelled') {
+        return data
+      }
+    } catch (err) {
+      console.warn('[pollDetectTask] poll failed:', err)
+    }
+  }
+  return { status: 'timeout', task_id: taskId }
 }
 
 const detectSlot = async (roiIndex, slotIndex) => {
   const key = `${roiIndex}-${slotIndex}`
   if (detectingSlots[key]) return
-  
+
   detectingSlots[key] = true
-  
+
   try {
     const response = await reviewApi.detectSlot(jobId, {
       roi_index: roiIndex,
       slot_index: slotIndex,
     })
-    
-    if (response.data.data?.error) {
-      ElMessage.error(`检测失败：${response.data.data.error}`)
+
+    const payload = response.data.data || {}
+
+    // MQ 路径:后端返回 {mode: 'queued', task_id}
+    if (payload.mode === 'queued' && payload.task_id) {
+      const final = await pollDetectTask(payload.task_id)
+      if (final.status !== 'succeeded') {
+        ElMessage.error(`检测失败：${final.error_message || final.status}`)
+        return
+      }
+      // 拉取最新 component-review
+      await loadComponentData(true)
+      ElMessage.success(`成功检测到 ${final.detection_count ?? 0} 个元件`)
       return
     }
-    
-    const components = response.data.data?.components || []
+
+    // 同步路径(向下兼容)
+    if (payload.error) {
+      ElMessage.error(`检测失败：${payload.error}`)
+      return
+    }
+
+    const components = payload.components || []
     if (components.length === 0) {
       ElMessage.info('未检测到元件')
       return
     }
-    
+
     // 通过 roi_index/slot_index 查找正确的数组索引
     const roiIdx = componentData.value.rois.findIndex(r => r.roi_index === roiIndex)
     if (roiIdx < 0) {
@@ -467,10 +536,10 @@ const detectSlot = async (roiIndex, slotIndex) => {
       ElMessage.error('未找到对应的仓位')
       return
     }
-    
+
     componentData.value.rois[roiIdx].slots[slotIdx].components = components
     triggerRef(componentData)
-    
+
     // 保存检测结果到后端
     try {
       await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
@@ -479,7 +548,7 @@ const detectSlot = async (roiIndex, slotIndex) => {
     }
     // 同步缓存，避免再次进入页面时命中空缓存而重复触发自动检测
     setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
-    
+
     ElMessage.success(`成功检测到 ${components.length} 个元件`)
   } catch (error) {
     if (error?.response) {
@@ -558,6 +627,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
     const batchSize = BATCH_SIZE
     const totalBatches = Math.ceil(slotsToDetect.length / batchSize)
     let processedCount = 0
+    let mqModeActive = false
+    let mqTasks = []
 
     for (let batchIdx = 0; batchIdx < totalBatches; batchIdx++) {
       const start = batchIdx * batchSize
@@ -569,12 +640,23 @@ const batchDetectRequest = async (slotsToDetect, label) => {
         batch_size: batch.length,
       })
 
-      if (response.data.data?.error) {
-        ElMessage.error(`第 ${batchIdx + 1} 批检测失败：${response.data.data.error}`)
+      const payload = response.data.data || {}
+
+      // MQ 路径:后端返回 {mode: 'queued', tasks: [...]}
+      if (payload.mode === 'queued' && Array.isArray(payload.tasks)) {
+        mqModeActive = true
+        mqTasks.push(...payload.tasks)
+        processedCount += payload.tasks.length
+        batchDetectProgress.value = Math.round((processedCount / slotsToDetect.length) * 100)
         continue
       }
 
-      const results = response.data.data?.results || []
+      if (payload.error) {
+        ElMessage.error(`第 ${batchIdx + 1} 批检测失败：${payload.error}`)
+        continue
+      }
+
+      const results = payload.results || []
 
       // 立即更新UI - 检测完一个批次就显示一个批次
       for (const result of results) {
@@ -603,6 +685,44 @@ const batchDetectRequest = async (slotsToDetect, label) => {
       processedCount += results.length
       batchDetectProgress.value = Math.round((processedCount / slotsToDetect.length) * 100)
       triggerRef(componentData)
+    }
+
+    // MQ 路径:轮询所有 task 直到全部完成,再统一拉取 component-review
+    if (mqModeActive) {
+      // 简单轮询策略:每 3s 拉一次所有 task,直到全部 succeeded/failed/cancelled
+      const taskIds = mqTasks.map((t) => t.task_id)
+      const taskMap = new Map(mqTasks.map((t) => [t.task_id, t]))
+      const finishedStates = new Set(['succeeded', 'failed', 'cancelled'])
+      const deadline = Date.now() + 10 * 60 * 1000
+      while (taskIds.length > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 3000))
+        const stillPending = []
+        for (const tid of taskIds) {
+          try {
+            const r = await reviewApi.getDetectTask(jobId, tid)
+            const d = r?.data?.data
+            if (d && finishedStates.has(d.status)) {
+              const t = taskMap.get(tid)
+              if (t && d.status === 'failed') {
+                console.error(`仓位 ${t.roi_index}-${t.slot_index} 检测失败:`, d.error_message)
+              }
+            } else {
+              stillPending.push(tid)
+            }
+          } catch (err) {
+            stillPending.push(tid)
+            console.warn('[batchDetectRequest] poll failed:', err)
+          }
+        }
+        taskIds.splice(0, taskIds.length, ...stillPending)
+      }
+      // 一次性拉取最新数据
+      await loadComponentData(true)
+      if (label === '选中仓位') {
+        clearSelection()
+      }
+      ElMessage.success(`批量检测完成，共处理 ${slotsToDetect.length} 个仓位`)
+      return
     }
 
     // 全部完成后保存一次
@@ -757,6 +877,9 @@ onMounted(async () => {
 
   await loadJob()
 
+  // 先加载旋转角度，确保仓位图渲染时使用与标注页一致的显示方向
+  await loadRotation()
+
   await loadComponentData()
 
   // 首次从仓位审核进入时，自动触发批量元件检测
@@ -865,7 +988,9 @@ onUnmounted(() => {
 .slot-image {
   display: block;
   object-fit: contain;
-  transform: rotate(-90deg);
+  /* 旋转角度由父容器 .slot-image-wrapper 的 --rotation-deg CSS 变量驱动，
+     这样 rotation 在 loadRotation 完成后再变化也能自动同步 */
+  transform: rotate(var(--rotation-deg, 270deg));
   transform-origin: center center;
 }
 

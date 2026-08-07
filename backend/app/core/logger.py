@@ -78,8 +78,21 @@ def _get_log_level() -> str:
 
     返回:
         日志级别名称（大写字符串），如 "DEBUG"、"INFO"、"WARNING" 等.
+
+    行为约定:
+        - APP_ENV=production 时禁止 DEBUG,即便显式设置了 LOG_LEVEL=DEBUG
+          也会降级为 INFO 并写 warning 日志,避免在生产泄露敏感信息.
+        - 其他环境按 LOG_LEVEL 或默认 INFO 处理.
     """
-    return os.getenv("LOG_LEVEL", "INFO").upper()
+    level = os.getenv("LOG_LEVEL", "INFO").upper()
+    app_env = os.getenv("APP_ENV", "development").lower()
+    if app_env == "production" and level == "DEBUG":
+        # 延迟导入 logging,避免循环
+        logging.getLogger(__name__).warning(
+            "APP_ENV=production 时禁止 LOG_LEVEL=DEBUG,已自动降级为 INFO"
+        )
+        return "INFO"
+    return level
 
 
 def _ensure_log_dir() -> None:

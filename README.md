@@ -1,6 +1,6 @@
 # UI ROI Extraction System
 
-> 基于 YOLO + Doubao 大模型 API 的电气设备 UI 区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
+> 基于 YOLO + Doubao Seed 2.0 Mini 视觉模型的电气设备 UI 区域提取系统，用于从电气设备图纸中自动识别和提取仓位信息及元件参数。
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688.svg)](https://fastapi.tiangolo.com/)
@@ -31,13 +31,13 @@
 
 ## 项目简介
 
-UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一站式平台。通过 YOLO 目标检测 + 豆包大模型视觉识别 + 元件映射表自动匹配，向工程师提供：
+UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一站式平台。通过 YOLO 目标检测 + 豆包 Seed 2.0 Mini 视觉模型 + 元件映射表自动匹配，向工程师提供：
 
 - 在浏览器中上传 PDF 图纸并自动预处理
 - YOLO 自动检测仓位区域（Slot Detection）
-- 豆包大模型识别仓位内电气元件（断路器、隔离开关、指示灯等）
-- 元件映射表自动匹配 line1-line4 参数（支持模糊匹配与电流电压数值替换）
-- 人工审核与修正（仓位标注、元件确认）
+- 豆包视觉模型识别仓位内电气元件（断路器、隔离开关、指示灯等）
+- 元件映射表自动匹配 line1-line4 参数（支持精确匹配、模糊匹配、电流/电压数值替换）
+- 人工审核与修正（仓位标注、元件确认、风格标注）
 - Excel 导出完整的元件参数表
 
 **核心目标**：把原本依赖人工逐页识别图纸的流程，迁移到 AI 辅助 + 人工复核的半自动化 Web 平台。
@@ -51,14 +51,16 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 | 任务管理 | 创建任务、上传 PDF、查询任务列表与状态 | `POST /api/jobs` / `GET /api/jobs` |
 | PDF 处理 | 上传 PDF 后自动转 PNG，逐页预览 | `POST /api/jobs/{job_id}/upload` |
 | 仓位检测 | YOLO 模型自动检测电气图纸中的仓位区域（ROI） | `POST /api/jobs/{job_id}/process` |
-| 仓位标注 | 手动绘制 ROI 标注框，支持撤销/恢复，快捷键操作 | `POST /api/rois/{job_id}` |
+| 仓位标注 | 手动绘制 ROI 标注框，支持撤销/恢复、快捷键操作 | `POST /api/jobs/{job_id}/pages/{page_index}/rois` |
 | 仓位审核 | 审核 YOLO 检测结果，支持手动新增/删除仓位 | `GET/POST /api/jobs/{job_id}/slot-review` |
-| 元件识别 | 豆包大模型识别仓位内元件，返回 specification/line_name/id_text | `POST /api/jobs/{job_id}/detect-slot` |
+| 元件识别 | 豆包视觉模型识别仓位内元件，返回 specification/line_name/id_text/style | `POST /api/jobs/{job_id}/detect-slot` |
 | 元件映射 | 根据识别结果自动匹配元件映射表，填充 line1-line4（支持模糊匹配） | — |
 | 元件审核 | 人工审核元件识别结果，确认或修正识别信息 | `GET/POST /api/jobs/{job_id}/component-review` |
-| Excel 导出 | 将审核完成的元件参数表导出为 Excel | `POST /api/jobs/{job_id}/export` |
-| 映射管理 | 在线查看和管理元件映射表（文字信息 → line1-line4） | `GET/POST /api/component-mapping` |
-| 网络代理 | 支持配置代理服务器访问外部大模型 API | — |
+| Excel 导出 | 将审核完成的元件参数表导出为 Excel | `POST /api/jobs/{job_id}/process`（导出阶段） |
+| 映射管理 | 在线查看和管理元件映射表（文字信息 → line1-line4） | `GET/POST/PUT/DELETE /api/component-mapping` |
+| 批次元件检测 | 批量并行检测（线程池），大幅缩短大图纸耗时 | `POST /api/jobs/{job_id}/detect-slots` |
+| MQ 异步元件检测 | HTTP 入队 + 独立 consumer 进程消费，长任务不阻塞 HTTP，支持水平扩展（可选） | `GET /api/jobs/{job_id}/detect-tasks/{task_id}` |
+| 持久化聚合 | 元件/仓位/检测任务入库 PostgreSQL，支持跨任务 SQL 聚合 | `cabinet_extra.component_detections` / `slot_detections` / `component_detection_tasks` |
 
 ### 模块完成度
 
@@ -67,12 +69,14 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 | 任务管理 | ✅ ready | 创建 / 列表 / 状态查询 |
 | PDF 处理 | ✅ ready | 上传 / 转 PNG / 逐页预览 |
 | 仓位检测 (YOLO) | ✅ ready | 自动检测 + 人工标注补充 |
-| 仓位审核 | ✅ ready | 新增 / 删除 / 确认 |
-| 元件识别 (Doubao) | ✅ ready | 豆包 Seed 1.6 视觉模型 |
-| 元件映射匹配 | ✅ ready | 精确匹配 + 模糊匹配（2字符连续） |
-| 元件审核 | ✅ ready | 确认 / 修正 / 过滤非元件 |
+| 仓位审核 | ✅ ready | 新增 / 删除 / 确认 / 决策落库 |
+| 元件识别 (Doubao) | ✅ ready | 豆包 Seed 2.0 Mini 视觉模型 |
+| 元件映射匹配 | ✅ ready | 精确匹配 + 模糊匹配 + 样式变体区分 |
+| 元件审核 | ✅ ready | 确认 / 修正 / 过滤非元件 / 风格标注 |
 | Excel 导出 | ✅ ready | 按任务导出完整元件参数表 |
 | 映射管理 | ✅ ready | 在线增删改查映射条目 |
+| 明细持久化 | ✅ ready | 元件/仓位/检测任务入库 PostgreSQL（2026-08-06 迁库 + MQ 异步化） |
+| MQ 异步检测 | ✅ ready（可选） | `MQ_ENABLED=true` 启用，独立 consumer 进程 |
 
 ---
 
@@ -85,11 +89,15 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 | **FastAPI** | 高性能异步 Web 框架 |
 | **Python 3.10+** | 后端语言 |
 | **YOLOv8 (Ultralytics)** | 仓位区域目标检测 |
-| **Doubao Seed 1.6 / 2.0 Mini API** | 大模型元件识别 |
-| **PostgreSQL + psycopg2** | 数据持久化 |
+| **Doubao Seed 2.0 Mini (`doubao-seed-2-0-mini-260215`)** | 大模型元件识别（OpenAI 兼容接口） |
+| **PaddleOCR** | 仓位内文字识别（融合 OCR 模块） |
+| **PostgreSQL + SQLAlchemy 2.x** | 数据持久化 |
+| **psycopg2** | 原生 SQL 操作（repository 层 ON CONFLICT 幂等） |
 | **openpyxl** | Excel 生成与导出 |
 | **PyMuPDF (fitz)** | PDF 转 PNG 处理 |
+| **Redis (cache-aside)** | 元件映射表缓存 |
 | **uvicorn** | ASGI 服务器 |
+| **httpx + OpenAI SDK** | 豆包 API 调用（含代理与 300s 超时） |
 
 ### 前端
 
@@ -97,16 +105,16 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 | ---- | ---- |
 | **Vue 3** | UI 框架（Composition API） |
 | **Vite 5** | 开发与构建工具 |
-| **Vue Router 4** | 路由管理 |
-| **Pinia** | 状态管理 |
+| **Vue Router 4** | 路由管理（7 个视图） |
+| **Pinia** | 状态管理（jobStore） |
 | **Element Plus** | UI 组件库 |
 | **Axios** | HTTP 客户端 |
 
 ### 数据存储
 
-- **PostgreSQL** — 业务数据持久化（jobs、rois、job_logs、component_mappings 表位于 `cabinet_extra` schema）
+- **PostgreSQL** — 业务数据持久化（`cabinet_extra` schema 下 6 张表：jobs、rois、job_logs、component_mappings、component_detections、slot_detections）
 - **Redis** — 元件映射表缓存（cache-aside，不可用时自动降级直连 PostgreSQL）
-- **本地文件系统** — 上传 PDF、转 PNG 图片、运行时数据（`data/runtime_data/`）
+- **本地文件系统** — 上传 PDF、转 PNG 图片、运行时数据（`data/runtime_data/` 或自定义 `STORAGE_ROOT_DIR`）
 - **YOLO 模型权重** — 本地文件（`models/slot_yolo/`、`models/component_yolo/`）
 
 ---
@@ -126,11 +134,13 @@ UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一
 │  Router → Service → Repository → PostgreSQL              │
 │     │         │                                          │
 │     │         ├──► YOLO (仓位检测)                       │
-│     │         └──► Doubao API (元件识别)                 │
+│     │         ├──► Doubao API (元件识别)                 │
+│     │         └──► PaddleOCR (仓位 OCR)                  │
 └──────────────────────────────────────────────────────────┘
                                 │
                                 ▼
-    PostgreSQL (cabinet_extra.jobs / rois / job_logs)
+    PostgreSQL (cabinet_extra.{jobs,rois,job_logs,
+                component_mappings,component_detections,slot_detections})
     本地文件系统 (data/runtime_data/)
 ```
 
@@ -142,49 +152,53 @@ ui-extract-roi-3/
 │   ├── app/
 │   │   ├── core/                         # 核心模块
 │   │   │   ├── context.py                # 运行时上下文（AppContext + 路径/元数据工具）
-│   │   │   ├── db.py                     # 数据库连接管理器
+│   │   │   ├── db.py                     # 数据库连接管理器（SQLAlchemy + psycopg2）
 │   │   │   ├── exceptions.py             # 自定义异常类
 │   │   │   ├── logger.py                 # 日志配置（SafeTimedRotatingFileHandler）
 │   │   │   ├── redis_client.py           # Redis 客户端创建（懒加载降级）
 │   │   │   └── response.py               # 统一响应格式（{code, message, data}）
 │   │   ├── models/
-│   │   │   ├── database.py              # 数据库表定义 + schema 版本常量
-│   │   │   └── orm.py                   # SQLAlchemy ORM 模型（jobs/rois/job_logs）
+│   │   │   ├── database.py              # 数据库表定义 DDL + schema 版本常量
+│   │   │   └── orm.py                   # SQLAlchemy ORM 模型（6 张表）
 │   │   ├── modules/                      # 业务模块
 │   │   │   └── fusion_ocr/               # OCR 融合模块
+│   │   │       ├── component_name.py    # 元件命名辅助
 │   │   │       ├── context_binding.py    # PaddleOCR 上下文绑定
 │   │   │       ├── dedup.py              # 仓位检测结果去重
 │   │   │       ├── ocr_runner.py         # OCR 执行器
 │   │   │       └── router.py             # 模块路由
-│   │   ├── repositories/                 # 数据访问层（Session 注入）
+│   │   ├── repositories/                 # 数据访问层（Session 注入，纯 CRUD）
 │   │   │   ├── job_repository.py         # 任务 CRUD
 │   │   │   ├── mapping_repository.py     # 元件映射表 CRUD
-│   │   │   └── roi_repository.py         # ROI CRUD
+│   │   │   ├── roi_repository.py         # ROI CRUD
+│   │   │   ├── component_detection_repository.py  # 元件检测明细 CRUD
+│   │   │   └── slot_detection_repository.py       # 仓位检测明细 CRUD
 │   │   ├── routers/                      # API 路由层
-│   │   │   ├── jobs.py                   # 任务相关接口（含批量检测）
-│   │   │   ├── rois.py                   # 标注相关接口
+│   │   │   ├── jobs.py                   # 任务/审核/检测/导出接口
+│   │   │   ├── rois.py                   # 标注/预览/产物接口
 │   │   │   ├── component_mapping.py      # 映射表管理接口
 │   │   │   └── health.py                 # 健康检查
 │   │   ├── schemas/                      # Pydantic 请求/响应模型
 │   │   │   └── mapping_schema.py         # 映射表模型
 │   │   ├── services/                     # 业务服务层
-│   │   │   ├── component_mapping_service.py # 映射表读写服务
+│   │   │   ├── pipeline_service.py       # 流水线核心编排（状态机/OCR 流程）
+│   │   │   ├── slot_detection.py         # 仓位检测 + 元件识别（run_real_component_pipeline）
+│   │   │   ├── job_service.py            # 任务核心编排（CRUD/视图组装）
+│   │   │   ├── roi_service.py            # ROI 标注 + 仓位审核
 │   │   │   ├── component_match.py        # 公共匹配模块（文本规范化/映射匹配/任务产物读取）
 │   │   │   ├── component_review.py       # 元件审核数据组装/保存
+│   │   │   ├── component_mapping_service.py # 映射表读写服务
 │   │   │   ├── doubao_api_service.py     # 豆包 API 调用 + 映射匹配
 │   │   │   ├── excel_export.py           # Excel 导出
-│   │   │   ├── job_service.py            # 任务核心编排（CRUD/视图组装）
-│   │   │   ├── mock_data_service.py      # Mock 数据服务
-│   │   │   ├── pipeline_service.py       # 流水线核心编排（状态机/OCR 流程）
-│   │   │   ├── roi_service.py            # ROI 标注服务
-│   │   │   ├── slot_detection.py         # 仓位检测（单/批量）
-│   │   │   └── yolo_runners.py           # YOLO 模型加载与推理
+│   │   │   ├── yolo_runners.py           # YOLO 模型加载与推理
+│   │   │   └── mock_data_service.py      # Mock 数据服务
 │   │   ├── utils/                        # 工具函数
 │   │   │   ├── excel_utils.py            # Excel 写入工具
 │   │   │   ├── file_utils.py             # 文件读写工具
+│   │   │   ├── llm_json_parser.py        # LLM 文本响应 JSON 解析（容错）
 │   │   │   ├── string_utils.py           # 字符串工具
 │   │   │   └── time_utils.py             # 时间工具
-│   │   └── main.py                       # 应用入口 + CORS + 中间件
+│   │   └── main.py                       # 应用入口 + Swagger + CORS + 中间件
 │   ├── data/runtime_data/                # 运行时数据（git 忽略）
 │   ├── models/                           # 模型权重（git 忽略）
 │   └── requirements.txt                  # Python 依赖
@@ -216,8 +230,12 @@ ui-extract-roi-3/
 │
 ├── config/                               # 配置文件
 │   ├── config.yaml                       # 主配置（git 忽略，首次运行需手动创建）
-│   └── 元件映射表.md                      # 元件映射表
-├── scripts/                              # 运维脚本（模型下载/映射加载/数据迁移）
+│   └── 元件映射表.md                      # 元件映射表（已迁入 PostgreSQL）
+├── docs/                                 # 数据库迁移与流程文档
+│   ├── DB_MIGRATION_component_detections.md
+│   ├── DB_MIGRATION_slot_detections.md
+│   └── 识别与填充流程说明.md
+├── scripts/                              # 运维脚本（模型下载/映射加载/数据迁移/历史回填）
 ├── sql/
 │   └── component_mappings.sql            # 元件映射表建表与初始化数据（127 条）
 ├── .env.example                          # 环境变量示例
@@ -244,7 +262,17 @@ git clone <repository-url>
 cd ui-extract-roi-3
 ```
 
-### 2. 启动后端
+### 2. 准备配置文件
+
+复制环境变量示例并按需修改：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+按需修改 `.env` 中的数据库连接、Redis、存储路径等。`config/config.yaml` 中需配置豆包 API Key 与模型路径（参见"配置"章节）。
+
+### 3. 启动后端
 
 ```powershell
 cd backend
@@ -253,7 +281,12 @@ python -m venv .venv
 # source .venv/bin/activate       # Linux / macOS
 
 pip install -r requirements.txt
-uvicorn app.main:app --host 0.0.0.0 --port 8018 --reload
+
+# ⚠️ 不要加 --reload：reload 模式下 uvicorn watchdog 会监控 backend/app/ 下的文件改动，
+# 一旦代码变更会自动重启进程树,会连带把独立运行的 MQ consumer 进程误杀,
+# 导致 RabbitMQ 队列里的元件检测任务只进不出、一直堆积。
+# 开发时改完代码请手动重启 uvicorn(见"开发指南"小节)。
+uvicorn app.main:app --host 0.0.0.0 --port 8018
 ```
 
 启动成功后可访问：
@@ -264,7 +297,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8018 --reload
 | Swagger UI | <http://127.0.0.1:8018/docs> |
 | 健康检查 | <http://127.0.0.1:8018/api/health> |
 
-### 3. 启动前端
+### 4. 启动前端
 
 另开终端：
 
@@ -278,7 +311,7 @@ npm run dev
 
 > **局域网访问**：前端 dev server 已配置 `host: 0.0.0.0`，后端 uvicorn 也使用 `--host 0.0.0.0`，因此同一局域网内的其他设备可通过 `http://<本机IP>:3000` 访问前端、`http://<本机IP>:8018/docs` 访问后端 Swagger。
 
-### 4. 验证
+### 5. 验证
 
 浏览器打开前端地址，看到上传页面即表示系统正常运行。打开 DevTools → Network，所有 `/api/*` 请求应自动代理到后端 `:8018` 上。
 
@@ -286,25 +319,74 @@ npm run dev
 
 ## API 接口
 
+### 任务与处理
+
 | 方法 | 路径 | 描述 |
 | ---- | ---- | ---- |
 | GET | `/api/health` | 健康检查 |
-| GET | `/api/jobs` | 获取任务列表 |
-| POST | `/api/jobs` | 创建新任务 |
+| GET | `/api/jobs` | 获取任务列表（支持 employee_id / status / start_date / end_date 过滤） |
+| POST | `/api/jobs` | 创建新任务（multipart：`employee_id`、`project_number`、`cabinet_name`、`pdf_file`） |
 | GET | `/api/jobs/{job_id}` | 获取任务详情 |
 | POST | `/api/jobs/{job_id}/upload` | 上传 PDF 文件 |
-| POST | `/api/jobs/{job_id}/process` | 执行处理流程（YOLO + 识别） |
-| GET | `/api/jobs/{job_id}/pages/{page_index}/preview` | 预览页面图片 |
-| GET | `/api/jobs/{job_id}/slot-review` | 获取仓位审核数据 |
-| POST | `/api/jobs/{job_id}/slot-review` | 保存仓位审核结果 |
+| POST | `/api/jobs/{job_id}/process` | 启动处理流水线（YOLO + 元件识别 + Excel 导出） |
+
+### 预览与标注
+
+| 方法 | 路径 | 描述 |
+| ---- | ---- | ---- |
+| GET | `/api/jobs/{job_id}/pages/{page_index}/preview` | 获取页面预览图 |
+| GET | `/api/jobs/{job_id}/pages/{page_index}/rois` | 获取页面 ROI 列表 |
+| POST | `/api/jobs/{job_id}/pages/{page_index}/rois` | 保存页面 ROI 列表 |
+| GET | `/api/jobs/{job_id}/rotation` | 获取标注旋转角度（0-3） |
+| PUT | `/api/jobs/{job_id}/rotation` | 保存标注旋转角度 |
+
+### 审核与检测
+
+| 方法 | 路径 | 描述 |
+| ---- | ---- | ---- |
+| GET | `/api/jobs/{job_id}/slot-review` | 获取仓位审核数据（含决策） |
+| POST | `/api/jobs/{job_id}/slot-review` | 保存仓位审核结果（含决策汇总） |
+| GET | `/api/jobs/{job_id}/slot-result` | 获取仓位检测历史数据 |
 | GET | `/api/jobs/{job_id}/component-review` | 获取元件审核数据 |
-| POST | `/api/jobs/{job_id}/component-review` | 保存元件审核结果 |
-| POST | `/api/jobs/{job_id}/detect-slot` | 单仓位元件检测 |
-| POST | `/api/jobs/{job_id}/export` | 导出 Excel |
-| GET | `/api/rois/{job_id}` | 获取标注数据 |
-| POST | `/api/rois/{job_id}` | 保存标注数据 |
-| GET | `/api/component-mapping` | 获取映射表 |
-| POST | `/api/component-mapping` | 更新映射表 |
+| POST | `/api/jobs/{job_id}/component-review` | 保存元件审核结果（DB + JSON 双写） |
+| GET | `/api/jobs/{job_id}/component-result` | 获取元件检测历史数据 |
+| POST | `/api/jobs/{job_id}/detect-slot` | 单仓位元件检测（MQ 启用时返回 `task_id`，否则返回同步结果） |
+| POST | `/api/jobs/{job_id}/detect-slots` | 批次元件检测（MQ 启用时返回 `task_id` 数组，否则返回同步结果） |
+| GET | `/api/jobs/{job_id}/detect-tasks/{task_id}` | 查询 MQ 元件检测任务状态（轮询使用） |
+| POST | `/api/jobs/{job_id}/detect-tasks/{task_id}/cancel` | 取消 MQ 元件检测任务（已进入 succeeded/failed 则直接返回当前状态） |
+| GET | `/api/jobs/{job_id}/result` | 获取任务结果（所有产物） |
+
+### 产物与映射
+
+| 方法 | 路径 | 描述 |
+| ---- | ---- | ---- |
+| GET | `/api/jobs/{job_id}/artifacts/{artifact_type}/{filename}` | 获取产物文件（按类型/文件名） |
+| GET | `/api/jobs/{job_id}/artifacts/{artifact_path:path}` | 获取产物文件（按路径） |
+| GET | `/api/component-mapping` | 获取映射表列表（支持 keyword 搜索） |
+| POST | `/api/component-mapping` | 新增映射项 |
+| PUT | `/api/component-mapping/{item_id}` | 更新映射项 |
+| DELETE | `/api/component-mapping/{item_id}` | 删除映射项 |
+
+### 自文档化入口
+
+| 路径 | 说明 | 可用性 |
+| ---- | ---- | ---- |
+| `/docs` | Swagger UI（交互式 API 调试） | `APP_ENV=development` 默认开启；`production` 默认关闭，需 `SWAGGER_ENABLED=true` 开启 |
+| `/redoc` | ReDoc（只读 API 文档） | 同 `/docs` |
+| `/openapi.json` | OpenAPI Schema JSON | 始终可用（用于代码生成/外部探测） |
+
+---
+
+## 环境区分
+
+应用通过 `APP_ENV` 环境变量区分运行环境，影响 CORS、日志、Swagger 暴露等行为。
+
+| 取值 | 行为 |
+| ---- | ---- |
+| `development`（默认） | Swagger UI 暴露（`/docs`、`/redoc`）；CORS 放行 `*`；日志可设 `LOG_LEVEL=DEBUG`；启动打印完整配置 |
+| `production` | Swagger 默认关闭；CORS 使用 `CORS_ALLOWED_ORIGINS` 白名单；`LOG_LEVEL=DEBUG` 自动降级为 INFO 并 warning；启动不打印密码等敏感信息 |
+
+配置示例见 `.env.example`。
 
 ---
 
@@ -312,13 +394,16 @@ npm run dev
 
 元件映射表（已迁入 PostgreSQL `cabinet_extra.component_mappings` 表，共 **127 条**定义，原始数据源为 `config/元件映射表.md`）。映射表格式（`特征` 字段已按需求移除）：
 
-| 字段 | 说明 | 示例 |
-| ---- | ---- | ---- |
-| text_info | 元件标识 | `800A TPN D.O.T. MCCB` |
-| line1 | 英文名称 | `800A TPN D.O.T. MCCB` |
-| line2 | 补充英文信息 | `3 POLE` |
-| line3 | 中文名称 | `800A TPN D.O.T. MCCB` |
-| line4 | 补充中文信息 | — |
+| 字段 | 类型 | 说明 | 示例 |
+| ---- | ---- | ---- | ---- |
+| `id` | INTEGER | 主键 | — |
+| `text_info` | VARCHAR(256) UNIQUE | 元件标识 | `800A TPN D.O.T. MCCB` |
+| `line1` | VARCHAR(256) | 英文名称 | `800A TPN D.O.T. MCCB` |
+| `line2` | VARCHAR(256) | 补充英文信息 | `3 POLE` |
+| `line3` | VARCHAR(256) | 中文名称 | `800A TPN D.O.T. MCCB` |
+| `line4` | VARCHAR(256) | 补充中文信息 | — |
+| `created_at` | TIMESTAMPTZ | 创建时间 | — |
+| `updated_at` | TIMESTAMPTZ | 更新时间 | — |
 
 建表与初始化数据见 `sql/component_mappings.sql`。
 
@@ -338,6 +423,14 @@ npm run dev
 | 8 | `_find_mapping_key()` 模糊匹配 | 去电流/电压后按单词级 token 匹配 |
 
 **匹配成功后** `_apply_mapping_entry()` 填充 line1-line4 并自动替换电流/电压数值。
+
+#### 样式变体区分（L1/L2/L3 母线标识等）
+
+当映射表中同一母线标识存在多个样式变体（如 `L1（实心圆元件）` 与 `L1（空心圆元件）`），新增 Prompt + 后处理双重保证：
+
+- **Prompt 层** `_build_style_disambiguation_rule` 自动检测映射表中的样式变体并动态追加"按图中样式选择完整键名"规则（单图/多图路径均生效）
+- **后处理层** `_post_validate_matches` 新增规则 4 `_resolve_style_variant`，按 `matched_mapping_key` / `review_reason` / `specification` / `id_text` 中的样式关键词（实心/填充/solid/filled 与 空心/描边/hollow/open）挑选最匹配变体，无任何线索时默认首变体并 warning，找不到变体时退回裸键
+- **`fill_mapping_details` 多候选前缀匹配**改用 `_pick_style_candidate_from_list` 按样式挑选，避免盲目选首候选丢失样式区分
 
 #### 匹配示例
 
@@ -359,7 +452,7 @@ npm run dev
 结果: line1="630A 4 POLE MCCB"（630A替换800A）
 ```
 
-
+---
 
 ## 状态流转
 
@@ -368,6 +461,8 @@ uploaded → processing_slot_yolo → waiting_slot_review
          → processing_component_yolo → waiting_component_review
          → processing_export → completed
 ```
+
+可选中间状态（来自 `JOB_STATUS_OPTIONS`）：`annotating`、`queued`、`pending_slot_detection`、`processing_ocr`、`detect_queued`（MQ 路径下入队后）、`processing_excel`、`failed`。
 
 | 状态 | 说明 |
 | ---- | ---- |
@@ -378,6 +473,120 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | `waiting_component_review` | 等待用户审核元件 |
 | `processing_export` | Excel 导出中 |
 | `completed` | 处理完成 |
+| `failed` | 处理失败 |
+
+---
+
+## MQ 异步元件检测（可选）
+
+元件检测（单仓 `POST /api/jobs/{id}/detect-slot` 与批次 `POST /api/jobs/{id}/detect-slots`）默认走同步路径（`ThreadPoolExecutor` 直接调豆包 API）。当启用 RabbitMQ 后，HTTP 只负责入队并立即返回 `task_id`，由独立的 worker 进程消费消息执行元件检测，实现：
+
+- HTTP 请求不再被豆包 5 分钟 API 调用阻塞
+- worker 进程可水平扩展（MQ 自带 round-robin 分配）
+- 任务状态/结果/错误持久化到 `cabinet_extra.component_detection_tasks` 表
+
+### 架构
+
+```
+HTTP /api/jobs/{id}/detect-slot(s)
+  └─► 写 DB component_detection_tasks (status='queued')
+        └─► publish 到 component.detect.queue
+              └─► ComponentDetectConsumer(consumer_main.py)
+                    ├─► mark_running
+                    ├─► detect_one_slot → 调豆包 API
+                    ├─► 写 component_detections(bulk_upsert 幂等)
+                    └─► mark_succeeded / mark_failed
+```
+
+### 配置（`.env`）
+
+| 变量 | 默认值 | 说明 |
+| ---- | ------ | ---- |
+| `MQ_ENABLED` | `false` | 开关。`false` 走同步路径；`true` 走异步路径 |
+| `MQ_HOST` / `MQ_PORT` | `127.0.0.1` / `5672` | RabbitMQ 地址 |
+| `MQ_USER` / `MQ_PASSWORD` / `MQ_VHOST` | `guest` / `guest` / `/` | 凭证 |
+| `MQ_QUEUE_COMPONENT_DETECT` | `component.detect.queue` | 元件检测队列 |
+| `MQ_PREFETCH_COUNT` | `4` | 单 consumer 预取消息数 |
+| `MQ_RECONNECT_MAX_ATTEMPTS` / `MQ_RECONNECT_INTERVAL_SEC` | `5` / `5` | 断连重连策略 |
+
+### 启动 consumer
+
+启用 RabbitMQ 后需要单独跑 consumer 进程（与 uvicorn 主进程独立）：
+
+```powershell
+# Linux / macOS
+bash scripts/run_consumer.sh
+
+# Windows
+powershell -ExecutionPolicy Bypass -File scripts\run_consumer.ps1
+```
+
+或直接：
+
+```powershell
+cd backend
+python -m app.consumer_main
+```
+
+### 任务状态机
+
+`component_detection_tasks.status` 取值：`queued` → `running` → `succeeded` / `failed` / `cancelled`。
+
+- 前端拿到 `task_id` 后，按 `useJobPolling` 节奏（默认 1.8s）轮询 `GET /api/jobs/{id}/detect-tasks/{task_id}`
+- 所有任务结束后调用 `GET /api/jobs/{id}/component-review` 拉取最新数据
+
+### 幂等与重试
+
+MQ 元件检测链路共三层幂等保障：
+
+| 层级 | 机制 | 失效后果 |
+|---|---|---|
+| 任务表 `component_detection_tasks` | `INSERT ... ON CONFLICT (task_id) DO NOTHING` | producer 重复 publish 同 task_id → DB 吸收 |
+| 明细表 `component_detections` | `INSERT ... ON CONFLICT (detection_id) DO UPDATE` | consumer redelivery 同 task_id → 业务幂等 |
+| broker | queue durable + message persistent + publisher_confirms | RabbitMQ 重启不丢消息 |
+
+**Redelivery 短路**：`mq_consumer._handle_one` 在收到消息时先查 DB，若 `status` 已是 `succeeded/failed`，直接 ACK 返回，不再调豆包 API（杜绝因 ack 丢失引发的"已 succeeded 还重跑 detect"）。
+
+**Producer 重试**：`mq_producer._publish_with_retry` 用指数退避（1s/4s/16s）重试 publish，最多 3 次，连续失败后抛 `RuntimeError` 走 HTTP 同步回退。
+
+**失败消息 → DLQ**：consumer 处理失败时改为 `message.nack(requeue=False)`，RabbitMQ 自动路由到 `component.detect.queue.dlq`，运维可人工 requeue 或丢弃（同时 DB 状态写 `failed` 保留审计）。
+
+**补偿 Worker**：`scripts/compensation_worker.py` 独立进程，周期性扫描 `status='queued'` 且 `queued_at < now - 600s` 的任务，重新 publish。`replay_count >= 3` 时改 `failed` 并 error_message 追加 `replay exhausted`，避免无限重发。
+
+**detection_id 后端确定性生成**：`build_detection_id(slot_id, idx)` 统一输出 `{slot_id}_det_{idx:03d}`，不再消费 LLM 返回的 detection_id（LLM 输出不稳定会破坏幂等）。
+
+### 运维迁移
+
+启用 DLX 前**必须**先清理旧队列，否则 RabbitMQ 会因 `x-dead-letter-exchange` 参数不匹配报 `PRECONDITION_FAILED`：
+
+```bash
+# 1. 停 consumer
+systemctl stop ui-extract-roi-consumer
+
+# 2. 确认无活跃消息（如有需手动处理）
+rabbitmqctl list_queues name messages | grep component.detect.queue
+
+# 3. 删除旧队列
+rabbitmqctl delete_queue component.detect.queue
+
+# 4. 启动新 consumer（自动声明 v2 + DLX）
+systemctl start ui-extract-roi-consumer
+```
+
+或保留旧队列名：**生产侧发消息时改为 v2 名**（`MQ_QUEUE_V2`），旧队列保留作为历史数据。
+
+### 重放人工
+
+DLQ 中的消息可用两种方式恢复：
+
+1. **RabbitMQ Management UI**：手动 move message from DLQ → 主队列 v2。
+2. **重放脚本**：参考 `scripts/requeue_to_main.py`（如不存在则按需实现：循环从 DLQ basic_get 然后 basic_publish 到 v2 队列）。
+
+### 兼容与回退
+
+- `MQ_ENABLED=false`（推荐现有用户保持）：完全保留旧行为，HTTP 同步返回检测结果
+- MQ 连接失败时：HTTP 自动回退到同步路径并打印 `[detect-slot] MQ 入队失败, 回退同步路径` warning
+- 取消能力：`POST /api/jobs/{id}/detect-tasks/{task_id}/cancel`（已进入 succeeded/failed 的任务直接返回当前状态）
 
 ---
 
@@ -385,7 +594,77 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 系统使用 PostgreSQL 数据库，所有业务表位于 `cabinet_extra` schema 下。连接配置通过环境变量传入（见下文"配置"章节）。
 
-> **注意**：`DB_SCHEMA` 使用通用 SQL 语法（TEXT / INTEGER / REAL / SERIAL），以兼容 PostgreSQL 和 SQLite。实际 PostgreSQL 部署时，`init_db()` 会通过 `CREATE TABLE IF NOT EXISTS` 自动建表。
+> **注意**：`DB_SCHEMA` 使用通用 SQL 语法（TEXT / INTEGER / REAL / SERIAL），以兼容 PostgreSQL 和 SQLite。实际 PostgreSQL 部署时，`init_db()` 会通过 `CREATE TABLE IF NOT EXISTS` 自动建表（`jobs` / `rois` / `component_mappings` / `component_detections` / `slot_detections`）；`job_logs` 等历史表由运维脚本创建。
+
+## MQ 路径排错
+
+启用 RabbitMQ 异步元件检测（`MQ_ENABLED=true`）后，若前端 `ComponentReviewView` 显示 **"已选 0 个仓位"** 但日志显示任务已 succeeded，按下述 5 步自查：
+
+### 1. 查任务状态表 `component_detection_tasks`
+
+```sql
+SELECT task_id, job_id, status, queued_at, started_at, finished_at, error_message
+FROM cabinet_extra.component_detection_tasks
+WHERE job_id = :job_id
+ORDER BY queued_at DESC LIMIT 10;
+```
+
+预期：`status='succeeded'`，`finished_at` 非空，`error_message` 为空。
+
+### 2. 查明细表 `component_detections`
+
+```sql
+SELECT count(*) FROM cabinet_extra.component_detections WHERE job_id = :job_id;
+SELECT * FROM cabinet_extra.component_detections WHERE job_id = :job_id ORDER BY id DESC LIMIT 5;
+```
+
+预期：行数 > 0，最新行包含 `line1/line2/...` 等字段。
+
+### 3. 查 consumer 日志关键字
+
+```bash
+grep -E "mq_consumer.*(写库|完成|异常)" consumer.err.log
+```
+
+预期看到：`[mq_consumer] task_id=... 准备写库 rows=N` 后接 `[mq_consumer] task_id=... 写库完成 affected=N`，且 `N` 相同。
+
+若看到 `[mq_consumer] task_id=... 写库异常 rows=N affected=0`：说明 `bulk_upsert` 被 `_filter_existing_job_ids` 过滤掉，job_id 在 `jobs` 表中不存在。
+
+### 4. 单测验证 `bulk_upsert`
+
+在 `backend/data/` 下写临时脚本：
+
+```python
+from app.repositories import bulk_upsert
+from app.core.context import init_app_context
+ctx = init_app_context()
+with ctx.session() as s:
+    n = bulk_upsert(s, [{
+        "job_id": "your_job_id",
+        "slot_id": "page_001_roi_001_slot_001",
+        "detection_id": "diag_test_xxx",
+        "score": 0.95, "id_text": "D1",
+        "specification": "spec", "line1": "L1", "line2": "L2",
+        "line3": "", "line4": "", "top_left_corner": "",
+        "top_right_corner": "", "review_reason": "",
+        "style": "白底黑字",
+    }])
+    print("affected:", n)  # 预期 1
+```
+
+返回 1 说明路径正常；返回 0 说明被 job_id 过滤掉了，需确认该 job_id 确实在 `cabinet_extra.jobs` 表中。
+
+### 5. 查 `component_detections.slot_id` 命名空间
+
+`component-review` 接口通过 `slot_id` 解析出的 `roi_id + slot_index` 去 join `slot_summary` 的 bbox_map（key 形如 `page_001_roi_001_2`）。**slot_id 必须是全格式**（`page_001_roi_001_slot_002`）；若 consumer 写入的是短格式 `roi_1_slot_2`，解析出的 `roi_1_2` 永远匹配不上 bbox_map，导致 slots 为空。
+
+```sql
+SELECT slot_id, count(*) FROM cabinet_extra.component_detections
+WHERE job_id = :job_id GROUP BY slot_id;
+```
+
+- 预期：所有 slot_id 均为全格式 `page_001_roi_001_slot_00N`。
+- 若出现短格式 `roi_N_slot_N`：说明 consumer 运行的是旧代码，需重启 consumer（`python -m app.consumer_main`）并回填历史数据（用 `slot_summary` 的 `roi_index → roi_id` 映射 UPDATE 为全格式）。修复后 `detect_single_slot`/`detect_one_slot` 会自动按 slot_summary 的真实 `roi_id` 生成全格式 slot_id。
 
 ### 连接信息
 
@@ -396,7 +675,7 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | 数据库名 | `FSLSystem_dev` |
 | 用户名 | `FSL_user` |
 | Schema | `cabinet_extra` |
-| 权限 | SELECT / INSERT / UPDATE / DELETE |
+| 权限 | SELECT / INSERT / UPDATE / DELETE（应用用户无 DDL 权限，新增表 DDL 由运维执行） |
 
 ### 表结构详解
 
@@ -417,9 +696,6 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | `status` | VARCHAR(64) | NOT NULL | 任务状态（见"状态流转"） |
 | `page_count` | INTEGER | NOT NULL | PDF 页数 |
 | `manifest_path` | VARCHAR(256) | | 清单文件路径 |
-| `slot_summary_path` | VARCHAR(256) | | 仓位审核摘要 JSON 路径 |
-| `component_summary_path` | VARCHAR(256) | | 元件审核摘要 JSON 路径 |
-| `ocr_summary_path` | VARCHAR(256) | | OCR 摘要 JSON 路径 |
 | `excel_path` | VARCHAR(256) | | 导出 Excel 文件路径 |
 | `preview_dpi` | INTEGER | NOT NULL | 预览图 DPI（默认 120） |
 | `export_dpi` | INTEGER | NOT NULL | 导出图 DPI（默认 450） |
@@ -428,7 +704,11 @@ uploaded → processing_slot_yolo → waiting_slot_review
 
 **索引**：`job_id` 主键索引。
 
-**注意**：`pipeline_mode` 和 `error_message` 字段在实际数据库中**不存在**（已核实，表共 17 列）。代码（`orm.py`/`database.py`）已按远程库真实结构对齐，**不包含**这两列；运行时 mock/real 流水线模式由环境变量 `PIPELINE_MODE` / `config/config.yaml` 的 `app.pipeline_mode` 驱动（`ctx.pipeline_mode`），YOLO 模型不可用的降级信息改走日志输出。
+**注意（2026-08-06 迁库方案 A）**：
+
+- `slot_summary_path` / `component_summary_path` / `ocr_summary_path` 三列已从 ORM、PipelineService、RoiService、ComponentReview 中清除引用，实际产物路径由 `ctx.artifact_dir(job_row, '<sub>') / <summary_filename>` 推导（DDL 删除三列待运维执行，见 `docs/DB_MIGRATION_component_detections.md`）。
+- 真实数据库中**不存在** `pipeline_mode` / `error_message` 列（属主 postgres，应用用户无 DDL 权限）。代码（`orm.py`/`database.py`）已按远程库真实结构对齐，**不包含**这两列；运行时 mock/real 流水线模式由环境变量 `PIPELINE_MODE` / `config/config.yaml` 的 `app.pipeline_mode` 驱动（`ctx.pipeline_mode`），YOLO 模型不可用的降级信息改走日志输出。
+- `init_db()` 在启动时会检查并 `ALTER TABLE` 增加 `project_number` / `cabinet_name` 两列（若缺失）。
 
 #### 2. `cabinet_extra.rois` — ROI 标注表
 
@@ -437,7 +717,7 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | 字段 | 类型 | 约束 | 说明 |
 | ---- | ---- | ---- | ---- |
 | `id` | SERIAL | PRIMARY KEY | 自增主键 |
-| `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
+| `job_id` | VARCHAR(64) | NOT NULL, INDEX | 关联任务 ID |
 | `page_index` | INTEGER | NOT NULL | 页码索引（0-based） |
 | `roi_index` | INTEGER | NOT NULL | ROI 序号（页内唯一） |
 | `label` | VARCHAR(32) | NOT NULL | 标签（如 `仓位1`、`仓位2`） |
@@ -459,13 +739,110 @@ uploaded → processing_slot_yolo → waiting_slot_review
 | 字段 | 类型 | 约束 | 说明 |
 | ---- | ---- | ---- | ---- |
 | `id` | SERIAL | PRIMARY KEY | 自增主键 |
-| `job_id` | VARCHAR(64) | NOT NULL | 关联任务 ID |
+| `job_id` | VARCHAR(64) | NOT NULL, INDEX | 关联任务 ID |
 | `log_level` | VARCHAR(16) | NOT NULL | 日志级别（INFO/WARNING/ERROR） |
 | `step_name` | VARCHAR(128) | NOT NULL | 步骤名称（如 `slot_yolo`、`component_detect`） |
 | `message` | TEXT | NOT NULL | 日志消息 |
 | `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 记录时间 |
 
 **索引**：`job_id` 普通索引（加速按任务查询日志）。
+
+#### 4. `cabinet_extra.component_mappings` — 元件映射表
+
+存储元件文字标识到 4 行展示内容的映射。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | SERIAL | PRIMARY KEY | 自增主键 |
+| `text_info` | VARCHAR(256) | NOT NULL, UNIQUE | 元件文字标识 |
+| `line1` | VARCHAR(256) | NOT NULL, DEFAULT '' | 英文名称 |
+| `line2` | VARCHAR(256) | NOT NULL, DEFAULT '' | 补充英文信息 |
+| `line3` | VARCHAR(256) | NOT NULL, DEFAULT '' | 中文名称 |
+| `line4` | VARCHAR(256) | NOT NULL, DEFAULT '' | 补充中文信息 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT NOW() | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT NOW() | 更新时间 |
+
+**约束与索引**：`text_info` UNIQUE。
+
+#### 5. `cabinet_extra.component_detections` — 元件检测明细表（2026-08-06 新增）
+
+由 `corrected_component_summary.json` 平铺而来，每个检测元件一行。供 SQL 聚合、跨任务查询与 `style` 字段约束。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | INTEGER | PRIMARY KEY, DEFAULT nextval | 自增主键（同 `component_mappings`） |
+| `job_id` | VARCHAR(64) | NOT NULL, INDEX | 关联任务 ID |
+| `slot_id` | VARCHAR(128) | NOT NULL | 仓位 ID（如 `roi_1_slot_002`） |
+| `detection_id` | VARCHAR(64) | NOT NULL, UNIQUE | 元件 ID |
+| `score` | DOUBLE PRECISION | | 识别置信度 |
+| `id_text` | VARCHAR(64) | NOT NULL, DEFAULT '' | 仓号文本 |
+| `specification` | VARCHAR(64) | NOT NULL, DEFAULT '' | 规格型号 |
+| `line1` / `line2` / `line3` / `line4` | VARCHAR(64) | NOT NULL, DEFAULT '' | 元件行内容 |
+| `top_left_corner` | VARCHAR(32) | NOT NULL, DEFAULT '' | 左上角（如仓号 `#1H`） |
+| `top_right_corner` | VARCHAR(32) | NOT NULL, DEFAULT '' | 右上角（如 `T1F01`） |
+| `review_reason` | VARCHAR(64) | NOT NULL, DEFAULT '' | 审核备注（不含 `白底红字`/`白底橘字`/`白底黑字` 字样） |
+| `style` | VARCHAR(16) | NOT NULL, DEFAULT `'白底黑字'`, CHECK (`style IN ('白底红字','白底橘字','白底黑字')`) | 元件风格标记 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 更新时间 |
+
+**约束与索引**：
+- UNIQUE: `detection_id`
+- CHECK: `style` 取值限定
+- 索引：`job_id`、`(job_id, slot_id)`
+
+**DDL 与回填**：见 `docs/DB_MIGRATION_component_detections.md` 与 `scripts/backfill_component_detections.py`。
+
+#### 6. `cabinet_extra.slot_detections` — 仓位检测明细表（2026-08-06 新增）
+
+由 `slot_summary.json`（YOLO 原始）、`corrected_slot_summary.json`（用户审核后）、`slot_review.json`（决策汇总）平铺而来。仓位 + 版本二维区分，使用 `version` 字段在同一表内支持多版本共存。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | INTEGER | PRIMARY KEY, DEFAULT nextval | 自增主键（同 `component_detections`） |
+| `job_id` | VARCHAR(64) | NOT NULL, INDEX | 关联任务 ID |
+| `roi_id` | VARCHAR(128) | NOT NULL | ROI ID（如 `roi_1`） |
+| `slot_index` | INTEGER | NOT NULL | 仓位序号（ROI 内唯一） |
+| `version` | VARCHAR(16) | NOT NULL, DEFAULT `'raw'`, CHECK (`version IN ('raw','corrected','decision')`) | 版本：`raw`/`corrected`/`decision` |
+| `bbox_x0` / `bbox_y0` / `bbox_x1` / `bbox_y1` | INTEGER | NOT NULL, CHECK (`bbox_x1>bbox_x0 AND bbox_y1>bbox_y0`) | 预览图坐标（像素） |
+| `confidence` | DOUBLE PRECISION | CHECK (`0<=confidence<=1 OR confidence IS NULL`) | YOLO 置信度 |
+| `source_label` | VARCHAR(64) | | 来源标签（如 `slot_review`） |
+| `slot_crop_path` | VARCHAR(256) | | 仓位裁剪图路径 |
+| `decision` | VARCHAR(16) | CHECK (`decision IS NULL OR decision IN ('approved','rejected','modified')`) | 决策值（仅 `version='decision'` 行非空） |
+| `page_index` / `page_number` | INTEGER | | 页码索引（0-based）/ 页码（1-based） |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 更新时间 |
+
+**约束与索引**：
+- UNIQUE: `(job_id, roi_id, slot_index, version)`
+- CHECK: `version` / `bbox_*` / `confidence` / `decision` 取值限定
+- 索引：`job_id`、`(job_id, version)`
+
+**约定**：`version='decision'` 行使用 `roi_id='__decision__'` 与 `slot_index=0` 标记，一个 job 仅一行，承载整体决策（`approved`/`rejected`/`modified`）。
+
+**DDL 与回填**：见 `docs/DB_MIGRATION_slot_detections.md` 与 `scripts/backfill_slot_detections.py`。
+
+#### 7. `cabinet_extra.component_detection_tasks` — 元件检测任务表（MQ 异步化新增）
+
+承载 MQ 路径下的每个元件检测任务状态/结果/错误，由 producer 写入（status='queued'），consumer 流转（running → succeeded / failed / cancelled）。
+
+| 字段 | 类型 | 约束 | 说明 |
+| ---- | ---- | ---- | ---- |
+| `id` | SERIAL | PRIMARY KEY | 自增主键 |
+| `task_id` | VARCHAR(64) | NOT NULL, UNIQUE | UUID4 hex |
+| `job_id` | VARCHAR(64) | NOT NULL, INDEX | 关联任务 ID |
+| `roi_index` | INTEGER | NOT NULL | ROI 序号 |
+| `slot_index` | INTEGER | NOT NULL | 仓位序号 |
+| `status` | VARCHAR(16) | NOT NULL, DEFAULT `'queued'`, CHECK (`status IN ('queued','running','succeeded','failed','cancelled')`) | 任务状态 |
+| `payload` | JSONB | | 入队时的请求快照 |
+| `result_summary` | JSONB | | 成功后的 `{detection_count, elapsed_sec, slot_id}` |
+| `error_message` | TEXT | | 失败摘要（截断到 1000 字符） |
+| `queued_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 入队时间 |
+| `started_at` | TIMESTAMPTZ | | consumer 开始处理时间 |
+| `finished_at` | TIMESTAMPTZ | | consumer 完成时间 |
+
+**索引**：`task_id` UNIQUE、`job_id` 普通索引、`status` 普通索引。
+
+**回退**：MQ 路径未启用（`MQ_ENABLED=false`）时此表为空，不影响功能。
 
 ### 数据访问层
 
@@ -480,6 +857,9 @@ Router（HTTP） → Service（业务逻辑） → Repository（纯数据库访�
 | `job_repository.py` | 任务记录的创建、查询、更新（纯 CRUD） |
 | `mapping_repository.py` | 元件映射表的增删改查与模糊搜索（纯 CRUD） |
 | `roi_repository.py` | ROI 记录的查询、批量替换、单条更新（纯 CRUD） |
+| `component_detection_repository.py` | 元件检测明细表的批量 upsert、按 job 查询、按 job 删除（纯 CRUD，使用 `INSERT ... ON CONFLICT` 保证幂等） |
+| `slot_detection_repository.py` | 仓位检测明细表的批量 upsert、按 job 查询（可选 version 过滤）、按 job 删除（纯 CRUD，使用 `INSERT ... ON CONFLICT` 保证幂等，支持 raw/corrected/decision 三版本） |
+| `component_detection_task_repository.py` | 元件检测任务表（MQ 异步化）：insert / mark_running / mark_succeeded / mark_failed / mark_cancelled / get_by_task_id / list_by_job（纯 CRUD，幂等） |
 
 Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、文件读写、坐标映射、状态流转等业务逻辑统一放在 `backend/app/services/` 下的 Service 层。Repository 函数统一接收 SQLAlchemy `Session` 参数（Session 注入），由 Service 层通过 `AppContext.session()` 创建后传入，不直接访问 `ctx`。
 
@@ -495,24 +875,45 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 
 ## 配置
 
-### 环境变量
+### 环境变量（`.env`）
 
 | 变量 | 说明 | 默认值 |
 | ---- | ---- | ------ |
+| `APP_HOST` | 应用监听地址 | `0.0.0.0` |
+| `APP_PORT` | 应用监听端口 | `8018` |
+| `CONFIG_PATH` | YAML 配置文件路径 | `config/config.yaml` |
+| `APP_ENV` | 运行环境（`development` / `production`） | `development` |
+| `SWAGGER_ENABLED` | 是否暴露 Swagger UI（`true` / `false`）。production 默认 false，其他默认 true | 随 `APP_ENV` 自动判定 |
+| `CORS_ALLOWED_ORIGINS` | 生产环境 CORS 白名单（逗号分隔）。仅 `APP_ENV=production` 生效 | 未配置时回落为 `*` 并 warning |
+| `STORAGE_ROOT_DIR` | 运行时数据根目录 | `<USERPROFILE>/ui_extract_roi_data` |
+| `PREVIEW_DPI` | 预览图 DPI | `120` |
+| `EXPORT_DPI` | 导出图 DPI | `450` |
+| `POLL_INTERVAL_MS` | 前端轮询任务状态间隔（毫秒） | `1000` |
+| `PIPELINE_MODE` | 流水线模式（mock / real） | `real` |
 | `DB_HOST` | 数据库主机 | `10.231.52.140` |
 | `DB_PORT` | 数据库端口 | `15432` |
 | `DB_NAME` | 数据库名称 | `FSLSystem_dev` |
 | `DB_USER` | 数据库用户名 | `FSL_user` |
 | `DB_PASSWORD` | 数据库密码 | （空） |
 | `DB_SSLMODE` | SSL 模式 | `disable` |
-| `ARK_API_KEY` | 豆包 API 密钥 | （空） |
-| `FORCE_CPU` | 强制使用 CPU | `0` |
-| `PIPELINE_MODE` | 流水线模式（mock / real） | `real` |
+| `FORCE_CPU` | 强制使用 CPU（`1`/`true` 启用） | `0` |
 | `REDIS_ENABLED` | 是否启用 Redis 缓存（设 `0`/`false`/`off`/`no` 可禁用） | `true` |
 | `REDIS_HOST` | Redis 主机地址 | `127.0.0.1` |
 | `REDIS_PORT` | Redis 端口 | `6379` |
 | `REDIS_DB` | Redis 数据库编号 | `0` |
 | `REDIS_PASSWORD` | Redis 密码（可选，默认无） | （空） |
+| `LOG_LEVEL` | 日志级别。`APP_ENV=production` 时 `DEBUG` 会被自动降级为 `INFO` | `INFO` |
+| `MINIMAX_API_KEY` | （示例占位项，未被代码使用，豆包 API Key 在 `config.yaml` 中配置） | （空） |
+| `MINIMAX_GROUP_ID` | （示例占位项，未被代码使用） | （空） |
+| `MQ_ENABLED` | 是否启用 RabbitMQ 异步元件检测（`true`/`false`） | `false` |
+| `MQ_HOST` | RabbitMQ 主机 | `127.0.0.1` |
+| `MQ_PORT` | RabbitMQ 端口 | `5672` |
+| `MQ_USER` / `MQ_PASSWORD` / `MQ_VHOST` | RabbitMQ 凭证 | `guest` / `guest` / `/` |
+| `MQ_QUEUE_COMPONENT_DETECT` | 元件检测队列名 | `component.detect.queue` |
+| `MQ_PREFETCH_COUNT` | consumer 预取数 | `4` |
+| `MQ_RECONNECT_MAX_ATTEMPTS` / `MQ_RECONNECT_INTERVAL_SEC` | consumer 重连策略 | `5` / `5` |
+
+> `.env.example` 中的 `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` 为占位变量，实际豆包 API Key 统一通过 `config/config.yaml` 的 `doubao.api_key` 字段读取。
 
 ### Redis 缓存
 
@@ -538,9 +939,10 @@ models:
 app:
   preview_dpi: 120
   export_dpi: 450
+  pipeline_mode: "real"
 
 doubao:
-  api_key: ""
+  api_key: ""                                # 豆包 OpenAI 兼容 API Key（必填）
   base_url: "https://ark.cn-beijing.volces.com/api/v3"
   timeout: 60
 
@@ -548,6 +950,8 @@ proxy:
   enabled: true
   http: "http://58.220.95.32:80"
 ```
+
+**豆包调用约定**：模型固定为 `doubao-seed-2-0-mini-260215`，HTTP 客户端内置代理 `http://58.220.95.32:80`，超时 300s（read），HTTPS 校验关闭。
 
 **优先级**：环境变量 > YAML 配置。
 
@@ -576,13 +980,14 @@ export default defineConfig({
 
 ### 后端代码规范
 
-- 控制器统一返回 JSON，失败抛 `HTTPException`
+- 控制器统一返回 JSON，失败抛 `HTTPException` 或自定义 `AppException`
 - 所有函数 docstring 使用中文
 - 数据库连接通过 `AppContext` 管理，不在路由层直接创建连接
 - `pipeline_service.py` 的 `process_job_pipeline` 必须按状态分支处理，禁止重复进入已处理状态
 - REPOSITORY 层只做数据访问，业务逻辑放 SERVICE 层
 - 注释必须使用中文
 - 生产环境保留必要的 `print()` 日志输出（使用 `flush=True`）
+- LLM JSON 解析统一走 `backend/app/utils/llm_json_parser.py`，禁止散落重复实现
 
 ### 前端代码规范
 
@@ -601,7 +1006,32 @@ export default defineConfig({
 | 后端日志 | 查看终端输出的 `[Doubao]` / `[detect_single_slot]` 等标签日志 |
 | 接口调试 | <http://127.0.0.1:8018/docs> Swagger UI |
 | 前端热更新 | Vite 默认 HMR |
-| 数据库查询 | 通过 `cabinet_extra.jobs` / `cabinet_extra.rois` 表直接检查 |
+| 数据库查询 | 通过 `cabinet_extra.jobs` / `rois` / `component_detections` / `slot_detections` 表直接检查 |
+| 历史回填 | `python scripts/backfill_component_detections.py --dry-run` / `--apply`；`backfill_slot_detections.py` 同理 |
+| OCR 模型下载 | `python scripts/download_ocr_model.py` 或 `download_modelscope_v6_fixed.py` / `download_ocr_model_v6_direct.py` / `download_paddleocr_model.py` |
+| MQ 队列积压 | 看"MQ 异步元件检测"章节排错步骤；快速查看 `RabbitMQ Management UI` <http://127.0.0.1:15672> → Queues → `component.detect.queue.v2`，`Consumers` 应为 ≥1 |
+| 代码改动后重启 uvicorn | **不要用 `--reload`**（会误杀 consumer）。手动重启：找到 uvicorn 的 PID，`Stop-Process -Id <pid>` 后重新执行启动命令。consumer 是独立进程，无需重启 |
+
+### MQ 进程管理（重要）
+
+MQ consumer 与 uvicorn **是两个独立进程**，互不影响。生产环境请按以下顺序：
+
+1. **先启 uvicorn**（HTTP 服务，监听 8018）
+2. **再启 consumer**（`python -m app.consumer_main`，监听 RabbitMQ 队列）
+3. 改代码后**只重启 uvicorn**，consumer 长驻
+
+**不要**：用 `uvicorn --reload` 启动 uvicorn。reload 模式下 watchdog 进程会监控 `backend/app/` 下所有 `.py` 文件改动并重启进程树，consumer 进程会被牵连误杀（表现为 RabbitMQ 队列 `consumers=0`、`ready` 一直涨）。如确实需要热重载，请用单独端口的临时实例（如 `--port 8019`），主端口 8018 保持普通模式。
+
+**快速检查脚本**（复制粘贴到 PowerShell）：
+
+```powershell
+# RabbitMQ 队列状态
+curl.exe -s -u guest:guest "http://127.0.0.1:15672/api/queues/%2F/component.detect.queue.v2" -o $env:TEMP\q.json
+python -c "import json; d=json.load(open(r'$env:TEMP\q.json',encoding='utf-8')); print('consumers=',d['consumers'],' ready=',d['messages_ready'],' unacked=',d['messages_unacknowledged'])"
+
+# 当前 Python 进程
+Get-Process python | Select-Object Id, StartTime | Format-Table -AutoSize
+```
 
 ---
 
@@ -617,8 +1047,9 @@ export default defineConfig({
 
 ### Q3：豆包 API 调用超时？
 
-- 检查网络代理配置（`config/config.yaml` 中 `proxy` 段）
+- 检查网络代理配置（`config/config.yaml` 中 `proxy` 段，或 `doubao_api_service.py` 内置代理 `http://58.220.95.32:80`）
 - 单仓位检测超时已设为 300s（5分钟），如仍超时可检查网络延迟
+- 在 `config/config.yaml` 的 `doubao.api_key` 处确认 Key 已正确填写
 
 ### Q4：YOLO 模型加载失败？
 
@@ -640,13 +1071,98 @@ pip install mkl==2021.4.0
 
 系统已修复此问题：`replace_page_rois` 改为手动分配 ID（查询 `MAX(id)` 后递增），如果仍出现请重启后端服务。
 
+### Q7：明细表 DDL 报错（远程库应用用户无 DDL 权限）？
+
+`component_detections` 与 `slot_detections` 表的 CREATE DDL 由具备 `cabinet_extra` DDL 权限的运维人员执行，详见：
+- `docs/DB_MIGRATION_component_detections.md`
+- `docs/DB_MIGRATION_slot_detections.md`
+
+### Q9：MQ 队列一直涨、`consumers=0`？
+
+- 检查 uvicorn 是否用 `--reload` 启动（**会误杀 consumer**，必须去掉）
+- 检查 consumer 进程是否在线：`Get-Process python`，正常有 2 个进程（uvicorn 一个 + consumer 一个）
+- 查看 RabbitMQ Management UI <http://127.0.0.1:15672> → Queues → `component.detect.queue.v2`，`Consumers` 应 ≥1
+- 重启 consumer：`cd backend; python -m app.consumer_main`（后台运行，日志写到 `data/consumer.log`）
+- 详细排错见"MQ 路径排错"章节
+
+### Q8：如何回填历史数据到明细表？
+
+```powershell
+# 1. 预演（不写入）
+python scripts/backfill_component_detections.py --dry-run
+python scripts/backfill_slot_detections.py --dry-run
+
+# 2. 实际回填（幂等：ON CONFLICT DO UPDATE）
+python scripts/backfill_component_detections.py --apply
+python scripts/backfill_slot_detections.py --apply
+```
+
+回填脚本会自动跳过 schema 不识别的 JSON 文件，500 行/批，使用 `INSERT ... ON CONFLICT` 保证幂等。
+
 ---
 
 ## 变更记录
 
 按日期**倒序**排列。
 
-### 2026-08-05
+### 2026-08-07 (MQ 队列堆积三连修复)
+
+- **`requirements.txt` 缺 `openai`**：`doubao_api_service` 用 OpenAI 兼容 SDK 调豆包，但 `requirements.txt` 漏写，新部署环境装依赖后 `import openai` 直接 `ModuleNotFoundError`。`detect_single_slot` 的 API service 初始化 try/except 把异常**静默吞掉**，任务被标 `succeeded` 但 `detection_count=0`，前端看似无元件。修复：`pip install "openai>=1.40,<2"`（已装 `openai-1.109.1`）并在 `requirements.txt` 显式声明；`slot_detection.py` 初始化失败分支新增 `logger.error(..., exc_info=True)`，下次同类问题不会再静默成功
+- **MQ DLX 参数不匹配 (`PRECONDITION_FAILED`)**：consumer 端 `ensure_dlx()` 用 `arguments={"x-dead-letter-exchange": dlx_name}` 声明 v2 队列，但 producer 端 `mq_producer.publish_component_detect` 用裸 `declare_queue(queue, durable=True)` 重复声明，broker 端参数不一致触发 `PRECONDITION_FAILED`，publish 失败回退到同步路径。修复：producer 端也带上 `x-dead-letter-exchange` 参数，与 consumer 端对齐；详见 [mq_producer.py](backend/app/services/mq_producer.py)
+- **uvicorn `--reload` 误杀 consumer**：开发时启动 uvicorn 加了 `--reload`，watchdog 监控 `backend/app/` 下的文件改动，一旦改代码就重启进程树，**独立运行的 consumer 进程被牵连误杀**，表现为 RabbitMQ 队列 `consumers=0`、`ready` 一直涨。修复：用普通模式启动 uvicorn（去掉 `--reload`），改代码后手动重启；README "快速开始" 与 "MQ 进程管理" 小节加入明确警告
+- **`.env` 缺 DLX/重试变量**：`.env.example` 里 `MQ_DLX_EXCHANGE` / `MQ_DLQ` / `MQ_QUEUE_V2` / `MQ_PUBLISH_RETRY_*` 等变量在用户 `.env` 中缺失，仅默认值生效。已补齐到 `.env`，下次重启 HTTP/consumer 时生效
+- **代码清理**：删除临时诊断脚本 `data/check_tasks.py` / `data/diag_detect.py`、临时文件 `data/queue.json` / `data/test_output.xlsx`；删除一次性硬编码用户路径的脚本 `scripts/migrate_files.py`
+
+### 2026-08-07 (修复：MQ 元件检测结果前端不显示)
+
+- **根因**：MQ consumer 写入 `component_detections` 的 `slot_id` 使用短格式 `roi_1_slot_2`（fallback），而 `slot_summary` 的 bbox_map key 为全格式 `page_001_roi_001_2`，`component-review` join 时命名空间不一致 → slots 为空 → 前端"已选 0 个仓位"
+- **`slot_detection.py`**：`detect_single_slot` 从 slot_summary 解析真实 `roi_id`（按 `roi_index` 匹配）生成全格式 slot_id（`page_001_roi_001_slot_002`）；`detect_one_slot` 优先取内部返回的 `data.slot_id`
+- **`component_match.py`**：`read_component_detections` 的 slot_id 解析兼容全格式/短格式；`read_slot_detections` 的 roi_index 解析兼容 `page_001_roi_001`
+- **`component_review.py`**：`get_component_review_data` 从 slot_summary 补齐 DB 路径缺失的 `roi_png_path`
+- **数据迁移**：`job_20260807_083939_568cb0` 的 14 行短格式 slot_id 已 UPDATE 为全格式
+- **验证**：`GET /api/jobs/{job}/component-review` 返回 `page_001_roi_001` + 2 个 slot，`slot_002` 含 14 个元件
+
+### 2026-08-06 (元件检测 RabbitMQ 异步化，可选)
+
+- **MQ 客户端与降级机制**：新增 `backend/app/core/mq_client.py`，懒加载、`connect()`/`close()`/`is_connected`，连接失败返回 `None`；`AppContext.mq_config` / `mq` 属性对齐 Redis；`main.py` 启动日志同步打印 MQ 状态
+- **新增 `cabinet_extra.component_detection_tasks` 表**：ORM `ComponentDetectionTask` + `DB_SCHEMA` + `component_detection_task_repository.py`（insert / mark_running / mark_succeeded / mark_failed / mark_cancelled / get_by_task_id / list_by_job）；CHECK 约束 `status IN ('queued','running','succeeded','failed','cancelled')`
+- **`detect_one_slot` 纯函数**：在 `slot_detection.py` 中抽出 MQ consumer 友好的同步入口（基于 `detect_single_slot`），返回 `{slot_id, components, elapsed_sec}`
+- **Producer**：新增 `mq_producer.publish_component_detect`（落 DB → publish，UUID4 hex task_id，durable + persistent message）；`job_service.enqueue_component_detect_single` / `enqueue_component_detect_batch`；HTTP 接口在 MQ 启用时入队、否则保留同步分支并按失败自动回退
+- **Consumer**：新增 `mq_consumer.ComponentDetectConsumer.start`，循环 `basic_consume`，按消息调用 `detect_one_slot` → `bulk_upsert component_detections` → mark_succeeded/mark_failed；注册 SIGTERM/SIGINT 优雅停机；断连后按 `MQ_RECONNECT_*` 重连，超出后退出由 systemd/docker 拉起
+- **Consumer 进程入口**：新增 `backend/app/consumer_main.py`（`python -m app.consumer_main`），新增 `scripts/run_consumer.sh` / `scripts/run_consumer.ps1`
+- **HTTP 新接口**：`GET /api/jobs/{id}/detect-tasks/{task_id}`（按 task_id 查询状态，前端轮询用）、`POST /api/jobs/{id}/detect-tasks/{task_id}/cancel`（可选取消能力）；`detect-slot`/`detect-slots` 在 MQ 启用时返回 `{mode:"queued", task_id|tasks:[...]}`
+- **配置**：`.env.example` 新增 9 个 `MQ_*` 变量，默认 `MQ_ENABLED=false` 保留旧行为；README 增加 "MQ 异步元件检测" 章节、数据库表 7 说明、API 表格补充 detect-tasks 接口
+- **不破坏现有部署**：`MQ_ENABLED=false` 时所有路径不变；MQ 临时不可用时 HTTP 自动回退到同步
+
+### 2026-08-06 (数据库迁库：明细持久化)
+
+- **`component_detections` 元件明细表入库**（DDL 待运维执行，见 `docs/DB_MIGRATION_component_detections.md`）：
+  - 移除 `cabinet_extra.jobs` 三列 `slot_summary_path` / `component_summary_path` / `ocr_summary_path`（代码层全部清理，DDL 待执行）
+  - 新增 `cabinet_extra.component_detections` 表，承载 `corrected_component_summary.json` 平铺后的每个检测元件一行
+  - ORM 新增 `ComponentDetection`（`backend/app/models/orm.py`），`DB_SCHEMA` 同步
+  - 新增 `backend/app/repositories/component_detection_repository.py`，提供 `bulk_upsert`（`INSERT ... ON CONFLICT (detection_id) DO UPDATE` 幂等）/ `list_by_job` / `delete_by_job`
+  - `save_component_review()` 写 JSON 的同时 `bulk_upsert` 元件明细（DB 失败仅 warn）
+  - 新增 `read_component_detections()` 从 DB 读出组装为 `roi_results[].slot_results[].detections[]`
+  - `read_component_summary()` 改为三段式优先级：DB → `component_summary.json` → `corrected_component_summary.json`
+  - 新增 `scripts/backfill_component_detections.py`（`--dry-run` / `--apply` 500 行/批幂等回填）
+- **`slot_detections` 仓位明细表入库**（DDL 待运维执行，见 `docs/DB_MIGRATION_slot_detections.md`）：
+  - 新增 `cabinet_extra.slot_detections` 表，承载 `slot_summary.json`（raw）/ `corrected_slot_summary.json`（corrected）/ `slot_review.json`（decision）平铺
+  - `version` 枚举：`raw` / `corrected` / `decision`；`decision` 行使用 `roi_id='__decision__'`, `slot_index=0` 标记一个 job 仅一行的整体决策
+  - 4 个 CHECK 约束（version / bbox / confidence / decision）+ UNIQUE `(job_id, roi_id, slot_index, version)`
+  - ORM 新增 `SlotDetection`，`DB_SCHEMA` 同步；新增 `slot_detection_repository.py`
+  - `save_slot_review()` 在写 JSON 同时 `bulk_upsert` corrected + decision 两版本
+  - 新增 `_sync_slot_summary_to_db()` 在 YOLO 跑完后入 raw 版本
+  - `read_slot_summary()` / `get_slot_review_payload()` 改为四段优先级：DB.corrected → DB.raw → corrected JSON → raw JSON
+  - 新增 `scripts/backfill_slot_detections.py`（幂等回填）
+- **README 同步**：目录树补充新文件、API 表格补充 `/api/jobs/{id}/slot-result` / `component-result`、数据库章节按真实库类型（VARCHAR/TIMESTAMPTZ/DOUBLE PRECISION）重写、配置章节增加 Redis 全部环境变量与 `proxy.http` 内置代理说明、常见问题补充迁库与回填 FAQ
+
+### 2026-08-05 (下午)
+
+- **Swagger UI / ReDoc 可访问**：基于 FastAPI 内置 OpenAPI，`/docs`、`/redoc`、`/openapi.json` 默认在开发环境暴露；生产环境默认关闭，需 `SWAGGER_ENABLED=true` 开启；`/openapi.json` 始终可用
+- **环境区分 (`APP_ENV`)**：新增 `development` / `production` 两种模式，影响 CORS 白名单、日志级别（production 自动降级 DEBUG → INFO 并 warning）、启动日志（production 屏蔽数据库/Redis 密码）、Swagger 暴露；新增 `CORS_ALLOWED_ORIGINS` 配置；详见 README"环境区分"小节
+- **README 与代码一致性核对**：补齐目录树（新增 `llm_json_parser.py`）、API 接口（新增 PUT/DELETE `/api/component-mapping/{item_id}`）、配置项（新增 `APP_ENV`、`SWAGGER_ENABLED`、`CORS_ALLOWED_ORIGINS`、`STORAGE_ROOT_DIR`、`PREVIEW_DPI`、`EXPORT_DPI`、`POLL_INTERVAL_MS`、`LOG_LEVEL`）；`ocr_summary_path` 字段标注"未使用，待删除"（本次不动 DB schema）
+
+### 2026-08-05 (上午)
 
 - **LLM JSON 解析抽工具类**：将原 `doubao_api_service._extract_json_from_response` 的 10 行手写解析逻辑迁移至新模块 `backend/app/utils/llm_json_parser.py`（含 `parse_llm_json` / `try_parse_llm_json` / `LLMJSONParseError`）；补强容错：剥离 Markdown 代码块（` ```json ... ``` ` 与裸 ` ``` ` 两种）、去除 `//` 行注释和 `/* */` 块注释、修复末尾多余逗号、用括号配对定位首个完整 JSON 子串（支持 `{}` 与 `[]`）；`doubao_api_service` 改为委托调用，调用方代码与"失败返回 None"语义保持不变
 - **L1/L2/L3 母线标识样式区分规则**：当映射表中同一母线标识存在多个样式变体（如 `L1（实心圆元件）` 与 `L1（空心圆元件）`），新增 Prompt + 后处理双重保证：① Prompt 层 `_build_style_disambiguation_rule` 自动检测映射表中的样式变体并动态追加"按图中样式选择完整键名"规则（单图/多图路径均生效）；② 后处理层 `_post_validate_matches` 新增规则 4 `_resolve_style_variant`，按 `matched_mapping_key` / `review_reason` / `specification` / `id_text` 中的样式关键词（实心/填充/solid/filled 与 空心/描边/hollow/open）挑选最匹配变体，无任何线索时默认首变体并 warning，找不到变体时退回裸键；③ `fill_mapping_details` 多候选前缀匹配改用 `_pick_style_candidate_from_list` 按样式挑选，避免盲目选首候选丢失样式区分
@@ -655,7 +1171,7 @@ pip install mkl==2021.4.0
 
 ### 2026-08-04
 
-- **ORM 对齐远程库真实结构（Task 6 收尾）**：远程库 `cabinet_extra.jobs` 表共 17 列，**无** `pipeline_mode`/`error_message` 列（属主 postgres，应用用户无 DDL 权限）。按"不改数据库、改代码"原则，从 `models/orm.py` 与 `models/database.py` DB_SCHEMA 中**移除**这两列，同步清理 `to_dict()`/`contract_job_meta`/`pipeline_service` 中的对应读取；mock/real 模式改由 `ctx.pipeline_mode`（`PIPELINE_MODE` 环境变量 / config 驱动）判定，YOLO 不可用降级信息改走 `logger.warning`；删除临时探查脚本与 `sql/alter_jobs_add_columns.sql`。验证：`GET /api/jobs` 返回 200（107 条，响应无 pipeline_mode 键），`POST /api/jobs/{id}/process` 正确返回 404 NotFoundError（不再被 UndefinedColumn 500 掩盖）
+- **ORM 对齐远程库真实结构（Task 6 收尾）**：远程库 `cabinet_extra.jobs` 表共 17 列，**无** `pipeline_mode`/`error_message` 列（属主 postgres，应用用户无 DDL 权限）。按"不改数据库、改代码"原则，从 `models/orm.py` 与 `models/database.py` DB_SCHEMA 中移除这两列，同步清理 `to_dict()`/`contract_job_meta`/`pipeline_service` 中的对应读取；mock/real 模式改由 `ctx.pipeline_mode`（`PIPELINE_MODE` 环境变量 / config 驱动）判定，YOLO 不可用降级信息改走 `logger.warning`；删除临时探查脚本与 `sql/alter_jobs_add_columns.sql`。验证：`GET /api/jobs` 返回 200（107 条，响应无 pipeline_mode 键），`POST /api/jobs/{id}/process` 正确返回 404 NotFoundError（不再被 UndefinedColumn 500 掩盖）
 - **架构重构收尾（Task 5）**：删除 `core/config.py`（约 90% 死代码，`resolve_config_path` 迁至 `app/utils/file_utils.py`）与 `core/utils.py`（纯 re-export shim，函数均已迁至 `app/utils/` 并按职责拆分）；`services/` 新增 `component_match.py`/`yolo_runners.py`/`excel_export.py`/`component_review.py`/`slot_detection.py`，`pipeline_service.py`/`job_service.py` 瘦身为核心编排；`repositories/` 新增 `mapping_repository.py`（Repository 统一 Session 注入）；`services/component_mapping_loader.py` 移至 `scripts/`；删除 4 个含硬编码密码的一次性脚本（check_db_schema/fix_all_paths/migrate_sqlite_to_pg/verify_migration），`scripts/` 现共 7 个脚本；业务端点统一 `{code, message, data}` 响应包装；前端新增 Pinia `jobStore`、`composables/useJobPolling.js`/`useCanvasAnnotation.js`、`utils/response.js`（unwrap）
 - **代码清理**：删除死文件（`models/schemas.py`、`models/__init__.py`、`schemas/job_schema.py`、`fusion_ocr/direct_name.py`、`fusion_ocr/excel_writer.py`、`fusion_ocr/hard_case_exporter.py`）；删除 `dedup.py` 中 3 个未使用的元件去重函数（~100 行）；清理 `fusion_ocr/__init__.py`、`schemas/__init__.py` 中的失效导出；删除无引用的 `config.mock.yaml`、`pip_config.ini`、过时的 `PROJECT_STRUCTURE.md`；精简 `scripts/` 目录（保留每类最新版本，删除重复/硬编码密码的一次性脚本）
 - **后处理校验**：`doubao_api_service` 新增 `_post_validate_matches`，防止单字符元件（如 `1`）被错误匹配到多字符标签（如 `L1`）；prompt 新增规则 19/20 加强精确匹配约束

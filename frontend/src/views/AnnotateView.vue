@@ -97,7 +97,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, roiApi, pdfApi } from '@/api'
@@ -181,6 +181,8 @@ const loadJob = async () => {
     await nextTick()
     await loadPage()
     await loadSavedAnnotations()
+    // 加载已保存的旋转角度（Redis），恢复用户标注时的页面方向
+    await loadRotation()
   } catch (error) {
     ElMessage.error('加载任务失败: ' + (error.response?.data?.detail || error.message))
     console.error('加载任务失败', error)
@@ -188,6 +190,39 @@ const loadJob = async () => {
     loading.value = false
   }
 }
+
+// 标注旋转角度：与仓位/元件审核页共用同一份（存 Redis，整本 PDF 一个角度）
+const rotationReady = ref(false)
+// 已持久化的角度，避免初始化时把刚加载的值又写回 Redis
+const savedRotationValue = ref(null)
+
+/** 从后端加载已保存的旋转角度并重绘画布 */
+const loadRotation = async () => {
+  try {
+    const response = await roiApi.getRotation(jobId)
+    const data = unwrap(response)
+    const savedRotation = Number(data?.rotation ?? 3) % 4
+    savedRotationValue.value = savedRotation
+    if (savedRotation !== rotation.value) {
+      rotation.value = savedRotation
+      drawRotatedImage()
+    }
+  } catch (error) {
+    console.error('加载旋转角度失败', error)
+  } finally {
+    // 初始化完成，之后用户手动旋转才触发保存
+    rotationReady.value = true
+  }
+}
+
+// 用户旋转页面时持久化角度，供仓位/元件审核页保持一致的显示方向
+watch(rotation, (val) => {
+  if (!rotationReady.value || val === savedRotationValue.value) return
+  savedRotationValue.value = val
+  roiApi.saveRotation(jobId, val).catch((error) => {
+    console.error('保存旋转角度失败', error)
+  })
+})
 
 const loadSavedAnnotations = async () => {
   const cachedAnnotations = getAnnotations(jobId)

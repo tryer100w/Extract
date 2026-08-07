@@ -10,13 +10,32 @@ from .roi_repository import (
     replace_rois_for_page,
     update_roi_artifact_path,
 )
+from .component_detection_repository import (
+    bulk_upsert,
+    list_by_job as list_component_detections_by_job,
+    delete_by_job as delete_component_detections_by_job,
+    count_by_job as count_component_detections_by_job,
+)
+from .slot_detection_repository import (
+    bulk_upsert as bulk_upsert_slot_detections,
+    list_by_job as list_slot_detections_by_job,
+    delete_by_job as delete_slot_detections_by_job,
+)
+from . import component_detection_task_repository
 
 __all__ = [
     "create_job",
     "get_job",
-    "list_jobs",
     "update_job",
     "list_rois",
     "replace_rois_for_page",
     "update_roi_artifact_path",
+    "bulk_upsert",
+    "list_component_detections_by_job",
+    "delete_component_detections_by_job",
+    "count_component_detections_by_job",
+    "bulk_upsert_slot_detections",
+    "list_slot_detections_by_job",
+    "delete_slot_detections_by_job",
+    "component_detection_task_repository",
 ]

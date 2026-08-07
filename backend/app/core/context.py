@@ -6,11 +6,18 @@
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from app.core.db import DatabaseManager, PgConnectionWrapper
+
+
+# 取值常量集中在这里,避免拼写漂移
+ENV_DEVELOPMENT = "development"
+ENV_PRODUCTION = "production"
+VALID_ENVS = {ENV_DEVELOPMENT, ENV_PRODUCTION}
 
 
 @dataclass
@@ -35,6 +42,31 @@ class AppContext:
     # 标记是否已尝试初始化 Redis，防止 Redis 不可用时每次访问都重试连接
     _redis_initialized: bool = False
 
+    # RabbitMQ 连接配置，默认 None 表示未启用
+    mq_config: dict[str, Any] = None
+    # MQ 客户端缓存（私有）
+    _mq: Any = None
+    # 标记是否已尝试初始化 MQ，防止 MQ 不可用时每次访问都重试连接
+    _mq_initialized: bool = False
+
+    # 运行环境：development | production，默认 development
+    # 取自 APP_ENV 环境变量，仅在 development / production 中有效，
+    # 其他值（如 dev/prod/release 等）记 warning 并回落为 development
+    app_env: str = ENV_DEVELOPMENT
+    # CORS 白名单。开发环境为 ["*"]；生产环境从 CORS_ALLOWED_ORIGINS 读取，
+    # 为空时回落为 ["*"] 但同步打 warning 提醒配置缺失
+    cors_allowed_origins: list[str] = field(default_factory=lambda: ["*"])
+
+    @property
+    def is_production(self) -> bool:
+        """是否为生产环境."""
+        return self.app_env == ENV_PRODUCTION
+
+    @property
+    def is_development(self) -> bool:
+        """是否为开发环境."""
+        return self.app_env == ENV_DEVELOPMENT
+
     @property
     def redis(self) -> Any:
         """获取 Redis 客户端实例（懒加载，可能为 None，由调用方降级处理）。"""
@@ -46,6 +78,32 @@ class AppContext:
             self._redis = create_redis_client(self.redis_config)
             self._redis_initialized = True
         return self._redis
+
+    @property
+    def mq(self) -> Any:
+        """获取 RabbitMQ 客户端实例（同步懒加载占位）。
+
+        注意: 真实连接需要 await ctx.ensure_mq() 或在 startup 事件中初始化;
+        本属性仅在同步路径下使用,返回 None 表示未初始化,异步路径请用 await ensure_mq()。
+        """
+        if not self._mq_initialized:
+            # 同步上下文不直接创建连接,仅按 enabled 标记为已"尝试过"
+            if not (self.mq_config or {}).get("enabled", False):
+                self._mq = None
+            else:
+                # 异步场景下应先调 ensure_mq()
+                self._mq = None
+            self._mq_initialized = True
+        return self._mq
+
+    async def ensure_mq(self) -> Any:
+        """异步初始化 MQ 客户端. 失败返回 None(由调用方降级)."""
+        if not self._mq_initialized:
+            from app.core.mq_client import create_mq_client
+
+            self._mq = await create_mq_client(self.mq_config)
+            self._mq_initialized = True
+        return self._mq
 
     @property
     def db(self) -> DatabaseManager:

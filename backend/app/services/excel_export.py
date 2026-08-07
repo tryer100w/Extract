@@ -46,6 +46,7 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     - line4: Chinese name line 2
     - top_left_corner: top-left corner slot number
     - top_right_corner: top-right corner line name
+    - style: slot-level style annotation (e.g. '白底红字' / '白底橘字' / '白底黑字')
     - review_reason: review reason
     """
 
@@ -58,6 +59,11 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
 
     for roi_entry in component_summary.get("roi_results", []):
         for slot_result in roi_entry.get("slot_results", []):
+            # slot 级 style 作为元件 style 的兜底值
+            slot_style = str(slot_result.get("slot_annotation", "") or "").strip()
+            if slot_style not in ('白底红字', '白底橘字', '白底黑字'):
+                slot_style = '白底黑字'
+
             for detection in slot_result.get("detections", []):
                 line1 = detection.get("line1", "").strip()
                 line2 = detection.get("line2", "").strip()
@@ -74,6 +80,11 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
                 if not top_left_corner:
                     top_left_corner = detection.get("id_text", "").strip()
 
+                # style：元件级优先，回退到 slot 级；非法值归一为'白底黑字'
+                det_style = str(detection.get("style", "") or "").strip()
+                if det_style not in ('白底红字', '白底橘字', '白底黑字'):
+                    det_style = slot_style
+
                 excel_rows.append({
                     "sequence_number": sequence_counter,
                     "line1": line1,
@@ -82,6 +93,7 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
                     "line4": line4,
                     "top_left_corner": top_left_corner,
                     "top_right_corner": top_right_corner,
+                    "style": det_style,
                     "review_reason": review_reason,
                 })
                 sequence_counter += 1
@@ -91,7 +103,7 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
             label = "ACB" if i % 2 == 1 else "MCCB"
             id_text = f"#{i}{chr(64 + i)}"
             line_name = f"LINE-{chr(64 + i)}"
-            
+
             excel_rows.append({
                 "sequence_number": i,
                 "line1": f"{id_text} {label}",
@@ -100,6 +112,7 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
                 "line4": "",
                 "top_left_corner": id_text,
                 "top_right_corner": line_name,
+                "style": "白底黑字",
                 "review_reason": "",
             })
 

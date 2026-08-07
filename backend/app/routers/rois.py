@@ -9,10 +9,12 @@ from app.core.response import ok
 
 from ..core.context import AppContext
 from ..services.roi_service import (
+    get_annotate_rotation,
     get_job_result,
     get_page_rois,
     get_slot_review_payload,
     render_preview_for_page,
+    save_annotate_rotation,
     save_page_rois,
     save_slot_review,
 )
@@ -80,6 +82,32 @@ async def save_rois(request: Request, job_id: str, page_index: int):
         "page_index": page_index,
         "saved_count": saved_count,
     })
+
+
+@router.get(
+    "/{job_id}/rotation",
+    summary="获取标注旋转角度",
+    response_description="返回标注页旋转角度（0-3，表示 0/90/180/270 度）",
+)
+async def get_rotation(request: Request, job_id: str):
+    """Get annotated page rotation angle."""
+    ctx = get_ctx(request)
+    rotation = get_annotate_rotation(ctx, job_id)
+    return ok(data={"job_id": job_id, "rotation": rotation})
+
+
+@router.put(
+    "/{job_id}/rotation",
+    summary="保存标注旋转角度",
+    response_description="保存标注页旋转角度（0-3，表示 0/90/180/270 度）",
+)
+async def save_rotation(request: Request, job_id: str):
+    """Save annotated page rotation angle."""
+    ctx = get_ctx(request)
+    payload = await request.json()
+    rotation = int(payload.get("rotation", 3)) % 4
+    save_annotate_rotation(ctx, job_id, rotation)
+    return ok(data={"job_id": job_id, "rotation": rotation})
 
 
 @router.get(

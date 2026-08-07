@@ -133,6 +133,35 @@ async def get_component_review(request: Request, job_id: str):
     return ok(**result)
 
 
+@router.get(
+    "/{job_id}/slot-review",
+    summary="获取仓位审核数据",
+    response_description="返回仓位审核页所需的任务信息和 ROI/Slot 列表",
+    responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def get_slot_review(request: Request, job_id: str):
+    """获取仓位审核数据（任务信息 + 检测到的仓位列表）."""
+    ctx = request.app.state.ctx
+    result = job_service.get_slot_review_view(ctx, job_id)
+    return ok(**result)
+
+
+@router.post(
+    "/{job_id}/slot-review",
+    summary="保存仓位审核结果",
+    response_description="返回保存后的 corrected_slot_summary.json 路径",
+    responses={404: {"description": "任务不存在"}, 400: {"description": "请求参数错误"}, 500: {"description": "服务器内部错误"}},
+)
+async def save_slot_review(request: Request, job_id: str):
+    """保存仓位审核数据（用户编辑后的 ROI/Slot 列表）."""
+    payload = await request.json()
+    rois = payload.get("rois", [])
+    decision = payload.get("decision", "corrected")
+    ctx = request.app.state.ctx
+    result = job_service.save_slot_review_view(ctx, job_id, rois, decision)
+    return ok(**result)
+
+
 @router.post(
     "/{job_id}/component-review",
     summary="保存元件审核结果",
@@ -177,15 +206,32 @@ async def get_component_result(request: Request, job_id: str):
 @router.post(
     "/{job_id}/detect-slot",
     summary="检测单个仓位元件",
-    response_description="返回指定仓位的元件检测结果",
+    response_description="MQ 启用时返回 task_id(queued),否则返回同步结果",
     responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}},
 )
 async def detect_single_slot(request: Request, job_id: str):
-    """检测单个仓位的元件."""
+    """检测单个仓位的元件.
+
+    MQ 路径: 调用 job_service.enqueue_component_detect_single 入队并返回 task_id.
+    同步路径(MQ 关闭或连接失败): 走原 detect_single_slot,返回同步结果.
+    """
     payload = await request.json()
     roi_index = payload.get("roi_index", 0)
     slot_index = payload.get("slot_index", 0)
     ctx = request.app.state.ctx
+    if job_service._is_mq_enabled(ctx):
+        try:
+            result = await job_service.enqueue_component_detect_single(
+                ctx, job_id, int(roi_index), int(slot_index)
+            )
+            return ok(**result)
+        except Exception as exc:
+            logger.warning(
+                "[detect-slot] MQ 入队失败, 回退同步路径: %s", exc
+            )
+            # 回退同步
+            result = job_service.detect_single_slot(ctx, job_id, roi_index, slot_index)
+            return ok(**result)
     result = job_service.detect_single_slot(ctx, job_id, roi_index, slot_index)
     return ok(**result)
 
@@ -193,14 +239,56 @@ async def detect_single_slot(request: Request, job_id: str):
 @router.post(
     "/{job_id}/detect-slots",
     summary="批量检测多个仓位元件",
-    response_description="返回所有仓位的元件检测结果",
+    response_description="MQ 启用时返回 task_id 数组,否则返回同步结果",
     responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}},
 )
 async def detect_multiple_slots(request: Request, job_id: str):
-    """批量检测多个仓位的元件，使用线程池并行执行."""
+    """批量检测多个仓位的元件.
+
+    MQ 路径: 每个 slot 独立入队,返回 task_id 数组.
+    同步路径: 沿用 ThreadPoolExecutor 并行执行.
+    """
     payload = await request.json()
     slots_to_detect = payload.get("slots", [])
     batch_size = payload.get("batch_size", 4)
     ctx = request.app.state.ctx
+    if job_service._is_mq_enabled(ctx):
+        try:
+            results = await job_service.enqueue_component_detect_batch(ctx, job_id, slots_to_detect)
+            return ok(data={"mode": "queued", "tasks": results})
+        except Exception as exc:
+            logger.warning(
+                "[detect-slots] MQ 入队失败, 回退同步路径: %s", exc
+            )
+            result = await job_service.detect_multiple_slots(
+                ctx, job_id, slots_to_detect, batch_size
+            )
+            return ok(**result)
     result = await job_service.detect_multiple_slots(ctx, job_id, slots_to_detect, batch_size)
     return ok(**result)
+
+
+@router.get(
+    "/{job_id}/detect-tasks/{task_id}",
+    summary="查询元件检测任务状态",
+    response_description="返回 task_id 的当前状态/结果/错误",
+    responses={404: {"description": "检测任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def get_component_detect_task(request: Request, job_id: str, task_id: str):
+    """按 task_id 查询检测任务状态(MQ 路径下前端轮询使用)."""
+    ctx = request.app.state.ctx
+    result = job_service.get_component_detect_task(ctx, job_id, task_id)
+    return ok(data=result)
+
+
+@router.post(
+    "/{job_id}/detect-tasks/{task_id}/cancel",
+    summary="取消元件检测任务",
+    response_description="把任务标记为 cancelled(若已进入 succeeded/failed 则直接返回当前状态)",
+    responses={404: {"description": "检测任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def cancel_component_detect_task(request: Request, job_id: str, task_id: str):
+    """可选能力: 取消一个尚未结束的检测任务."""
+    ctx = request.app.state.ctx
+    result = job_service.cancel_component_detect_task(ctx, job_id, task_id)
+    return ok(data=result)

@@ -875,6 +875,20 @@ class DoubaoAPIService:
                 matched_key = comp.get("matched_mapping_key", "").strip()
                 mapping_entry = None
 
+                # 规则（白名单精确匹配）：当 matched_key 是高频指示灯/单字符标识时，
+                # 强制用 matched_key 在映射表里做大小写无关的精确匹配，覆盖后续所有回退逻辑，
+                # 避免 LLM 把 "3" 错误匹配到键为 "1" 的条目。
+                _EXACT_KEY_WHITELIST = {"1", "2", "3", "4", "L.T.", "T", "H"}
+                if matched_key and matched_key.upper() in {k.upper() for k in _EXACT_KEY_WHITELIST}:
+                    for actual_key in component_mapping:
+                        if matched_key.strip().upper() == actual_key.strip().upper():
+                            mapping_entry = component_mapping[actual_key]
+                            matched_key = actual_key
+                            logger.info(
+                                f"fill_mapping_details 白名单精确匹配: matched_key='{matched_key}' -> 强制命中"
+                            )
+                            break
+
                 if matched_key and matched_key in component_mapping:
                     mapping_entry = component_mapping[matched_key]
                 elif matched_key:
@@ -1208,7 +1222,8 @@ class DoubaoAPIService:
         
         # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
         # 在备注中同时显示原始识别到的文字信息（如 L.T 等），过滤掉中文字符
-        original_text = comp.get("specification") or comp.get("line_name") or comp.get("id_text") or ""
+        # 注意：不要取 line_name，它是仓位级线路名（如 OUTGOING/MAIN），不是元件标识，会污染识别文字字段
+        original_text = comp.get("specification") or comp.get("id_text") or ""
         filtered_text = _filter_chinese_chars(original_text)
         if filtered_text:
             comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{filtered_text}，匹配：{matched_key}）"

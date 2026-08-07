@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import re
-from pathlib import Path
 
 from app.core.context import AppContext
 from app.core.exceptions import (
@@ -20,6 +19,7 @@ from app.core.exceptions import (
 )
 from app.core.logger import get_logger
 from app.repositories import get_job, update_job
+from app.utils import build_detection_id
 from app.services.component_match import (
     _normalize_component_text,
     _correct_slot_code,
@@ -184,9 +184,18 @@ def _process_detected_components(
         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
             any_slot_code_invalid = True
 
-        # 白底颜色标记：slot 级注解（默认'白底黑字'）总是追加到 review_reason 末尾（避免重复）
-        if slot_annotation and not review_reason.endswith(('白底红字', '白底橘字', '白底黑字')):
-            review_reason = (review_reason + '；' + slot_annotation) if review_reason else slot_annotation
+        # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
+        # 若 review_reason 中残留历史数据中包含 '白底红字/白底橘字/白底黑字' 后缀，
+        # 反向剥离以保持数据干净（向前兼容历史 corrected 文件）。
+        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+            if review_reason.endswith(legacy_tag):
+                review_reason = review_reason[: -len(legacy_tag)].rstrip('；').rstrip()
+            elif legacy_tag in review_reason:
+                review_reason = review_reason.replace('；' + legacy_tag, '').replace(legacy_tag, '').strip()
+
+        style_value = slot_annotation.strip() if slot_annotation else '白底黑字'
+        if style_value not in ('白底红字', '白底橘字', '白底黑字'):
+            style_value = '白底黑字'
 
         processed_components.append({
             "score": comp.get("confidence", 0.8),
@@ -201,6 +210,7 @@ def _process_detected_components(
             "id_text": id_text,
             "line_name": line_name,
             "specification": specification,
+            "style": style_value,
         })
 
     return processed_components, any_slot_code_invalid
@@ -217,6 +227,12 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
         slot_bbox_map = read_slot_bbox_map(slot_summary)
         slot_crop_map = read_slot_crop_map(slot_summary)
 
+        # slot_summary 中 roi 的 roi_id -> roi_png_path 映射,用于补齐 DB 路径缺失的 roi_png_path
+        slot_roi_png_by_id = {
+            str(roi.get("roi_id", "")): str(roi.get("roi_png_path", "") or "")
+            for roi in slot_summary.get("roi_results", [])
+        }
+
         rois = []
         component_roi_results = component_summary.get("roi_results", [])
 
@@ -224,7 +240,7 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
             for roi_entry in component_roi_results:
                 roi_id = str(roi_entry.get("roi_id", ""))
                 roi_index = roi_entry.get("roi_index", 1)
-                roi_png_path = roi_entry.get("roi_png_path", "")
+                roi_png_path = roi_entry.get("roi_png_path", "") or slot_roi_png_by_id.get(roi_id, "")
 
                 image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
 
@@ -244,6 +260,10 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                     ocr_text = ""
                     ocr_confidence = 0.0
 
+                    slot_style = str(slot_result.get("slot_annotation", "") or "").strip()
+                    if slot_style not in ('白底红字', '白底橘字', '白底黑字'):
+                        slot_style = '白底黑字'
+
                     components = []
                     for det in slot_result.get("detections", []):
                         det_bbox = det.get("bbox_px", [0, 0, 0, 0])
@@ -253,6 +273,11 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                             det_bbox[2] + x0,
                             det_bbox[3] + y0,
                         ]
+                        # 优先使用 detection 自身的 style 字段；若不存在则继承 slot 级注解；
+                        # 若都缺失则默认为'白底黑字'。
+                        det_style = str(det.get("style", "") or "").strip()
+                        if det_style not in ('白底红字', '白底橘字', '白底黑字'):
+                            det_style = slot_style
                         components.append({
                             "score": det.get("score", 0),
                             "bbox_px": global_bbox,
@@ -267,6 +292,7 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                             "id_text": det.get("id_text", ""),
                             "line_name": det.get("line_name", ""),
                             "specification": det.get("specification", ""),
+                            "style": det_style,
                         })
 
                     slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
@@ -332,7 +358,11 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
 
 
 def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
-    """保存元件审核结果，写入 corrected_component_summary.json 并生成 Excel."""
+    """保存元件审核结果:
+    1) 写出 corrected_component_summary.json(供 Excel 导出 + 前端回放)
+    2) 平铺 detections 到 component_detections 表(供 SQL 查询/聚合)
+    3) 更新 jobs.status=completed
+    """
     try:
         with ctx.session() as session:
             row = get_job(session, job_id)
@@ -340,19 +370,11 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
             raise NotFoundError(message="任务不存在")
 
         employee_id = row["employee_id"]
-        component_path = row.get("component_summary_path")
-        slot_path = row.get("slot_summary_path")
         created_at = row.get("created_at")
 
         job_root = ctx.job_root(employee_id, created_at, job_id)
         component_summary_dir = job_root / "component_yolo"
-
-        if component_path:
-            comp_path = Path(component_path)
-            if not comp_path.is_absolute():
-                comp_path = component_summary_dir / "component_summary.json"
-        else:
-            comp_path = component_summary_dir / "component_summary.json"
+        comp_path = component_summary_dir / "component_summary.json"
 
         if comp_path.exists():
             with open(comp_path, "r", encoding="utf-8") as f:
@@ -361,6 +383,9 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
             component_summary = {}
 
         component_summary["roi_results"] = []
+
+        # 同步收集用于双写到 component_detections 的扁平化记录
+        flat_detections: list[dict] = []
 
         for roi_entry in rois:
             roi_id = roi_entry.get("roi_id", "")
@@ -372,14 +397,23 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                 slot_id = slot.get("slot_id", "")
                 slot_index = slot.get("slot_index", 0)
 
+                slot_style = str(slot.get("slot_annotation", "") or "").strip()
+                if slot_style not in ('白底红字', '白底橘字', '白底黑字'):
+                    slot_style = '白底黑字'
+
                 detections = []
                 for comp in slot.get("components", []):
                     # 剔除未匹配到的元件，不写入 Excel 和更新后的数据文件
                     review_reason = comp.get("review_reason", "")
                     if "未匹配到" in review_reason:
                         continue
-                    detections.append({
-                        "detection_id": comp.get("detection_id", f"{slot_id}_det_{len(detections):03d}"),
+                    # style 字段：元件级优先，回退到 slot 级；非法值归一为'白底黑字'
+                    comp_style = str(comp.get("style", "") or "").strip()
+                    if comp_style not in ('白底红字', '白底橘字', '白底黑字'):
+                        comp_style = slot_style
+                    detection_id = build_detection_id(slot_id, len(detections))
+                    detection_record = {
+                        "detection_id": detection_id,
                         "bbox_2d": comp.get("bbox_2d", [0.0, 0.0, 0.0, 0.0]),
                         "bbox_px": comp.get("bbox_px", [0, 0, 0, 0]),
                         "score": comp.get("score", 1.0),
@@ -394,6 +428,26 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                         "top_left_corner": comp.get("top_left_corner", ""),
                         "top_right_corner": comp.get("top_right_corner", ""),
                         "review_reason": comp.get("review_reason", ""),
+                        "style": comp_style,
+                    }
+                    detections.append(detection_record)
+
+                    # 平铺用于双写 DB;Excel 导出仅依赖 JSON,DB 字段冗余写即可
+                    flat_detections.append({
+                        "job_id": job_id,
+                        "slot_id": slot_id,
+                        "detection_id": detection_id,
+                        "score": detection_record["score"],
+                        "id_text": detection_record["id_text"],
+                        "specification": detection_record["specification"],
+                        "line1": detection_record["line1"],
+                        "line2": detection_record["line2"],
+                        "line3": detection_record["line3"],
+                        "line4": detection_record["line4"],
+                        "top_left_corner": detection_record["top_left_corner"],
+                        "top_right_corner": detection_record["top_right_corner"],
+                        "review_reason": detection_record["review_reason"],
+                        "style": comp_style,
                     })
 
                 slot_results.append({
@@ -401,6 +455,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     "slot_index": slot_index,
                     "component_count": len(detections),
                     "detections": detections,
+                    "slot_annotation": slot_style,
                 })
 
             component_summary["roi_results"].append({
@@ -415,15 +470,10 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
         with open(corrected_path, "w", encoding="utf-8") as f:
             json.dump(component_summary, f, ensure_ascii=False, indent=2)
 
+        # 仓位摘要路径:不再依赖 jobs.slot_summary_path(已删除),直接按约定路径读取
         slot_summary = {}
         slot_summary_dir = job_root / "slot_yolo"
-        if slot_path:
-            slot_summary_path = Path(slot_path)
-            if not slot_summary_path.is_absolute():
-                slot_summary_path = slot_summary_dir / "slot_summary.json"
-        else:
-            slot_summary_path = slot_summary_dir / "slot_summary.json"
-
+        slot_summary_path = slot_summary_dir / "slot_summary.json"
         if slot_summary_path.exists():
             with open(slot_summary_path, "r", encoding="utf-8") as f:
                 slot_summary = json.load(f)
@@ -435,8 +485,27 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
 
         generate_excel(ctx, row, job_root / "manifest.json", slot_summary, component_summary)
 
+        # 双写:component_detections + jobs.status=completed
+        from app.repositories import (
+            bulk_upsert as repo_bulk_upsert,
+            update_job as repo_update_job,
+        )
         with ctx.session() as session:
-            update_job(session, job_id, status="completed", component_summary_path=str(corrected_path))
+            upserted = 0
+            if flat_detections:
+                try:
+                    upserted = repo_bulk_upsert(session, flat_detections)
+                    logger.info(
+                        "save_component_review 双写 DB: job_id=%s detections=%d",
+                        job_id, upserted,
+                    )
+                except Exception as db_exc:
+                    # DB 写入失败不影响 JSON/Excel 落盘,只记录告警
+                    logger.error(
+                        "save_component_review 双写 DB 失败(不影响 JSON/Excel): job_id=%s err=%s",
+                        job_id, db_exc,
+                    )
+            repo_update_job(session, job_id, status="completed")
 
         return {"data": {"status": "ok", "job_id": job_id, "corrected_path": str(corrected_path)}}
     except (NotFoundError, BadRequestError, DatabaseError):

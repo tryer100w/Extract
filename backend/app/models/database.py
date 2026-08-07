@@ -15,9 +15,6 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.jobs (
     status TEXT NOT NULL,
     page_count INTEGER NOT NULL,
     manifest_path TEXT,
-    slot_summary_path TEXT,
-    component_summary_path TEXT,
-    ocr_summary_path TEXT,
     excel_path TEXT,
     preview_dpi INTEGER NOT NULL,
     export_dpi INTEGER NOT NULL,
@@ -57,6 +54,91 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.component_mappings (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 元件检测明细表(2026-08-06 迁库). 建表 SQL 同步见 docs/DB_MIGRATION_component_detections.md.
+-- 字段类型已对齐 alter.md 实际库(VARCHAR(64)/NOT NULL DEFAULT ''),非空字段不能省略.
+CREATE SEQUENCE IF NOT EXISTS cabinet_extra.component_detections_id_seq;
+
+CREATE TABLE IF NOT EXISTS cabinet_extra.component_detections (
+    id               INTEGER NOT NULL DEFAULT nextval('cabinet_extra.component_detections_id_seq'::regclass) PRIMARY KEY,
+    job_id           VARCHAR(64)  NOT NULL,
+    slot_id          VARCHAR(128) NOT NULL,
+    detection_id     VARCHAR(64)  NOT NULL UNIQUE,
+    score            DOUBLE PRECISION,
+    id_text          VARCHAR(64)  NOT NULL DEFAULT '',
+    specification    VARCHAR(64)  NOT NULL DEFAULT '',
+    line1            VARCHAR(64)  NOT NULL DEFAULT '',
+    line2            VARCHAR(64)  NOT NULL DEFAULT '',
+    line3            VARCHAR(64)  NOT NULL DEFAULT '',
+    line4            VARCHAR(64)  NOT NULL DEFAULT '',
+    top_left_corner  VARCHAR(32)  NOT NULL DEFAULT '',
+    top_right_corner VARCHAR(32)  NOT NULL DEFAULT '',
+    review_reason    VARCHAR(64)  NOT NULL DEFAULT '',
+    style            VARCHAR(16)  NOT NULL DEFAULT '白底黑字'
+                    CHECK (style IN ('白底红字', '白底橘字', '白底黑字')),
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_component_detections_job_id
+    ON cabinet_extra.component_detections(job_id);
+CREATE INDEX IF NOT EXISTS idx_component_detections_slot_id
+    ON cabinet_extra.component_detections(job_id, slot_id);
+
+-- 仓位检测明细表(2026-08-06 迁库). 建表 SQL 同步见 docs/DB_MIGRATION_slot_detections.md.
+CREATE SEQUENCE IF NOT EXISTS cabinet_extra.slot_detections_id_seq;
+
+CREATE TABLE IF NOT EXISTS cabinet_extra.slot_detections (
+    id            INTEGER       NOT NULL DEFAULT nextval('cabinet_extra.slot_detections_id_seq'::regclass) PRIMARY KEY,
+    job_id        VARCHAR(64)   NOT NULL,
+    roi_id        VARCHAR(128)  NOT NULL,
+    slot_index    INTEGER       NOT NULL,
+    version       VARCHAR(16)   NOT NULL DEFAULT 'raw'
+                  CHECK (version IN ('raw', 'corrected', 'decision')),
+    bbox_x0       INTEGER       NOT NULL,
+    bbox_y0       INTEGER       NOT NULL,
+    bbox_x1       INTEGER       NOT NULL,
+    bbox_y1       INTEGER       NOT NULL,
+    confidence    DOUBLE PRECISION
+                  CHECK (confidence IS NULL OR (confidence >= 0 AND confidence <= 1)),
+    source_label  VARCHAR(64),
+    slot_crop_path VARCHAR(256),
+    decision      VARCHAR(16)
+                  CHECK (decision IS NULL OR decision IN ('approved', 'rejected', 'modified')),
+    page_index    INTEGER,
+    page_number   INTEGER,
+    created_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at    TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT slot_detections_unique UNIQUE (job_id, roi_id, slot_index, version),
+    CONSTRAINT slot_detections_bbox_check CHECK (bbox_x1 > bbox_x0 AND bbox_y1 > bbox_y0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_slot_detections_job_id
+    ON cabinet_extra.slot_detections(job_id);
+CREATE INDEX IF NOT EXISTS idx_slot_detections_job_version
+    ON cabinet_extra.slot_detections(job_id, version);
+
+-- 元件检测任务表(MQ 异步化). UUID4 hex task_id,状态机 queued/running/succeeded/failed/cancelled.
+CREATE TABLE IF NOT EXISTS cabinet_extra.component_detection_tasks (
+    id            SERIAL PRIMARY KEY,
+    task_id       VARCHAR(64) NOT NULL UNIQUE,
+    job_id        VARCHAR(64) NOT NULL,
+    roi_index     INTEGER     NOT NULL,
+    slot_index    INTEGER     NOT NULL,
+    status        VARCHAR(16) NOT NULL DEFAULT 'queued'
+                  CHECK (status IN ('queued', 'running', 'succeeded', 'failed', 'cancelled')),
+    payload       JSONB,
+    result_summary JSONB,
+    error_message TEXT,
+    queued_at     TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    started_at    TIMESTAMP WITH TIME ZONE,
+    finished_at   TIMESTAMP WITH TIME ZONE
+);
+
+CREATE INDEX IF NOT EXISTS idx_component_detection_tasks_job_id
+    ON cabinet_extra.component_detection_tasks(job_id);
+CREATE INDEX IF NOT EXISTS idx_component_detection_tasks_status
+    ON cabinet_extra.component_detection_tasks(status);
 """
 
 JOB_STATUS_OPTIONS = [
@@ -70,6 +152,7 @@ JOB_STATUS_OPTIONS = [
     "processing_component_yolo",
     "processing_ocr",
     "waiting_component_review",
+    "detect_queued",
     "processing_excel",
     "completed",
     "failed",
