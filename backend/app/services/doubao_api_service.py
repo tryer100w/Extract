@@ -535,10 +535,7 @@ class DoubaoAPIService:
    - 单字符元件（1、2、3、4、N、E、H、T、L、R、S、O、P 等）和多字符元件（如L1、L2、L3、H1、T1）是独立条目，必须按视觉识别到的实际字符精确匹配，不得相互替代。
 18. 单字符优先规则：当元件旁只显示一个字符时，该字符就是完整的元件标识，不要因为旁边有L1/L2/L3等同组元件就自动推断成"L"+数字的组合。L1/L2/L3 的匹配需要元件旁明确出现"L+数字"的组合文字（如"L1"），单独出现"1"不构成L1的匹配依据。
 19. 单独的文字"M"不是元件标识（不要把"M"作为独立元件返回）。如必须需要"M"组合（如"MCCB"、"M/SW"等），需要元件旁明确出现"MCCB"或"M/SW"等完整文字才能返回。
-20. has_independent_slot 字段（重要）：仅对 DPA、MPA、CVM、DPM 这 4 类仪表/电表元件生效。
-    - 当元件正下方/元件内部独立识别到 `#数字+字母` 格式的仓号时，has_independent_slot=true，并填入该仓号；
-    - 当元件正下方/元件内部均无独立仓号（top_left_corner 仅回退为仓位公共仓号）时，has_independent_slot=false，且**不要把该元件返回到 results/components 中**（后端会直接过滤掉）；
-    - 仅 DPA/MPA/CVM/DPM 这 4 类元件受此过滤规则影响，其他元件即使无独立仓号也应正常返回（has_independent_slot 字段对它们填 false 或 true 都可，后端不处理）。
+20. 顶层字段 slot_common_code（重要）：这是该仓位**公共仓号**——指仓位图片**右下角**的仓号（如#1H、#13G），**所有元件共享**的仓号。请从图片右下角识别并填入；如果右下角没有可识别的'#数字+字母'格式仓号则填空字符串。后端会用该值与每个元件的 top_left_corner 对比：若 DPA/MPA/CVM/DPM 这 4 类仪表/电表元件的 top_left_corner == slot_common_code（即只是公共仓号回退、没有独立仓号），后端会自动过滤掉不写入结果；其他类型元件不受此对比影响。**因此：必须如实填写 slot_common_code**，不要照搬其它元件的 top_left_corner。
 
 {extra_hint}
 {mapping_text}
@@ -557,7 +554,6 @@ class DoubaoAPIService:
       "line4": "",
       "matched_mapping_key": "匹配到的映射表文字信息（如'630A 4 POLE MCCB'，未匹配则为空字符串）",
       "top_left_corner": "仓号。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母",
-      "has_independent_slot": "布尔值(true/false)，表示 top_left_corner 是否由该元件正下方/内部独立识别到的仓号。true 表示元件有独立仓号；false 表示元件正下方/内部均未识别到独立仓号（top_left_corner 仅是仓位公共仓号的回退）",
       "top_right_corner": "线路编号标识。检查仓位图片正上方或正下方中间位置，如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；否则为空字符串",
       "confidence": 置信度(0-1),
       "review_reason": "说明该元件是否在元件映射表中找到匹配，如'已在元件映射表中找到匹配（文字信息：xxx）'或'未在元件映射表中找到匹配'"
@@ -565,7 +561,8 @@ class DoubaoAPIService:
   ],
   "total_components": 元件总数,
   "recognized": true/false,
-  "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'"
+  "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'",
+  "slot_common_code": "该仓位公共仓号，即仓位图片右下角'#数字+字母'格式的仓号（如'#1H'、'#13G'）。如果右下角无法识别则填空字符串"
 }}
 
 字段说明：
@@ -765,10 +762,7 @@ class DoubaoAPIService:
 13. 没有文字标识的纯几何符号（如孤立的空心圆、实心圆、方块、线条等）不是元件，不要识别为元件。元件必须能辨识出文字信息（编号、名称、规格等），仅有几何形状但无可识别文字的不应输出。
 14. 必须在元件旁或元件内能识别到文字信息，才认定为元件。图片中常见的断路器开关符号（空心圆带斜线）若无文字标识不应输出。
 15. 单独的文字"M"不是元件标识（不要把"M"作为独立元件返回）。如必须需要"M"组合（如"MCCB"、"M/SW"等），需要元件旁明确出现"MCCB"或"M/SW"等完整文字才能返回。
-16. has_independent_slot 字段（重要）：仅对 DPA、MPA、CVM、DPM 这 4 类仪表/电表元件生效。
-    - 当元件正下方/元件内部独立识别到 `#数字+字母` 格式的仓号时，has_independent_slot=true，并填入该仓号；
-    - 当元件正下方/元件内部均无独立仓号（top_left_corner 仅回退为仓位公共仓号）时，has_independent_slot=false，且**不要把该元件返回到 results/components 中**（后端会直接过滤掉）；
-    - 仅 DPA/MPA/CVM/DPM 这 4 类元件受此过滤规则影响，其他元件即使无独立仓号也应正常返回（has_independent_slot 字段对它们填 false 或 true 都可，后端不处理）。
+16. 顶层字段 slot_common_code（重要）：这是该仓位**公共仓号**——指仓位图片**右下角**的仓号（如#1H、#13G），**所有元件共享**的仓号。请从图片右下角识别并填入；如果右下角没有可识别的'#数字+字母'格式仓号则填空字符串。后端会用该值与每个元件的 top_left_corner 对比：若 DPA/MPA/CVM/DPM 这 4 类仪表/电表元件的 top_left_corner == slot_common_code（即只是公共仓号回退、没有独立仓号），后端会自动过滤掉不写入结果；其他类型元件不受此对比影响。**因此：必须如实填写 slot_common_code**，不要照搬其它元件的 top_left_corner。
 {mapping_text}
 
 请严格按照以下JSON格式返回结果，不要包含任何额外的解释或markdown格式：
@@ -788,7 +782,6 @@ class DoubaoAPIService:
           "line4": "",
           "matched_mapping_key": "匹配到的映射表文字信息，未匹配则为空字符串",
           "top_left_corner": "仓号。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母",
-          "has_independent_slot": "布尔值(true/false)，表示 top_left_corner 是否由该元件正下方/内部独立识别到的仓号。true 表示元件有独立仓号；false 表示元件正下方/内部均未识别到独立仓号（top_left_corner 仅是仓位公共仓号的回退）",
           "top_right_corner": "线路名字段暂时不使用，固定返回空字符串",
           "confidence": 置信度(0-1),
           "review_reason": "说明该元件是否在元件映射表中找到匹配"
@@ -796,7 +789,8 @@ class DoubaoAPIService:
       ],
       "total_components": 元件总数,
       "recognized": true/false,
-      "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'"
+      "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'",
+      "slot_common_code": "该仓位公共仓号，即仓位图片右下角'#数字+字母'格式的仓号（如'#1H'、'#13G'）。如果右下角无法识别则填空字符串"
     }}
   ]
 }}

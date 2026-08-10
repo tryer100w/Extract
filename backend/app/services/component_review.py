@@ -62,6 +62,7 @@ def _process_detected_components(
     api_provider: str,
     slot_annotation: str = "",
     jobs_style: str = "白底黑字",
+    slot_common_code: str = "",
 ) -> tuple:
     """处理检测到的元件列表：执行映射匹配、填充字段、格式化输出.
 
@@ -69,6 +70,9 @@ def _process_detected_components(
       - jobs_style: 用户上传时选择的基色（jobs.style），用于把 LLM 的
         slot_annotation '是否含三角+R' 信号翻译成最终落库枚举。
         合法值: '白底黑字' / '黑底白字',其他视为 '白底黑字'。
+      - slot_common_code: 该仓位图片右下角的公共仓号（LLM 顶层字段 slot_common_code）。
+        若 DPA/MPA/CVM/DPM 元件的 top_left_corner 与之相同（即只是回退为公共仓号、
+        没有独立仓号），则过滤掉不写入结果。
 
     返回 (processed_components, any_slot_code_invalid)：
     - processed_components: 处理后的元件列表
@@ -195,28 +199,21 @@ def _process_detected_components(
             any_slot_code_invalid = True
 
         # DPA / MPA / CVM / DPM 仪表/电表元件过滤：
-        # 仅当 LLM 标注 has_independent_slot=false（即元件正下方/内部未识别到独立仓号、
-        # top_left_corner 仅是仓位公共仓号的回退）时，过滤掉该元件，不写入结果。
-        # 其它元件不受此规则影响。
-        has_independent_slot_raw = comp.get("has_independent_slot", None)
-        if isinstance(has_independent_slot_raw, bool):
-            has_independent_slot = has_independent_slot_raw
-        elif isinstance(has_independent_slot_raw, str):
-            has_independent_slot = has_independent_slot_raw.strip().lower() in ("true", "1", "yes")
-        else:
-            has_independent_slot = True  # 缺省视为 true（保守：不过滤）
-        # 元件识别：DPA/MPA/CVM/DPM 大小写不敏感匹配 id_text / matched_mapping_key
-        # （元件本身标识，不含 specification，避免 "F/SW with MPA control" 类 spec 误判）
-        type_keys = ("id_text", "matched_mapping_key")
+        # 若元件的 top_left_corner 等于该仓位的公共仓号（slot_common_code），
+        # 说明该元件没有独立仓号（只是回退），则过滤掉不写入结果。
+        # 其它元件不受此规则影响；slot_common_code 为空时也视为无可比对的公共仓号，
+        # 不过滤（保守）。
         comp_type_tokens = " ".join(
-            (comp.get(k, "") or "").strip().upper() for k in type_keys
+            (comp.get(k, "") or "").strip().upper() for k in ("id_text", "matched_mapping_key")
         )
         is_meter = any(token in comp_type_tokens for token in ("DPA", "MPA", "CVM", "DPM"))
-        if is_meter and not has_independent_slot:
+        slot_common_norm = _correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
+        if is_meter and slot_common_norm and top_left_corner and top_left_corner == slot_common_norm:
             logger.info(
-                "过滤无独立仓号的仪表元件: slot=%s id_text=%s spec=%s matched=%s",
+                "过滤仓号等于公共仓号的仪表元件: slot=%s id_text=%s spec=%s matched=%s common=%s",
                 top_left_corner, id_text, specification,
                 (comp.get("matched_mapping_key", "") or "").strip(),
+                slot_common_norm,
             )
             continue
 

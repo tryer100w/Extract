@@ -189,8 +189,10 @@ def detect_single_slot(
                 slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                 if not slot_annotation:
                     slot_annotation = '无'
+                slot_common_code = str(slot_result.get("slot_common_code", "") or "").strip()
                 processed_components, any_invalid = _process_detected_components(
-                    components, component_mapping, api_provider, slot_annotation, jobs_style
+                    components, component_mapping, api_provider, slot_annotation, jobs_style,
+                    slot_common_code=slot_common_code,
                 )
                 if not any_invalid:
                     break
@@ -211,7 +213,11 @@ def detect_single_slot(
                 }
             components = result.get("components", [])
             slot_annotation = ""
-            processed_components, _ = _process_detected_components(components, component_mapping, api_provider, slot_annotation, jobs_style)
+            slot_common_code = str(result.get("slot_common_code", "") or "").strip()
+            processed_components, _ = _process_detected_components(
+                components, component_mapping, api_provider, slot_annotation, jobs_style,
+                slot_common_code=slot_common_code,
+            )
 
         logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
 
@@ -398,6 +404,7 @@ async def detect_multiple_slots(
                     slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                     if not slot_annotation:
                         slot_annotation = '无'
+                    slot_common_code_multi = str(slot_result.get("slot_common_code", "") or "").strip()
 
                     # 仓号无效：不占用当前线程原地重试，标记后由批量检测统一调用单仓位检测重试
                     if any_invalid:
@@ -408,6 +415,7 @@ async def detect_multiple_slots(
                             "slot_id": slot_id,
                             "components": components,
                             "slot_annotation": slot_annotation,
+                            "slot_common_code": slot_common_code_multi,
                             "retry_required": True,
                         }
                 else:
@@ -425,6 +433,7 @@ async def detect_multiple_slots(
                         }
                     components = result.get("components", [])
                     slot_annotation = '无'
+                    slot_common_code_multi = str(result.get("slot_common_code", "") or "").strip()
 
                     # 仓号校正
                     for comp in components:
@@ -436,8 +445,27 @@ async def detect_multiple_slots(
                     # top_left_corner 回退为 id_text
                     for comp in components:
                         tlc = comp.get("top_left_corner", "").strip()
-                        if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
+                        if not tlc or not re.match(r'^\u0023\d+[A-Za-z]$', tlc):
                             comp["top_left_corner"] = comp.get("id_text", "")
+
+                    # DPA/MPA/CVM/DPM 仪表元件过滤：top_left_corner 等于公共仓号时跳过
+                    if slot_common_code_multi:
+                        slot_common_norm = _correct_slot_code(slot_common_code_multi)
+                        kept = []
+                        for comp in components:
+                            _type_text = " ".join(
+                                (comp.get(k, "") or "").strip().upper()
+                                for k in ("id_text", "matched_mapping_key")
+                            )
+                            tlc = (comp.get("top_left_corner", "") or "").strip()
+                            if any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM")) and tlc == slot_common_norm:
+                                logger.info(
+                                    f"detect_multiple_slots 过滤仓号等于公共仓号的仪表元件: slot={slot_id} "
+                                    f"tlc={tlc} id={comp.get('id_text')} matched={comp.get('matched_mapping_key', '')} common={slot_common_norm}"
+                                )
+                                continue
+                            kept.append(comp)
+                        components = kept
 
                 # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
                 # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
@@ -467,6 +495,7 @@ async def detect_multiple_slots(
                     "slot_id": slot_id,
                     "components": components,
                     "slot_annotation": slot_annotation,
+                    "slot_common_code": slot_common_code_multi,
                 }
             except Exception as e:
                 logger.error(
@@ -495,6 +524,7 @@ async def detect_multiple_slots(
                     "slot_id": slot_id,
                     "components": data.get("components", []),
                     "slot_annotation": data.get("slot_annotation", ""),
+                    "slot_common_code": data.get("slot_common_code", ""),
                     "error": data.get("error", ""),
                 }
             except Exception as e:
@@ -803,23 +833,24 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
                             slot_code_invalid = True
 
-                        # DPA/MPA/CVM/DPM 仪表元件过滤：has_independent_slot=false 时跳过
-                        # （元件正下方/内部未识别到独立仓号，仅为公共仓号回退）
-                        _his_raw = comp.get("has_independent_slot", None)
-                        if isinstance(_his_raw, bool):
-                            _his = _his_raw
-                        elif isinstance(_his_raw, str):
-                            _his = _his_raw.strip().lower() in ("true", "1", "yes")
-                        else:
-                            _his = True
+                        # DPA/MPA/CVM/DPM 仪表元件过滤：
+                        # 元件的 top_left_corner 等于该仓位公共仓号（slot_common_code）时跳过
+                        # （只是回退为公共仓号，没有独立仓号）
                         _type_text = " ".join(
                             (comp.get(k, "") or "").strip().upper()
                             for k in ("id_text", "matched_mapping_key")
                         )
-                        if any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM")) and not _his:
+                        _pipeline_slot_common = (result.get("slot_common_code", "") or "").strip()
+                        if (
+                            any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM"))
+                            and _pipeline_slot_common
+                            and top_left_corner
+                            and top_left_corner == _pipeline_slot_common
+                        ):
                             logger.info(
-                                f"pipeline 过滤无独立仓号的仪表元件: slot={slot_id} "
-                                f"id_text={id_text} spec={specification} matched={comp.get('matched_mapping_key', '')}"
+                                f"pipeline 过滤仓号等于公共仓号的仪表元件: slot={slot_id} "
+                                f"id_text={id_text} spec={specification} matched={comp.get('matched_mapping_key', '')} "
+                                f"common={_pipeline_slot_common}"
                             )
                             continue
 
