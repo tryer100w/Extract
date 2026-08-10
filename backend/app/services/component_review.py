@@ -307,9 +307,28 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                     # slot 级注解: 旧版是 LLM 输出的 3 枚举事实信号,新版翻译成 4 枚举最终值
                     slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                     slot_style = _resolve_final_style(jobs_style, slot_annotation)
+                    # 公共仓号：用于 DPA/MPA/CVM/DPM 元件过滤（tlc==common 则过滤）
+                    slot_common_code = str(slot_result.get("slot_common_code", "") or "").strip()
 
                     components = []
                     for det in slot_result.get("detections", []):
+                        # DPA/MPA/CVM/DPM 元件过滤：top_left_corner 等于公共仓号则跳过
+                        det_type_tokens = " ".join(
+                            (det.get(k, "") or "").strip().upper()
+                            for k in ("id_text", "matched_mapping_key")
+                        )
+                        det_tlc = str(det.get("top_left_corner", "") or "").strip()
+                        if slot_common_code and any(t in det_type_tokens for t in ("DPA", "MPA", "CVM", "DPM")):
+                            slot_common_norm = _correct_slot_code(slot_common_code)
+                            det_tlc_norm = _correct_slot_code(det_tlc)
+                            if det_tlc_norm and det_tlc_norm == slot_common_norm:
+                                logger.info(
+                                    "get_component_review_data 过滤仓号等于公共仓号的仪表元件: "
+                                    "slot=%s id=%s tlc=%s common=%s",
+                                    slot_id, det.get("id_text", ""), det_tlc, slot_common_norm,
+                                )
+                                continue
+
                         det_bbox = det.get("bbox_px", [0, 0, 0, 0])
                         global_bbox = [
                             det_bbox[0] + x0,
@@ -444,6 +463,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                 slot_index = slot.get("slot_index", 0)
 
                 slot_style = _resolve_final_style(jobs_style, str(slot.get("slot_annotation", "") or "").strip())
+                slot_common_code_save = str(slot.get("slot_common_code", "") or "").strip()
 
                 detections = []
                 for comp in slot.get("components", []):
@@ -451,6 +471,22 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     review_reason = comp.get("review_reason", "")
                     if "未匹配到" in review_reason:
                         continue
+                    # DPA/MPA/CVM/DPM 元件过滤：top_left_corner 等于公共仓号则跳过
+                    comp_type_tokens = " ".join(
+                        (comp.get(k, "") or "").strip().upper()
+                        for k in ("id_text", "matched_mapping_key")
+                    )
+                    comp_tlc = str(comp.get("top_left_corner", "") or "").strip()
+                    if slot_common_code_save and any(t in comp_type_tokens for t in ("DPA", "MPA", "CVM", "DPM")):
+                        slot_common_norm_save = _correct_slot_code(slot_common_code_save)
+                        comp_tlc_norm = _correct_slot_code(comp_tlc)
+                        if comp_tlc_norm and comp_tlc_norm == slot_common_norm_save:
+                            logger.info(
+                                "save_component_review 过滤仓号等于公共仓号的仪表元件: "
+                                "slot=%s id=%s tlc=%s common=%s",
+                                slot_id, comp.get("id_text", ""), comp_tlc, slot_common_norm_save,
+                            )
+                            continue
                     # style 字段：元件级优先，回退到 slot 级；非法/方向不符的历史残留归一为基色默认
                     comp_style = str(comp.get("style", "") or "").strip()
                     if comp_style not in _STYLE_VALUES or not _style_matches_base(comp_style, jobs_style):
@@ -500,6 +536,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     "component_count": len(detections),
                     "detections": detections,
                     "slot_annotation": slot_style,
+                    "slot_common_code": slot_common_code_save,
                 })
 
             component_summary["roi_results"].append({
