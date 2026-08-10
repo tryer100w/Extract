@@ -34,6 +34,13 @@
           </el-upload>
         </el-form-item>
 
+        <el-form-item label="风格">
+          <el-radio-group v-model="form.style">
+            <el-radio-button value="白底">白底</el-radio-button>
+            <el-radio-button value="白字">白字</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+
         <el-form-item>
           <el-button type="success" :loading="uploading" @click="handleUpload">
             上传并开始处理
@@ -58,7 +65,8 @@ const form = reactive({
   employeeId: '',
   projectNumber: '',
   cabinetName: '',
-  file: null
+  file: null,
+  style: '白底'
 })
 
 const handleFileChange = (file) => {
@@ -84,6 +92,7 @@ const handleUpload = async () => {
   formData.append('employee_id', form.employeeId)
   formData.append('project_number', form.projectNumber)
   formData.append('cabinet_name', form.cabinetName)
+  formData.append('style', form.style)
   formData.append('pdf_file', form.file)
 
   uploading.value = true
