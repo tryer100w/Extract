@@ -508,6 +508,64 @@ def read_slot_bbox_map(slot_summary: dict) -> dict:
     return slot_bbox_map
 
 
+# ===== 元件风格(style)映射公共逻辑 =====
+# 落库 style 枚举白名单(jobs.style / component_detections.style 共用)。
+# 含 4 个最终枚举,白底橘字已被收敛删除(用户选择"不区分 O,仅区分 R")。
+_STYLE_VALUES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
+
+
+def _normalize_jobs_style(style: str) -> str:
+    """归一 jobs.style 基色,非法值视为默认 '白底黑字'."""
+    style = (style or "").strip()
+    if style in ("白底黑字", "黑底白字"):
+        return style
+    return "白底黑字"
+
+
+def _style_matches_base(style: str, jobs_style: str) -> bool:
+    """校验 style 枚举方向是否与 jobs.style 基色一致.
+
+    白底基色(jobs_style='白底黑字')只接受 白底* (白底红字/白底黑字);
+    黑底基色(jobs_style='黑底白字')只接受 红底*/黑底* (红底白字/黑底白字).
+    用于拦截历史数据中方向不符的残留枚举(如黑底白字任务里遗留的 '白底红字').
+    """
+    base = _normalize_jobs_style(jobs_style)
+    is_white_base = style in ("白底红字", "白底黑字")
+    if base == "黑底白字":
+        return not is_white_base
+    return is_white_base
+
+
+def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
+    """根据 jobs.style 基色 + LLM 的 slot_annotation 输出翻译最终 style.
+
+    LLM 输出格式:
+      - 推荐:'有' / '无' 标志(只判断是否有三角+R)
+      - 兼容:4 枚举(白底红字/白底黑字/红底白字/黑底白字),按"含三角+R 语义"降级:
+        含红字语义(白底红字/红底白字)→ 视为'有';否则视为'无'
+      - 非法/缺失 → 视为'无'
+
+    最终 4 枚举由 jobs.style 基色翻译:
+      - 基色 黑底白字: 有三角+R → '红底白字'; 无 → '黑底白字'
+      - 基色 白底黑字: 有三角+R → '白底红字'; 无 → '白底黑字'
+    """
+    base = _normalize_jobs_style(jobs_style)
+    red_value, default_value = ("红底白字", "黑底白字") if base == "黑底白字" else ("白底红字", "白底黑字")
+
+    ann = (slot_annotation or "").strip()
+    # 规范'有'/'无'标志
+    if ann == "有":
+        return red_value
+    if ann == "无":
+        return default_value
+    # LLM 偶尔按旧习惯输出 4 枚举:按"含三角+R"语义降级,颜色信息丢弃
+    if ann in _STYLE_VALUES:
+        if ann in ("白底红字", "红底白字"):
+            return red_value
+        return default_value
+    return default_value
+
+
 __all__ = [
     "_normalize_component_text",
     "_simplify_specification",
@@ -519,4 +577,8 @@ __all__ = [
     "read_slot_summary",
     "read_slot_crop_map",
     "read_slot_bbox_map",
+    "_STYLE_VALUES",
+    "_normalize_jobs_style",
+    "_style_matches_base",
+    "_resolve_final_style",
 ]

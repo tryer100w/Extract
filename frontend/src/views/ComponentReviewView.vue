@@ -160,8 +160,9 @@
         <el-form-item label="风格">
           <el-select v-model="editComponentForm.style" placeholder="请选择风格" clearable>
             <el-option label="白底红字" value="白底红字" />
-            <el-option label="白底橘字" value="白底橘字" />
             <el-option label="白底黑字" value="白底黑字" />
+            <el-option label="红底白字" value="红底白字" />
+            <el-option label="黑底白字" value="黑底白字" />
           </el-select>
         </el-form-item>
         <el-form-item label="审核备注">

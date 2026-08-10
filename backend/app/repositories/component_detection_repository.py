@@ -16,8 +16,8 @@ from app.core.logger import get_logger
 logger = get_logger(__name__)
 
 
-# 元件级合法 style 值(与 DB CHECK 约束一致)
-_VALID_STYLES = ("白底红字", "白底橘字", "白底黑字")
+# 元件级合法 style 值(与 DB CHECK 约束一致,4 枚举;白底橘字已被收敛删除)
+_VALID_STYLES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
 _DEFAULT_STYLE = "白底黑字"
 
 

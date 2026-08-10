@@ -780,8 +780,8 @@ WHERE job_id = :job_id GROUP BY slot_id;
 | `line1` / `line2` / `line3` / `line4` | VARCHAR(64) | NOT NULL, DEFAULT '' | 元件行内容 |
 | `top_left_corner` | VARCHAR(32) | NOT NULL, DEFAULT '' | 左上角（如仓号 `#1H`） |
 | `top_right_corner` | VARCHAR(32) | NOT NULL, DEFAULT '' | 右上角（如 `T1F01`） |
-| `review_reason` | VARCHAR(64) | NOT NULL, DEFAULT '' | 审核备注（不含 `白底红字`/`白底橘字`/`白底黑字` 字样） |
-| `style` | VARCHAR(16) | NOT NULL, DEFAULT `'白底黑字'`, CHECK (`style IN ('白底红字','白底橘字','白底黑字')`) | 元件风格标记 |
+| `review_reason` | VARCHAR(64) | NOT NULL, DEFAULT '' | 审核备注（不含 `白底红字`/`白底黑字`/`红底白字`/`黑底白字` 字样） |
+| `style` | VARCHAR(16) | NOT NULL, DEFAULT `'白底黑字'`, CHECK (`style IN ('白底红字','白底黑字','红底白字','黑底白字')`) | 元件风格标记（由 jobs.style 基色 + slot_annotation 的'有/无三角R'标志映射） |
 | `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 创建时间 |
 | `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT CURRENT_TIMESTAMP | 更新时间 |
 
@@ -1104,6 +1104,18 @@ python scripts/backfill_slot_detections.py --apply
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-10 (style 字段修复 + LLM 与基色解耦)
+
+- **根因**：黑底白字基色任务被识别为 `白底红字`，因 LLM 在 prompt 中按基色直接输出 4 枚举，方向错配后被旧 `_resolve_final_style` 收敛到 `黑底白字`，红字信号丢失
+- **`doubao_api_service.py`**：`_build_slot_annotation_rule(jobs_style)` 严格约束 LLM **只输出 `有` / `无` 标志**，禁止输出 `白底红字`/`白底黑字`/`红底白字`/`黑底白字` 颜色枚举；JSON schema 与字段说明同步只显示 `有`/`无`；单图/批量两条 prompt 路径同步改造
+- **`component_match.py`**：新增 `_STYLE_VALUES` / `_normalize_jobs_style` / `_style_matches_base` / `_resolve_final_style` 集中到公共模块；`_resolve_final_style` 兜底降级：LLM 若仍按训练强先验输出 4 枚举，按"含红字语义"降级为 `有`/`无`，**丢弃 LLM 颜色信息**后按 jobs.style 基色翻译——`白底红字`/`红底白字` → 有；`白底黑字`/`黑底白字` → 无
+- **`component_review.py`**：删除本地 `_resolve_final_style`/`_STYLE_VALUES`，从 component_match 导入（避免与 excel_export 循环依赖）；`get_component_review_data` / `save_component_review` 对历史 `det.style` 加 `_style_matches_base` 方向校验，与基色不符则回退到 slot 级 style
+- **`component_detection_repository.py`**：落库白名单从旧 3 枚举 (`白底红字`/`白底橘字`/`白底黑字`) 改为新 4 枚举 (`白底红字`/`白底黑字`/`红底白字`/`黑底白字`)，与 DB CHECK 约束一致
+- **`excel_export.py`**：slot_style 用 `_resolve_final_style` 翻译 LLM 的"有/无"标志；det_style 增加方向校验兜底；旧 3 枚举硬编码删除
+- **`slot_detection.py`**：`detect_single_slot` / `detect_multiple_slots` / `run_real_component_pipeline` 三处 LLM 调用均传入 `jobs_style` 参数，prompt 按基色动态生成
+- **`ComponentReviewView.vue`**：编辑表单风格下拉选项对齐 4 枚举（删除已废弃的"白底橘字"）
+- **docs**：§1.6 同步描述 LLM "有/无" 严格约束 + 后端降级兜底
 
 ### 2026-08-07 (MQ 队列堆积三连修复)
 

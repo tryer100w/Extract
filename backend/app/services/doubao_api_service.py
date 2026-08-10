@@ -452,9 +452,30 @@ class DoubaoAPIService:
             return matched[0]
         return None
 
+    def _build_slot_annotation_rule(self, jobs_style: str = "白底黑字") -> str:
+        """生成 slot_annotation 规则:LLM 只能返回'有'或'无',由后端按基色翻译.
+
+        LLM 只负责视觉判断"仓位右下角仓号正上方是否有三角形内嵌字母R",
+        最终 4 枚举(白底红字/白底黑字/红底白字/黑底白字)由后端 _resolve_final_style
+        按 jobs.style 基色 + 此标志翻译,避免 LLM 颜色枚举输出与基色不一致.
+        """
+        base = (jobs_style or "").strip()
+        base_desc = "用户选择了'白字'基色(黑底白字)" if base == "黑底白字" else "用户选择了'白底'基色(白底黑字)"
+        return (
+            f"slot_annotation为三角R标记判断(用户基色:{base_desc})。"
+            f"检查仓位图片右下角的仓号(如#3C):如果该仓号**正上方紧挨着**一个"
+            f"**三角形(▲)内嵌字母R**的符号(包括'⚠'或带边框的警示三角),"
+            f"则slot_annotation**只能填字符串'有'**;否则**只能填字符串'无'**。"
+            f"**严禁输出'白底红字'/'白底黑字'/'红底白字'/'黑底白字'等颜色枚举**—颜色由后端按基色翻译,LLM 只输出'有'或'无'。"
+            f"**关键判断依据**:三角字母符号必须位于右下角仓号的紧邻上方,"
+            f"不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记。"
+            f"**特别注意:三角内的'R'本身不是元件,不要将其作为元件返回**,"
+            f"它只是 slot_annotation 的判断依据。"
+        )
+
     def extract_components_from_image(self, image_path: Path, component_mapping: Dict[str, Dict[str, str]] = None, 
                                      use_keys_only: bool = False, matched_keys: List[str] = None,
-                                     extra_hint: str = "") -> Dict[str, Any]:
+                                     extra_hint: str = "", jobs_style: str = "白底黑字") -> Dict[str, Any]:
         """使用豆包 Seed 1.6 视觉 API 从仓位图片提取元件信息.
 
         参数:
@@ -462,6 +483,7 @@ class DoubaoAPIService:
             component_mapping: 可选的元件映射字典作为参考.
             use_keys_only: 如果为 True，仅发送映射键以减少 token.
             matched_keys: 如果提供，仅发送这些键的完整详情.
+            jobs_style: 用户上传时选择的基色('白底黑字'/'黑底白字').
 
         返回:
             包含提取元件信息的 JSON 格式字典.
@@ -483,12 +505,14 @@ class DoubaoAPIService:
         else:
             mapping_text = self._build_prompt_full(component_mapping)
 
+        slot_annotation_rule = self._build_slot_annotation_rule(jobs_style)
+
         prompt = f"""你是一个电气柜图纸分析专家。请分析这张电气柜仓位图片，提取其中的元件信息。
 
 重要规则：
 1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方或元件内部是否有符合'#数字+字母'格式的仓号（包括(#3B)这样被括号包起来的形式），若有则该元件top_left_corner就填它（去掉括号后只保留#3B）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
 2. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
-3. slot_annotation为仓位颜色标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母**的符号（包括'⚠'或带边框的警示三角），则根据三角形内的字母决定slot_annotation的值：内含'R'填'白底红字'，内含'O'填'白底橘字'。如果没有发现任何三角字母符号，填'白底黑字'。**关键判断依据**：三角字母符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记。**特别注意：三角内的'R'或'O'本身不是元件，不要将其作为元件返回**，它只是 slot_annotation 的判断依据
+3. {slot_annotation_rule}
 4. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
 5. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
 6. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
@@ -534,7 +558,7 @@ class DoubaoAPIService:
   ],
   "total_components": 元件总数,
   "recognized": true/false,
-  "slot_annotation": "白底红字标记，如果该仓位图片中存在'三角形内嵌字母R'的符号，则填'白底红字'，否则填空字符串"
+  "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'"
 }}
 
 字段说明：
@@ -545,7 +569,7 @@ class DoubaoAPIService:
 - matched_mapping_key: 匹配到的映射表文字信息，必须与映射表中的文字信息完全一致，未匹配则返回空字符串
 - top_left_corner: 仓号标识。优先使用该元件正下方或元件内部检测到的'#数字+字母'格式仓号（包括被括号包裹的(#3B)形式）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的仓号（如#1H）。仓号格式只能是'#'+数字+字母
 - top_right_corner: 线路编号标识。检查仓位图片正上方或正下方中间位置，如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；否则为空字符串
-- slot_annotation: 仓位级标注，检测到三角形内嵌字母R符号时为'白底红字'，否则为空
+- slot_annotation: 仓位三角R标记,检测到三角形内嵌字母R符号时填'有',未检出则填'无'
 - review_reason: 审核原因，匹配到映射表则说明匹配信息，未匹配到则设为"未匹配到"
 
 如果图片中没有可识别的元件，返回空的components数组。
@@ -614,7 +638,8 @@ class DoubaoAPIService:
         return {"error": f"API request failed after {max_retries} attempts: {str(last_error)}", "components": []}
 
     def extract_components_batch(self, image_paths: List[Path], component_mapping: Dict[str, Dict[str, str]] = None, 
-                                 delay_ms: int = 0, max_workers: int = 2) -> List[Dict[str, Any]]:
+                                 delay_ms: int = 0, max_workers: int = 2,
+                                 jobs_style: str = "白底黑字") -> List[Dict[str, Any]]:
         """Extract components from multiple images in batch (single slot per request).
 
         Args:
@@ -622,6 +647,7 @@ class DoubaoAPIService:
             component_mapping: Component mapping table for intelligent matching.
             delay_ms: Delay between API calls in milliseconds (serial mode only).
             max_workers: Maximum number of parallel workers (0 for serial mode).
+            jobs_style: 用户上传时选择的基色('白底黑字'/'黑底白字').
 
         Returns:
             List of results for each image, in the same order as input.
@@ -629,7 +655,8 @@ class DoubaoAPIService:
         if max_workers <= 1 or len(image_paths) <= 1:
             results = []
             for image_path in image_paths:
-                result = self.extract_components_from_image(image_path, component_mapping, use_keys_only=True)
+                result = self.extract_components_from_image(image_path, component_mapping, use_keys_only=True,
+                                                            jobs_style=jobs_style)
                 results.append(result)
                 if delay_ms > 0 and image_path != image_paths[-1]:
                     time.sleep(delay_ms / 1000.0)
@@ -641,7 +668,8 @@ class DoubaoAPIService:
 
         def process_image(index: int, image_path: Path) -> tuple:
             try:
-                result = self.extract_components_from_image(image_path, component_mapping, use_keys_only=True)
+                result = self.extract_components_from_image(image_path, component_mapping, use_keys_only=True,
+                                                            jobs_style=jobs_style)
                 return (index, result)
             except Exception as e:
                 return (index, {"error": str(e), "components": []})
@@ -658,7 +686,8 @@ class DoubaoAPIService:
 
     def extract_components_multi_slot(self, image_paths: List[Path], slot_ids: List[str], 
                                       component_mapping: Dict[str, Dict[str, str]] = None,
-                                      max_images_per_request: int = 2) -> Dict[str, Dict[str, Any]]:
+                                      max_images_per_request: int = 2,
+                                      jobs_style: str = "白底黑字") -> Dict[str, Dict[str, Any]]:
         """Extract components from multiple slots in a single API request (token optimization).
 
         Args:
@@ -666,6 +695,7 @@ class DoubaoAPIService:
             slot_ids: List of slot IDs corresponding to each image.
             component_mapping: Component mapping table for intelligent matching.
             max_images_per_request: Maximum number of images per API request (default: 4).
+            jobs_style: 用户上传时选择的基色('白底黑字'/'黑底白字').
 
         Returns:
             Dictionary mapping slot_id to extraction result.
@@ -708,13 +738,15 @@ class DoubaoAPIService:
                             "image_url": f"data:image/png;base64,{img_base64}",
                         })
 
+                slot_annotation_rule = self._build_slot_annotation_rule(jobs_style)
+
                 prompt = f"""你是一个电气柜图纸分析专家。请分析以下多个电气柜仓位图片，分别提取每个仓位的元件信息。
 
 重要规则：
 1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方是否有符合'#数字+字母'格式的文本，若有则该元件top_left_corner就填它；只有当元件正下方找不到任何符合格式的仓号文本时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
 2. top_right_corner为线路编号标识。检查仓位图片正上方中间或正下方中间位置（不是元件旁边），如果检测到由字母和数字组成的组合文本（如T3GN5、DB-LG-AC-A3、P18N2、T1F01），则该仓位的所有元件top_right_corner都填写该值；如果正上方/正下方中间位置没有，则空字符串。**不要把元件旁边的字母数字混淆到top_right_corner**
 3. specification必须返回精简后的规格型号，只保留电流数值（如3200A）、极数（4 POLE/TPN/DP）和元件类型（ACB/MCCB/F/SW/SWITCH），去掉D.O.T.、括号内容（如(SECTION)、(ACB-5)）、SET AT 3000A、SECTION等描述性内容；如果型号文字中有FOR或FROM，只保留FOR/FROM本身，后面的内容不要返回。示例：'3200A 4 POLE D.O.T. ACB (SECTION) (ACB-5) (SET AT 3000A) (SECTION)'应返回'3200A 4 POLE ACB'
-4. slot_annotation为仓位颜色标记。检查仓位图片右下角的仓号（如#3C）：如果该仓号**正上方紧挨着**一个**三角形（▲）内嵌字母**的符号（包括'⚠'或带边框的警示三角），则根据三角形内的字母决定slot_annotation的值：内含'R'填'白底红字'，内含'O'填'白底橘字'。如果没有发现任何三角字母符号，填'白底黑字'。**关键判断依据**：三角字母符号必须位于右下角仓号的紧邻上方，不是仓号旁边或下方。不要把普通三角箭头或其他三角符号误判为该标记。**特别注意：三角内的'R'或'O'本身不是元件，不要将其作为元件返回**，它们只是 slot_annotation 的判断依据
+4. {slot_annotation_rule}
 5. 不要乱返回错误数据，确保识别结果准确反映图片中的实际元件
 6. 优先在参考元件映射表里找到匹配：如果能找到匹配，matched_mapping_key填写匹配到的关键字；如果找不到精确匹配，也返回识别到的内容
 7. 允许返回未匹配到映射表的元件：即使在映射表中找不到匹配，也要返回识别到的元件信息，review_reason设为"未匹配到"
@@ -751,7 +783,7 @@ class DoubaoAPIService:
       ],
       "total_components": 元件总数,
       "recognized": true/false,
-      "slot_annotation": "白底红字标记，如果该仓位图片中存在'三角形内嵌字母R'的符号，则填'白底红字'，否则填空字符串"
+      "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'"
     }}
   ]
 }}
@@ -1222,7 +1254,6 @@ class DoubaoAPIService:
         
         # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
         # 在备注中同时显示原始识别到的文字信息（如 L.T 等），过滤掉中文字符
-        # 注意：不要取 line_name，它是仓位级线路名（如 OUTGOING/MAIN），不是元件标识，会污染识别文字字段
         original_text = comp.get("specification") or comp.get("id_text") or ""
         filtered_text = _filter_chinese_chars(original_text)
         if filtered_text:

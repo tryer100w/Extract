@@ -165,7 +165,7 @@ def detect_single_slot(
                 extra_hint = "请注意：该仓位右下角的'#+数字+字母'（如#3B、#12A）为该仓位的仓号，必须正确识别并填写到每个元件的 top_left_corner。" if retry_attempt > 0 else ""
                 result = api_service.extract_components_from_image(
                     crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
-                    extra_hint=extra_hint,
+                    extra_hint=extra_hint, jobs_style=jobs_style,
                 )
                 if "error" in result:
                     logger.error(f"detect_single_slot 检测失败: {result['error']}")
@@ -188,7 +188,7 @@ def detect_single_slot(
                 components = slot_result.get("components", [])
                 slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                 if not slot_annotation:
-                    slot_annotation = '白底黑字'
+                    slot_annotation = '无'
                 processed_components, any_invalid = _process_detected_components(
                     components, component_mapping, api_provider, slot_annotation, jobs_style
                 )
@@ -359,6 +359,7 @@ async def detect_multiple_slots(
                 if api_provider == "doubao":
                     result = api_service.extract_components_from_image(
                         crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
+                        jobs_style=jobs_style,
                     )
                     if "error" in result:
                         logger.error(
@@ -396,7 +397,7 @@ async def detect_multiple_slots(
 
                     slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                     if not slot_annotation:
-                        slot_annotation = '白底黑字'
+                        slot_annotation = '无'
 
                     # 仓号无效：不占用当前线程原地重试，标记后由批量检测统一调用单仓位检测重试
                     if any_invalid:
@@ -423,7 +424,7 @@ async def detect_multiple_slots(
                             "components": [],
                         }
                     components = result.get("components", [])
-                    slot_annotation = '白底黑字'
+                    slot_annotation = '无'
 
                     # 仓号校正
                     for comp in components:
@@ -679,6 +680,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                     slot_ids,
                     component_mapping=component_mapping,
                     max_images_per_request=max_images_per_request,
+                    jobs_style=pipeline_jobs_style,
                 )
             except Exception as exc:
                 logger.error(f"Doubao 多图组检测异常: {exc}")
@@ -732,10 +734,10 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                 
             result = results[slot_id]
 
-            # 读取 slot 级注解（如'白底红字'等人工标注信息）。无值时强制默认'白底黑字'，确保下游每条 review_reason 都有颜色标记
+            # 读取 slot 级注解（'有'/'无'三角+R 标志）。无值时强制默认'无'，确保下游每条 review_reason 都有颜色标记
             slot_annotation = str(result.get("slot_annotation", "") or "").strip()
             if not slot_annotation:
-                slot_annotation = '白底黑字'
+                slot_annotation = '无'
 
             if "error" in result:
                 logger.error(f"[{provider_name}] Error for {slot_id}: {result['error']}")

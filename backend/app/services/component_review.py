@@ -28,6 +28,10 @@ from app.services.component_match import (
     read_slot_summary,
     read_slot_crop_map,
     read_slot_bbox_map,
+    _STYLE_VALUES,
+    _normalize_jobs_style,
+    _style_matches_base,
+    _resolve_final_style,
 )
 from app.services.excel_export import generate_excel
 
@@ -37,41 +41,6 @@ logger = get_logger(__name__)
 def _extract_english_simple(s: str) -> str:
     """提取字符串中的连续英文字母."""
     return "".join(re.findall(r"[A-Z]+", s.upper()))
-
-
-# 落库 style 枚举白名单（jobs.style / component_detections.style 共用）。
-# 含 4 个最终枚举,白底橘字已被收敛删除(用户选择"不区分 O,仅区分 R")。
-_STYLE_VALUES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
-
-
-def _normalize_jobs_style(style: str) -> str:
-    """归一 jobs.style 基色,非法值视为默认 '白底黑字'."""
-    style = (style or "").strip()
-    if style in ("白底黑字", "黑底白字"):
-        return style
-    return "白底黑字"
-
-
-def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
-    """根据用户基色 (jobs.style) 和 LLM 是否检出三角+R 翻成最终 style.
-
-    规则:
-      基色 白底* + slot_annotation 含'白底红字'(三角+R) → '白底红字'
-      基色 白底* + 其他                              → '白底黑字'
-      基色 黑底* + slot_annotation 含'白底红字'(三角+R) → '红底白字'
-      基色 黑底* + 其他                              → '黑底白字'
-
-    注:
-      - slot_annotation 仅作为"是否含三角+R"的事实信号使用,不直接落库.
-      - '白底橘字'(含三角+O)按"不含三角+R"处理,收敛到基色默认(用户明确选择"不区分 O,仅区分 R").
-      - 非法 slot_annotation 视为"无三角+R".
-    """
-    base = _normalize_jobs_style(jobs_style)
-    has_red_signal = "白底红字" in (slot_annotation or "")
-    if base == "黑底白字":
-        return "红底白字" if has_red_signal else "黑底白字"
-    # base == '白底黑字'
-    return "白底红字" if has_red_signal else "白底黑字"
 
 
 def _has_consecutive_match_simple(s1: str, s2: str, min_len: int = 2) -> bool:
@@ -326,9 +295,10 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                             det_bbox[3] + y0,
                         ]
                         # 优先使用 detection 自身的 style 字段（已落库为 4 枚举最终值）；
-                        # 若缺失/非法则继承 slot 级翻译后的最终值。
+                        # 若缺失/非法/与 jobs.style 基色方向不符（历史残留，如黑底白字任务里的旧'白底红字'）
+                        # 则继承 slot 级翻译后的最终值。
                         det_style = str(det.get("style", "") or "").strip()
-                        if det_style not in _STYLE_VALUES:
+                        if det_style not in _STYLE_VALUES or not _style_matches_base(det_style, jobs_style):
                             det_style = slot_style
                         components.append({
                             "score": det.get("score", 0),
@@ -458,9 +428,9 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     review_reason = comp.get("review_reason", "")
                     if "未匹配到" in review_reason:
                         continue
-                    # style 字段：元件级优先，回退到 slot 级；非法值归一为基色默认
+                    # style 字段：元件级优先，回退到 slot 级；非法/方向不符的历史残留归一为基色默认
                     comp_style = str(comp.get("style", "") or "").strip()
-                    if comp_style not in _STYLE_VALUES:
+                    if comp_style not in _STYLE_VALUES or not _style_matches_base(comp_style, jobs_style):
                         comp_style = slot_style
                     detection_id = build_detection_id(slot_id, len(detections))
                     detection_record = {
