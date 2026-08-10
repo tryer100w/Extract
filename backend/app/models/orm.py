@@ -27,7 +27,13 @@ class Base(DeclarativeBase):
 class Job(Base):
     """任务 ORM 模型 - 对应 cabinet_extra.jobs 表."""
     __tablename__ = "jobs"
-    __table_args__ = {"schema": "cabinet_extra"}
+    __table_args__ = (
+        CheckConstraint(
+            "style IN ('白底红字', '白底黑字', '红底白字', '黑底白字')",
+            name="jobs_style_check",
+        ),
+        {"schema": "cabinet_extra"},
+    )
 
     job_id = Column(String(64), primary_key=True)
     employee_id = Column(String(128), nullable=False)
@@ -43,6 +49,10 @@ class Job(Base):
     export_dpi = Column(Integer, nullable=False)
     project_number = Column(String(128))
     cabinet_name = Column(String(128))
+    # 风格字段：用户上传时选择的白底/白字系列基色。
+    # 三角+R 检出时由后端按基色规则翻转为'白底红字'/'红底白字'，未检出则保持默认基色。
+    # 枚举: '白底红字' / '白底黑字' / '红底白字' / '黑底白字'，默认值 '白底黑字'。
+    style = Column(String(16), nullable=False, default="白底黑字")
 
     def to_dict(self) -> dict:
         """转换为字典."""
@@ -61,6 +71,7 @@ class Job(Base):
             "export_dpi": self.export_dpi,
             "project_number": self.project_number,
             "cabinet_name": self.cabinet_name,
+            "style": self.style or "白底黑字",
         }
 
 
@@ -181,7 +192,7 @@ class ComponentDetection(Base):
     __tablename__ = "component_detections"
     __table_args__ = (
         CheckConstraint(
-            "style IN ('白底红字', '白底橘字', '白底黑字')",
+            "style IN ('白底红字', '白底黑字', '红底白字', '黑底白字')",
             name="component_detections_style_check",
         ),
         {"schema": "cabinet_extra"},

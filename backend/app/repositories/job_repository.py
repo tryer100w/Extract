@@ -22,6 +22,7 @@ def create_job(
     export_dpi: int,
     project_number: str = "",
     cabinet_name: str = "",
+    style: str = "白底黑字",
 ) -> str:
     """创建任务记录（纯数据库操作）."""
     created_at = dt.datetime.now()
@@ -38,6 +39,7 @@ def create_job(
         export_dpi=export_dpi,
         project_number=project_number,
         cabinet_name=cabinet_name,
+        style=style,
     )
     session.add(job)
     session.commit()

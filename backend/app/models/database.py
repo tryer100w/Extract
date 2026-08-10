@@ -19,7 +19,9 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.jobs (
     preview_dpi INTEGER NOT NULL,
     export_dpi INTEGER NOT NULL,
     project_number TEXT,
-    cabinet_name TEXT
+    cabinet_name TEXT,
+    style TEXT NOT NULL DEFAULT '白底黑字'
+          CHECK (style IN ('白底红字', '白底黑字', '红底白字', '黑底白字'))
 );
 
 CREATE TABLE IF NOT EXISTS cabinet_extra.rois (
@@ -75,7 +77,7 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.component_detections (
     top_right_corner VARCHAR(32)  NOT NULL DEFAULT '',
     review_reason    VARCHAR(64)  NOT NULL DEFAULT '',
     style            VARCHAR(16)  NOT NULL DEFAULT '白底黑字'
-                    CHECK (style IN ('白底红字', '白底橘字', '白底黑字')),
+                    CHECK (style IN ('白底红字', '白底黑字', '红底白字', '黑底白字')),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

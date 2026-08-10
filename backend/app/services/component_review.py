@@ -39,6 +39,41 @@ def _extract_english_simple(s: str) -> str:
     return "".join(re.findall(r"[A-Z]+", s.upper()))
 
 
+# 落库 style 枚举白名单（jobs.style / component_detections.style 共用）。
+# 含 4 个最终枚举,白底橘字已被收敛删除(用户选择"不区分 O,仅区分 R")。
+_STYLE_VALUES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
+
+
+def _normalize_jobs_style(style: str) -> str:
+    """归一 jobs.style 基色,非法值视为默认 '白底黑字'."""
+    style = (style or "").strip()
+    if style in ("白底黑字", "黑底白字"):
+        return style
+    return "白底黑字"
+
+
+def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
+    """根据用户基色 (jobs.style) 和 LLM 是否检出三角+R 翻成最终 style.
+
+    规则:
+      基色 白底* + slot_annotation 含'白底红字'(三角+R) → '白底红字'
+      基色 白底* + 其他                              → '白底黑字'
+      基色 黑底* + slot_annotation 含'白底红字'(三角+R) → '红底白字'
+      基色 黑底* + 其他                              → '黑底白字'
+
+    注:
+      - slot_annotation 仅作为"是否含三角+R"的事实信号使用,不直接落库.
+      - '白底橘字'(含三角+O)按"不含三角+R"处理,收敛到基色默认(用户明确选择"不区分 O,仅区分 R").
+      - 非法 slot_annotation 视为"无三角+R".
+    """
+    base = _normalize_jobs_style(jobs_style)
+    has_red_signal = "白底红字" in (slot_annotation or "")
+    if base == "黑底白字":
+        return "红底白字" if has_red_signal else "黑底白字"
+    # base == '白底黑字'
+    return "白底红字" if has_red_signal else "白底黑字"
+
+
 def _has_consecutive_match_simple(s1: str, s2: str, min_len: int = 2) -> bool:
     """检查是否存在至少min_len个连续英文字母相同."""
     eng1 = _extract_english_simple(s1)
@@ -57,8 +92,14 @@ def _process_detected_components(
     component_mapping: dict,
     api_provider: str,
     slot_annotation: str = "",
+    jobs_style: str = "白底黑字",
 ) -> tuple:
     """处理检测到的元件列表：执行映射匹配、填充字段、格式化输出.
+
+    参数:
+      - jobs_style: 用户上传时选择的基色（jobs.style），用于把 LLM 的
+        slot_annotation '是否含三角+R' 信号翻译成最终落库枚举。
+        合法值: '白底黑字' / '黑底白字',其他视为 '白底黑字'。
 
     返回 (processed_components, any_slot_code_invalid)：
     - processed_components: 处理后的元件列表
@@ -187,15 +228,15 @@ def _process_detected_components(
         # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
         # 若 review_reason 中残留历史数据中包含 '白底红字/白底橘字/白底黑字' 后缀，
         # 反向剥离以保持数据干净（向前兼容历史 corrected 文件）。
-        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+        for legacy_tag in ('白底红字', '白底橘字', '白底黑字', '红底白字', '黑底白字'):
             if review_reason.endswith(legacy_tag):
                 review_reason = review_reason[: -len(legacy_tag)].rstrip('；').rstrip()
             elif legacy_tag in review_reason:
                 review_reason = review_reason.replace('；' + legacy_tag, '').replace(legacy_tag, '').strip()
 
-        style_value = slot_annotation.strip() if slot_annotation else '白底黑字'
-        if style_value not in ('白底红字', '白底橘字', '白底黑字'):
-            style_value = '白底黑字'
+        # style 取值: 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到最终枚举
+        # (用户上传时已选基色 → 见 jobs_style; 是否翻红字仅看 slot_annotation)
+        style_value = _resolve_final_style(jobs_style, slot_annotation)
 
         processed_components.append({
             "score": comp.get("confidence", 0.8),
@@ -223,6 +264,17 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
 
         component_summary = read_component_summary(ctx, job_id)
         slot_summary = read_slot_summary(ctx, job_id)
+
+        # 读取 jobs.style 基色（用于把 component_summary 里残留的旧 slot_annotation
+        # 翻译成最终 4 枚举,保持向后兼容历史 corrected 摘要）
+        jobs_style = "白底黑字"
+        try:
+            with ctx.session() as session:
+                job_row = get_job(session, job_id)
+            if job_row:
+                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+        except Exception as db_exc:
+            logger.warning(f"get_component_review_data 读 jobs.style 失败,使用默认: {db_exc}")
 
         slot_bbox_map = read_slot_bbox_map(slot_summary)
         slot_crop_map = read_slot_crop_map(slot_summary)
@@ -260,9 +312,9 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                     ocr_text = ""
                     ocr_confidence = 0.0
 
-                    slot_style = str(slot_result.get("slot_annotation", "") or "").strip()
-                    if slot_style not in ('白底红字', '白底橘字', '白底黑字'):
-                        slot_style = '白底黑字'
+                    # slot 级注解: 旧版是 LLM 输出的 3 枚举事实信号,新版翻译成 4 枚举最终值
+                    slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
+                    slot_style = _resolve_final_style(jobs_style, slot_annotation)
 
                     components = []
                     for det in slot_result.get("detections", []):
@@ -273,10 +325,10 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                             det_bbox[2] + x0,
                             det_bbox[3] + y0,
                         ]
-                        # 优先使用 detection 自身的 style 字段；若不存在则继承 slot 级注解；
-                        # 若都缺失则默认为'白底黑字'。
+                        # 优先使用 detection 自身的 style 字段（已落库为 4 枚举最终值）；
+                        # 若缺失/非法则继承 slot 级翻译后的最终值。
                         det_style = str(det.get("style", "") or "").strip()
-                        if det_style not in ('白底红字', '白底橘字', '白底黑字'):
+                        if det_style not in _STYLE_VALUES:
                             det_style = slot_style
                         components.append({
                             "score": det.get("score", 0),
@@ -371,6 +423,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
 
         employee_id = row["employee_id"]
         created_at = row.get("created_at")
+        jobs_style = _normalize_jobs_style(row.get("style", "白底黑字"))
 
         job_root = ctx.job_root(employee_id, created_at, job_id)
         component_summary_dir = job_root / "component_yolo"
@@ -397,9 +450,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                 slot_id = slot.get("slot_id", "")
                 slot_index = slot.get("slot_index", 0)
 
-                slot_style = str(slot.get("slot_annotation", "") or "").strip()
-                if slot_style not in ('白底红字', '白底橘字', '白底黑字'):
-                    slot_style = '白底黑字'
+                slot_style = _resolve_final_style(jobs_style, str(slot.get("slot_annotation", "") or "").strip())
 
                 detections = []
                 for comp in slot.get("components", []):
@@ -407,9 +458,9 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     review_reason = comp.get("review_reason", "")
                     if "未匹配到" in review_reason:
                         continue
-                    # style 字段：元件级优先，回退到 slot 级；非法值归一为'白底黑字'
+                    # style 字段：元件级优先，回退到 slot 级；非法值归一为基色默认
                     comp_style = str(comp.get("style", "") or "").strip()
-                    if comp_style not in ('白底红字', '白底橘字', '白底黑字'):
+                    if comp_style not in _STYLE_VALUES:
                         comp_style = slot_style
                     detection_id = build_detection_id(slot_id, len(detections))
                     detection_record = {

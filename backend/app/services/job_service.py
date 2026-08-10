@@ -204,6 +204,7 @@ def _format_job_view(job_row: dict) -> dict:
         "page_count": job_row.get("page_count") or 0,
         "project_number": job_row.get("project_number") or "",
         "cabinet_name": job_row.get("cabinet_name") or "",
+        "style": job_row.get("style") or "白底黑字",
     }
 
 
@@ -282,6 +283,7 @@ def create_job(
     payload: bytes,
     project_number: str = "",
     cabinet_name: str = "",
+    style: str = "白底黑字",
 ) -> dict:
     """创建新任务（上传 PDF），返回前端展示格式的任务数据."""
     page_count = validate_pdf(payload)
@@ -302,6 +304,9 @@ def create_job(
         source_pdf_path = root / ctx.dirs["input"] / ctx.config["storage"]["source_pdf_name"]
         source_pdf_path.write_bytes(payload)
 
+        # 防御性归一: 非法 style 视为默认基色,避免 repo 抛 CHECK 违规
+        normalized_style = style if style in ("白底黑字", "黑底白字") else "白底黑字"
+
         with ctx.session() as session:
             repo_create_job(
                 session,
@@ -315,6 +320,7 @@ def create_job(
                 export_dpi=450,
                 project_number=(project_number or "").strip(),
                 cabinet_name=(cabinet_name or "").strip(),
+                style=normalized_style,
             )
         with ctx.session() as session:
             row = get_job(session, job_id)

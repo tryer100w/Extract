@@ -20,6 +20,20 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
 
+def _resolve_style_color(raw_style: str) -> str:
+    """把用户上传的 style 基色开关映射成 jobs.style 基色枚举.
+
+    合法输入: '白底' / '白字'.
+    非法输入(包括空串): 默认 '白底' → '白底黑字'.
+
+    说明: 这里只决定基色(用户选择的底色系列),具体是否翻成红字由下游 LLM
+    三角+R 检测结果决定,见 component_review._resolve_final_style.
+    """
+    if raw_style == "白字":
+        return "黑底白字"
+    return "白底黑字"
+
+
 @router.get(
     "",
     summary="获取任务列表",
@@ -55,10 +69,13 @@ async def create_job(
     employee_id: str = Form(...),
     project_number: str = Form(""),
     cabinet_name: str = Form(""),
+    style: str = Form(""),
     pdf_file: UploadFile = File(...),
 ):
     payload = await pdf_file.read()
     ctx = request.app.state.ctx
+    # 用户上传的 style 是基色开关（白底 / 白字），映射成基色枚举后透传给 service
+    style_color = _resolve_style_color(style)
     result = job_service.create_job(
         ctx,
         employee_id=employee_id,
@@ -66,6 +83,7 @@ async def create_job(
         payload=payload,
         project_number=project_number,
         cabinet_name=cabinet_name,
+        style=style_color,
     )
     return ok(**result)
 

@@ -29,6 +29,7 @@ from app.core.exceptions import (
 from app.core.logger import get_logger
 from app.models.database import PIPELINE_SCHEMA_VERSION
 from app.utils import write_json, build_detection_id
+from app.repositories import get_job
 from app.services.component_match import (
     _get_component_api_service,
     _correct_slot_code,
@@ -37,7 +38,11 @@ from app.services.component_match import (
     read_component_summary,
     read_slot_summary,
 )
-from app.services.component_review import _process_detected_components
+from app.services.component_review import (
+    _process_detected_components,
+    _resolve_final_style,
+    _normalize_jobs_style,
+)
 
 logger = get_logger(__name__)
 
@@ -123,6 +128,16 @@ def detect_single_slot(
 
         component_mapping = load_component_mapping(ctx)
 
+        # 读取 jobs.style 基色,供 _process_detected_components 翻译最终 style 用
+        jobs_style = "白底黑字"
+        try:
+            with ctx.session() as session:
+                job_row = get_job(session, job_id)
+            if job_row:
+                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+        except Exception as db_exc:
+            logger.warning(f"detect_single_slot 读 jobs.style 失败,使用默认: {db_exc}")
+
         # slot_id 使用 slot_summary 的真实 roi_id(全格式,如 page_001_roi_001_slot_002),
         # 保证与 component_review 的 bbox_map join 对齐;找不到 roi 时回退短格式.
         roi_id_full = ""
@@ -175,7 +190,7 @@ def detect_single_slot(
                 if not slot_annotation:
                     slot_annotation = '白底黑字'
                 processed_components, any_invalid = _process_detected_components(
-                    components, component_mapping, api_provider, slot_annotation
+                    components, component_mapping, api_provider, slot_annotation, jobs_style
                 )
                 if not any_invalid:
                     break
@@ -196,7 +211,7 @@ def detect_single_slot(
                 }
             components = result.get("components", [])
             slot_annotation = ""
-            processed_components, _ = _process_detected_components(components, component_mapping, api_provider, slot_annotation)
+            processed_components, _ = _process_detected_components(components, component_mapping, api_provider, slot_annotation, jobs_style)
 
         logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
 
@@ -301,6 +316,16 @@ async def detect_multiple_slots(
         from app.services.component_mapping_service import load_component_mapping
 
         component_mapping = load_component_mapping(ctx)
+
+        # 读取 jobs.style 基色,供 detect_one_sync 内联注入最终 style
+        jobs_style = "白底黑字"
+        try:
+            with ctx.session() as session:
+                job_row = get_job(session, job_id)
+            if job_row:
+                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+        except Exception as db_exc:
+            logger.warning(f"detect_multiple_slots 读 jobs.style 失败,使用默认: {db_exc}")
 
         def detect_one_sync(slot_info):
             # 单仓位检测开始时间，用于统计每个仓位的 API 耗时
@@ -414,18 +439,20 @@ async def detect_multiple_slots(
                             comp["top_left_corner"] = comp.get("id_text", "")
 
                 # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
+                # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
                 if slot_annotation:
+                    final_style = _resolve_final_style(jobs_style, slot_annotation)
                     for comp in components:
                         # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
                         reason = comp.get("review_reason", "") or ""
-                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字', '红底白字', '黑底白字'):
                             if reason.endswith(legacy_tag):
                                 reason = reason[: -len(legacy_tag)].rstrip('；').rstrip()
                             elif legacy_tag in reason:
                                 reason = reason.replace('；' + legacy_tag, '').replace(legacy_tag, '').strip()
                         comp["review_reason"] = reason
-                        # 注入 style 字段，未匹配到映射表的元件允许为空字符串（前端按 slot 级兜底）
-                        comp["style"] = slot_annotation
+                        # 注入最终 style（4 枚举之一）
+                        comp["style"] = final_style
 
                 # 单仓位检测成功：输出识别结果摘要（元件数 + 耗时）
                 logger.info(
@@ -565,6 +592,10 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
     except Exception as exc:
         logger.error(f"Mapping Failed to load component mapping: {exc}")
         runtime_notes.append(f"Failed to load component mapping: {exc}")
+
+    # 读取 jobs.style 基色,供下游落库时翻译最终 style（jobs.style 已经由 create_job 写入,
+    # job_row 是上游传来的行字典,直接 .get 即可,无需再开 DB session）
+    pipeline_jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
 
     try:
         logger.info(f"[{api_provider.upper()}] Creating API service...")
@@ -771,8 +802,10 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             slot_code_invalid = True
 
                         # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
+                        # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
+                        final_pipeline_style = _resolve_final_style(pipeline_jobs_style, slot_annotation)
                         # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
-                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字'):
+                        for legacy_tag in ('白底红字', '白底橘字', '白底黑字', '红底白字', '黑底白字'):
                             if review_reason.endswith(legacy_tag):
                                 review_reason = review_reason[: -len(legacy_tag)].rstrip('；').rstrip()
                             elif legacy_tag in review_reason:
@@ -798,7 +831,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             "top_left_corner": top_left_corner,
                             "top_right_corner": top_right_corner,
                             "review_reason": review_reason,
-                            "style": slot_annotation or "白底黑字",
+                            "style": final_pipeline_style,
                         })
 
                     if not slot_code_invalid:
