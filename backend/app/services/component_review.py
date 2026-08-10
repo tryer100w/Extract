@@ -194,6 +194,32 @@ def _process_detected_components(
         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
             any_slot_code_invalid = True
 
+        # DPA / MPA / CVM / DPM 仪表/电表元件过滤：
+        # 仅当 LLM 标注 has_independent_slot=false（即元件正下方/内部未识别到独立仓号、
+        # top_left_corner 仅是仓位公共仓号的回退）时，过滤掉该元件，不写入结果。
+        # 其它元件不受此规则影响。
+        has_independent_slot_raw = comp.get("has_independent_slot", None)
+        if isinstance(has_independent_slot_raw, bool):
+            has_independent_slot = has_independent_slot_raw
+        elif isinstance(has_independent_slot_raw, str):
+            has_independent_slot = has_independent_slot_raw.strip().lower() in ("true", "1", "yes")
+        else:
+            has_independent_slot = True  # 缺省视为 true（保守：不过滤）
+        # 元件识别：DPA/MPA/CVM/DPM 大小写不敏感匹配 id_text / matched_mapping_key
+        # （元件本身标识，不含 specification，避免 "F/SW with MPA control" 类 spec 误判）
+        type_keys = ("id_text", "matched_mapping_key")
+        comp_type_tokens = " ".join(
+            (comp.get(k, "") or "").strip().upper() for k in type_keys
+        )
+        is_meter = any(token in comp_type_tokens for token in ("DPA", "MPA", "CVM", "DPM"))
+        if is_meter and not has_independent_slot:
+            logger.info(
+                "过滤无独立仓号的仪表元件: slot=%s id_text=%s spec=%s matched=%s",
+                top_left_corner, id_text, specification,
+                (comp.get("matched_mapping_key", "") or "").strip(),
+            )
+            continue
+
         # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
         # 若 review_reason 中残留历史数据中包含 '白底红字/白底橘字/白底黑字' 后缀，
         # 反向剥离以保持数据干净（向前兼容历史 corrected 文件）。

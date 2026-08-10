@@ -803,6 +803,26 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
                             slot_code_invalid = True
 
+                        # DPA/MPA/CVM/DPM 仪表元件过滤：has_independent_slot=false 时跳过
+                        # （元件正下方/内部未识别到独立仓号，仅为公共仓号回退）
+                        _his_raw = comp.get("has_independent_slot", None)
+                        if isinstance(_his_raw, bool):
+                            _his = _his_raw
+                        elif isinstance(_his_raw, str):
+                            _his = _his_raw.strip().lower() in ("true", "1", "yes")
+                        else:
+                            _his = True
+                        _type_text = " ".join(
+                            (comp.get(k, "") or "").strip().upper()
+                            for k in ("id_text", "matched_mapping_key")
+                        )
+                        if any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM")) and not _his:
+                            logger.info(
+                                f"pipeline 过滤无独立仓号的仪表元件: slot={slot_id} "
+                                f"id_text={id_text} spec={specification} matched={comp.get('matched_mapping_key', '')}"
+                            )
+                            continue
+
                         # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
                         # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
                         final_pipeline_style = _resolve_final_style(pipeline_jobs_style, slot_annotation)
