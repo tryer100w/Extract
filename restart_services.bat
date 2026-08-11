@@ -10,7 +10,10 @@ chcp 65001 >nul
 setlocal enabledelayedexpansion
 
 set BACKEND_PORT=8018
-set FRONTEND_PORT=5173
+REM Frontend port MUST match frontend/vite.config.js (server.port).
+REM Mismatch here causes vite to silently bind a different port; the new
+REM window then appears empty and the dev URL the user expects is dead.
+set FRONTEND_PORT=3000
 set PROJECT_ROOT=%~dp0
 
 REM Resolve absolute paths up front (avoid fragile relative paths
@@ -86,8 +89,15 @@ echo.
 echo [Step 8] Starting Frontend Service...
 cd /d "%FRONTEND_DIR%"
 if exist "node_modules" (
-    start "Frontend" npm run dev
-    echo Frontend started on http://localhost:%FRONTEND_PORT%
+    REM Pipe npm/vite stdout+stderr into a log under data\frontend.log so the
+    REM user can still inspect it after the window closes (or if it
+    REM 'flash exits' due to a port-already-in-use error).
+    set FRONTEND_LOG=%PROJECT_ROOT%data\frontend.log
+    if not exist "%PROJECT_ROOT%data" mkdir "%PROJECT_ROOT%data"
+    start "Frontend" /B cmd /c "npm run dev > "%FRONTEND_LOG%" 2>&1"
+    echo Frontend launching... logs: %FRONTEND_LOG%
+    echo Check the 'Frontend' console window for 'Local: http://localhost:%FRONTEND_PORT%'.
+    echo If port already in use, vite will fail loudly (strictPort:true).
 ) else (
     echo WARNING: frontend\node_modules not found.
     echo Please run: cd "%FRONTEND_DIR%" ^&^& npm install
