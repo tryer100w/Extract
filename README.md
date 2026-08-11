@@ -511,19 +511,19 @@ HTTP /api/jobs/{id}/detect-slot(s)
 
 ### 启动 consumer
 
-启用 RabbitMQ 后需要单独跑 consumer 进程（与 uvicorn 主进程独立）：
+启用 RabbitMQ 后需要单独跑 consumer 进程（与 uvicorn 主进程独立）。
+
+**推荐：一键脚本（同时启动 backend + consumer + frontend）**
 
 ```powershell
-# Linux / macOS
-bash scripts/run_consumer.sh
-
-# Windows
-powershell -ExecutionPolicy Bypass -File scripts\run_consumer.ps1
+# Windows（推荐）
+.\restart_services.bat
 ```
 
-或直接：
+**手动启动（仅 consumer）**
 
 ```powershell
+# Windows / Linux / macOS
 cd backend
 python -m app.consumer_main
 ```
@@ -1104,6 +1104,21 @@ python scripts/backfill_slot_detections.py --apply
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-11-3 (清理无用文件 + 启动脚本)
+
+- **删除残留调试文件**：
+  - `frontend_log.txt`（前端闪退排查时 npm 输出捕获，事后未清理）
+  - `test_step8.bat`（调试 `start /D ... cmd /k` 路径用，无业务价值）
+- **删除弃用的 consumer 启动脚本**：`scripts/run_consumer.sh` / `scripts/run_consumer.ps1`
+  - 这两个脚本已被 `restart_services.bat` Step 7 取代（bat 会同步启动 consumer）
+  - 保留 `backend/app/consumer_main.py` 作为手动单进程入口（README "启动 consumer" 节中保留调用方式）
+- **`.gitignore` 调整**：
+  - 删除 `restart_services.bat` / `restart_services.ps1` 忽略项 → 已纳入代码库跟踪，作为推荐的一键启动入口
+  - 删除 `frontend_log.txt` / `test_*.bat` 等残留调试产物在仓库内外的生成（依靠 `*.log` 通用规则自动屏蔽）
+- **README 同步**：
+  - "启动 consumer" 节改为推荐 `.\restart_services.bat`，再保留手动 `python -m app.consumer_main` 兜底
+- **git 历史**：未触及后端代码，纯文件删除 + 文档更新
 
 ### 2026-08-11-2 (MQ 消费者 8 路并行 + slot_id 全格式兜底)
 

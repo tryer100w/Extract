@@ -68,10 +68,6 @@ test_doubao_api.py
 test_minimax_api.py
 test_*.py
 
-# Service scripts
-restart_services.bat
-restart_services.ps1
-
 # Docker
 docker-compose.override.yml
 
