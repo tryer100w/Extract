@@ -11,13 +11,21 @@
 失败:
   - 任一异常 → mark_failed(DB, error_message),ACK(防止 poison message 阻塞队列)
   - 如果是 cancelled 任务 → 跳过落库,ACK
+
+并发模型:
+  - 每个 message 派发为独立 asyncio.Task(asyncio.create_task),不阻塞 consumer 接收新消息
+  - _handle_one 中调 detect_one_slot(同步)走 _detect_executor(default 8 workers),
+    单进程内 8 路 LLM 并行,与 detect_multiple_slots(batch_size=4)对齐吞吐
+  - _detect_executor 在 start() 入口创建,stop() 时 shutdown(wait=True) 等所有 in-flight 完成
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
-from typing import Any
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Optional
 
 from app.repositories.component_detection_repository import bulk_upsert
 from app.services.component_match import resolve_job_dir_by_id
@@ -38,6 +46,16 @@ from app.repositories.component_detection_task_repository import (
 logger = get_logger(__name__)
 
 
+# 单 consumer 进程内允许并行的 LLM 识别 worker 数。
+# 默认 8——与 detect_multiple_slots 的 batch_size=4 相比翻倍,显著缩短大批量任务的总耗时。
+# 通过环境变量 MQ_DETECT_WORKERS 覆盖,便于按硬件/DOUBAO_RATE_LIMIT 调优。
+_DEFAULT_DETECT_WORKERS = 8
+_DETECT_WORKERS = max(
+    1,
+    int(os.getenv("MQ_DETECT_WORKERS", str(_DEFAULT_DETECT_WORKERS))),
+)
+
+
 class ComponentDetectConsumer:
     """元件检测消息消费者(aio-pika 异步)."""
 
@@ -45,12 +63,46 @@ class ComponentDetectConsumer:
         self.ctx = ctx
         self._should_stop = False
         self._stop_event = asyncio.Event()
+        # 8 worker 线程池:每个 _handle_one 把 detect_one_slot(同步阻塞)丢到池里,
+        # 单进程允许 8 路 LLM 并行调用。等价于 detect_multiple_slots 的 batch_size=8。
+        self._detect_executor: Optional[ThreadPoolExecutor] = None
+        # in-flight 任务集合,用于 stop() 时 await 所有任务收尾
+        self._inflight: set[asyncio.Task] = set()
 
     def request_stop(self, *_args: Any) -> None:
         """供信号处理调用,触发优雅停机."""
         logger.info("[mq_consumer] 收到停机信号,准备退出...")
         self._should_stop = True
         self._stop_event.set()
+
+    def _resolve_full_slot_id(
+        self, job_id: str, roi_index: int, slot_index: int
+    ) -> Optional[str]:
+        """根据 roi_index + slot_index 从 slot_summary 反查全格式 slot_id.
+
+        slot_summary.roi_results[].records[] 是按 roi_index + slot_index 平铺,
+        其中 roi_id 为 'page_NNN_roi_NNN' 全格式 (与 bbox_map 同命名空间),
+        返回 page_NNN_roi_NNN_slot_NNN. 用于 detect_one_slot 未返回 slot_id 时的兜底.
+
+        Returns:
+            全格式 slot_id 字符串;找不到则返回 None.
+        """
+        try:
+            from app.services.component_match import read_slot_summary
+
+            slot_summary = read_slot_summary(self.ctx, job_id)
+            for roi_entry in slot_summary.get("roi_results", []) or []:
+                if int(roi_entry.get("roi_index", 0)) != int(roi_index):
+                    continue
+                roi_id = str(roi_entry.get("roi_id", "") or "")
+                if not roi_id:
+                    continue
+                for record in roi_entry.get("records", []) or []:
+                    if int(record.get("slot_index", 0)) == int(slot_index):
+                        return f"{roi_id}_slot_{int(slot_index):03d}"
+        except Exception as exc:
+            logger.warning("[mq_consumer] _resolve_full_slot_id 兜底失败: %s", exc)
+        return None
 
     async def _handle_one(self, payload: dict[str, Any]) -> None:
         """处理一条已解析的 payload."""
@@ -90,16 +142,25 @@ class ComponentDetectConsumer:
                 mark_running(session, task_id)
                 session.commit()
 
-            # 2. 调 detect_one_slot(同步函数,在线程池外跑会阻塞 event loop;
-            #    detect_single_slot 内部已经是同步 CPU/IO 调用,此处直接 await run_in_executor)
+            # 2. 调 detect_one_slot(同步阻塞调用,丢到 _detect_executor 中并发 8 路)
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
-                None, detect_one_slot, self.ctx, job_id, roi_index, slot_index
+                self._detect_executor,
+                detect_one_slot,
+                self.ctx,
+                job_id,
+                roi_index,
+                slot_index,
             )
             components = result.get("components", []) or []
 
             # 3. 写 component_detections(幂等 bulk_upsert)
-            slot_id = result.get("slot_id") or f"roi_{roi_index}_slot_{slot_index}"
+            slot_id = result.get("slot_id") or ""
+            # 兜底:detect_one_slot 未返回 slot_id 时,从 slot_summary 反查全格式 roi_id,
+            # 避免使用短格式 roi_N_slot_N(无法与 slot_summary 的 bbox_map join,前端 slots 为空)
+            if not slot_id:
+                slot_id = self._resolve_full_slot_id(job_id, roi_index, slot_index) \
+                    or f"roi_{roi_index}_slot_{slot_index}"
             rows = []
             for idx, comp in enumerate(components):
                 rows.append(
@@ -309,10 +370,28 @@ class ComponentDetectConsumer:
             signal.signal(signal.SIGTERM, self.request_stop)
         signal.signal(signal.SIGINT, self.request_stop)
 
+        # 启动时创建 LLM 识别专用线程池,默认 8 worker;
+        # MQ_DETECT_WORKERS 环境变量可覆盖,便于按硬件 / 豆包 rate limit 调优
+        self._detect_executor = ThreadPoolExecutor(
+            max_workers=_DETECT_WORKERS,
+            thread_name_prefix="mq-detect",
+        )
+        logger.info(
+            "[mq_consumer] 启动 detect executor: max_workers=%d (环境变量 MQ_DETECT_WORKERS 可覆盖)",
+            _DETECT_WORKERS,
+        )
+
         max_attempts = self.ctx.mq.reconnect_max_attempts
         interval = self.ctx.mq.reconnect_interval_sec
         attempt = 0
 
+        try:
+            await self._consume_loop(max_attempts, interval, attempt)
+        finally:
+            # 退出时:1) drain in-flight tasks; 2) shutdown 线程池(wait=True 等所有任务结束)
+            await self._shutdown_executor()
+
+    async def _consume_loop(self, max_attempts: int, interval: float, attempt: int) -> None:
         while not self._should_stop:
             channel = None
             try:
@@ -342,14 +421,18 @@ class ComponentDetectConsumer:
 
                 # aio-pika robust queue 提供 async iterator,handler 必须 await message.ack/nack
                 # 收到消息 → 入队到后台任务,实现"半异步并行":每条消息独立 task,但
-                # 不阻塞 consumer 自身接收新消息
+                # 不阻塞 consumer 自身接收新消息。
+                # detect 阶段受 _detect_executor(默认 8 worker)的 ThreadPoolExecutor 容量约束,
+                # 在池满时多余任务自动排队等待,避免无限制并发拖垮豆包 API rate limit。
                 async with queue.iterator() as it:
                     async for message in it:
                         if self._should_stop:
                             await message.ack()
                             break
                         # 用 asyncio.create_task 让 handler 并发执行,不等上一条完成
-                        asyncio.create_task(self._on_message(message))
+                        task = asyncio.create_task(self._on_message(message))
+                        self._inflight.add(task)
+                        task.add_done_callback(self._inflight.discard)
 
                 # 跳出 iterator 后(收到 stop),等待所有后台 handler 收尾
                 try:
@@ -382,3 +465,22 @@ class ComponentDetectConsumer:
                     return  # 等待间隔中收到停止信号
                 except asyncio.TimeoutError:
                     pass
+
+    async def _shutdown_executor(self) -> None:
+        """优雅关闭 detect executor:先等所有 in-flight 任务收尾,再 shutdown 线程池."""
+        if self._detect_executor is None:
+            return
+        # 1) 等所有 in-flight asyncio.Task 完成(包括已入队但 _handle_one 还在队列中等待的任务)
+        if self._inflight:
+            logger.info(
+                "[mq_consumer] 关闭前等待 %d 个 in-flight 任务收尾",
+                len(self._inflight),
+            )
+            try:
+                await asyncio.gather(*self._inflight, return_exceptions=True)
+            except Exception:
+                pass
+        # 2) shutdown 线程池(wait=True 等所有已提交任务结束,避免 bean 丢失)
+        logger.info("[mq_consumer] 关闭 detect executor(wait=True)")
+        self._detect_executor.shutdown(wait=True)
+        self._detect_executor = None

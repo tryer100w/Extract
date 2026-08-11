@@ -1105,6 +1105,14 @@ python scripts/backfill_slot_detections.py --apply
 
 按日期**倒序**排列。
 
+### 2026-08-11-2 (MQ 消费者 8 路并行 + slot_id 全格式兜底)
+
+- **MQ 消费者并发度从 1 提升到 8（按用户反馈选 8 worker）**：`backend/app/services/mq_consumer.py` 内置 `ThreadPoolExecutor(max_workers=8, thread_name_prefix="mq-detect")`，`_handle_one` 把阻塞式 `detect_one_slot` 丢进线程池，单 consumer 进程内 8 路豆包 API 并发；与同步路径 `detect_multiple_slots(batch_size=4)` 相比翻倍吞吐。环境变量 `MQ_DETECT_WORKERS` 可覆盖默认值
+- **优雅停机**：`_shutdown_executor()` 在 `start()` 退出前的 `finally` 块里 (1) `asyncio.gather(*self._inflight, return_exceptions=True)` 等所有 in-flight task 收尾；(2) `executor.shutdown(wait=True)` 等待已提交任务结束，避免 in-flight LLM 请求被强制取消丢失
+- **inflight task 追踪**：`self._inflight: set[asyncio.Task]` + `task.add_done_callback(self._inflight.discard)`，停机时准确等待
+- **slot_id 兜底**：`mq_consumer._handle_one` 在 `result.get("slot_id")` 为空时，调 `_resolve_full_slot_id(job_id, roi_index, slot_index)` 从 `slot_summary` 反查全格式 `page_NNN_roi_NNN_slot_NNN`，避免退化到短格式 `roi_N_slot_N`（无法与 `bbox_map` join，导致前端 slots 为空）
+- **`.env.example`** 新增 `MQ_DETECT_WORKERS=8` 配置项
+
 ### 2026-08-11 (MQ 路径与单仓位检测行为对齐 + 代码清理)
 
 - **`spec.md`（`.trae/specs/align-mq-with-single-slot/`）落地**：
