@@ -1105,6 +1105,25 @@ python scripts/backfill_slot_detections.py --apply
 
 按日期**倒序**排列。
 
+### 2026-08-11 (MQ 路径与单仓位检测行为对齐 + 代码清理)
+
+- **`spec.md`（`.trae/specs/align-mq-with-single-slot/`）落地**：
+  - `backend/app/services/mq_consumer.py::_handle_one` 在 `bulk_upsert` 写库后追加两段持久化：① Redis 哈希 `slot_common_codes:{job_id}` 写入 `slot_common_code`（30 天 TTL），供 DB 路径审核读取时合并；② `component_yolo/component_summary.json` 按 `slot_id` 单 slot 增量更新（同 slot 重复检测幂等覆盖）
+  - **`backend/app/services/slot_common_code_cache.py` 新增**：Redis 读写公共仓号（`put_slot_common_code` / `put_slot_common_code_bulk` / `get_slot_common_code` / `get_all_slot_common_codes`），Redis 不可用时静默降级
+  - **`backend/app/services/component_match.py::read_component_summary`** 新增 `_merge_slot_common_codes`：DB 路径下补齐 `slot_common_code` 字段，优先级 Redis > JSON，缺失则留空（审核端走兜底推断）
+  - **`backend/app/services/slot_detection.py::detect_single_slot` / `detect_one_slot`** 输出补齐 `slot_annotation` / `slot_common_code`；`run_real_component_pipeline` 落 json 时同步写 slot_common_code + 写 Redis
+  - **`backend/app/services/component_review.py`**：`_process_detected_components` / `save_component_review` DPA/MPA/CVM/DPM 元件过滤改用类型字段(id_text/matched_mapping_key)而非描述文本，避免 'CVM' 等字样误判非 meter 元件；公共仓号归一化按 `_correct_slot_code` 处理（如 `#13g` ↔ `#13O`）；`save_component_review` 末尾同步 Redis 缓存
+- **代码审查清理（38 处 `[DEBUG ...]` 日志、生产前移除）**：
+  - `mq_consumer.py`：移除函数内 4 处 `import` 语句（`detect_one_slot` / `list_component_detections_by_job` / `put_slot_common_code` / `resolve_job_dir_by_id` / `write_json`），全部上移到文件顶部；删除 DB 反查调试块（`[DEBUG mq:db-verify]`）和 LLM 检测返回调试块（`[DEBUG mq:detect-return]`、`[DEBUG mq:db-prepare]`、`[DEBUG mq:redis-put]`、`[DEBUG mq:json-write]`）
+  - `doubao_api_service.py`：删除单图/批量两条路径的 LLM 原始响应 dump 日志（`[DEBUG llm-response/llm-raw-content/llm-parsed-json]`、每次 dump 8000 字符）
+  - `component_review.py`：删除 per-detection 调试日志（`[DEBUG meter-det/meter-filter:detect/meter-filter:review/meter-filter:save]`），改保留必要 INFO；删除路由层 `routers/jobs.py::get_component_review` 中的 slot summary 全量 dump
+  - `slot_detection.py`：删除 version 探针（`[DEBUG meter-filter:probe] version=2026-08-10-v2 ...`，文件物理位置自查痕迹），删除 batch 检测中的 per-slot/per-det 调试日志
+  - `slot_common_code_cache.py`：删除 Redis 命中/不可用诊断日志，保留必要的 exception 警告
+  - `job_service.py`：删除每次轮询打印的任务状态 dump（`[DEBUG mq:task-poll]`）
+  - `component_match.py`：删除 `_merge_slot_common_codes` 的缓存命中 dump 日志
+- **影响范围**：`backend/app/services/{mq_consumer, slot_detection, component_review, component_match, doubao_api_service, job_service, slot_common_code_cache}.py` + `backend/app/routers/jobs.py`
+- **未触发用户可见行为变更**：所有调试日志已被等价非调试日志或同源代码路径取代；MQ 路径与同步单仓位检测的行为差异已消除（均落 DB + 落 json + 写 Redis）
+
 ### 2026-08-10 (style 字段修复 + LLM 与基色解耦)
 
 - **根因**：黑底白字基色任务被识别为 `白底红字`，因 LLM 在 prompt 中按基色直接输出 4 枚举，方向错配后被旧 `_resolve_final_style` 收敛到 `黑底白字`，红字信号丢失

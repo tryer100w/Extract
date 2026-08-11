@@ -183,39 +183,49 @@ def resolve_job_dir_by_id(ctx: AppContext, job_id: str) -> Path:
     return storage_root / employee_id / date_str / job_id
 
 
-def read_component_summary(ctx: AppContext, job_id: str) -> dict:
+def read_component_summary(ctx: AppContext, job_id: str, prefer_json: bool = False) -> dict:
     """读取元件检测摘要.
 
     优先级:
-      1. component_detections DB 表(若该 job 有记录)
+      1. component_detections DB 表(若该 job 有记录,且 prefer_json=False)
       2. <job_dir>/component_yolo/component_summary.json
       3. <job_dir>/component_yolo/corrected_component_summary.json(fallback)
-    """
-    # 1. 优先 DB
-    try:
-        db_payload = read_component_detections(ctx, job_id)
-        if db_payload and db_payload.get("roi_results"):
-            return db_payload
-        # DB 路径返回了 dict 但 roi_results 为空: 警告说明装配阶段出问题
-        # (通常因为 slot_id 格式不被 read_component_detections 的正则匹配)
-        if db_payload:
-            from app.repositories import count_component_detections_by_job
 
-            try:
-                raw_count = count_component_detections_by_job(ctx, job_id)
-            except Exception:
-                raw_count = -1
-            if raw_count > 0:
-                logger.warning(
-                    "[read_component_summary] DB 有 %d 行但装配 roi_results 为空 job_id=%s"
-                    " (通常是 slot_id 无法被正则 ^roi_(\\d+)_slot_(\\d+) 解析)",
-                    raw_count,
-                    job_id,
-                )
-    except Exception as db_exc:
-        logger.warning(
-            f"Service read_component_summary DB path failed, fallback JSON: {db_exc}"
-        )
+    prefer_json=True 时跳过 DB 直接读 JSON（审核数据需要 slot_common_code 时使用）,
+    DB 表是按 detection 平铺存储,没有 slot 级公共仓号字段。
+
+    注:返回的 slot_results 内的 slot_common_code 在 DB 路径下会自动合并:
+       - Redis 可用: 从 Redis 哈希读取（最快）
+       - Redis 不可用: 从对应 json 读取
+       - 都没有: 留空, 由调用方做频次推断兜底
+    """
+    # 1. 优先 DB（仅在 prefer_json=False 时）
+    if not prefer_json:
+        try:
+            db_payload = read_component_detections(ctx, job_id)
+            if db_payload and db_payload.get("roi_results"):
+                _merge_slot_common_codes(ctx, job_id, db_payload)
+                return db_payload
+            # DB 路径返回了 dict 但 roi_results 为空: 警告说明装配阶段出问题
+            # (通常因为 slot_id 格式不被 read_component_detections 的正则匹配)
+            if db_payload:
+                from app.repositories import count_component_detections_by_job
+
+                try:
+                    raw_count = count_component_detections_by_job(ctx, job_id)
+                except Exception:
+                    raw_count = -1
+                if raw_count > 0:
+                    logger.warning(
+                        "[read_component_summary] DB 有 %d 行但装配 roi_results 为空 job_id=%s"
+                        " (通常是 slot_id 无法被正则 ^roi_(\\d+)_slot_(\\d+) 解析)",
+                        raw_count,
+                        job_id,
+                    )
+        except Exception as db_exc:
+            logger.warning(
+                f"Service read_component_summary DB path failed, fallback JSON: {db_exc}"
+            )
 
     # 2/3. JSON fallback
     job_dir = resolve_job_dir_by_id(ctx, job_id)
@@ -231,6 +241,53 @@ def read_component_summary(ctx: AppContext, job_id: str) -> dict:
             return json.load(f)
 
     return {}
+
+
+def _merge_slot_common_codes(ctx: AppContext, job_id: str, payload: dict) -> None:
+    """DB 路径下补齐 slot_common_code.
+
+    优先级: Redis > json > 留空.
+    在原 payload 的 roi_results[].slot_results[] 中追加/覆盖 slot_common_code 字段,
+    不改动 detections 等其他字段。
+    """
+    # 1) Redis
+    from app.services.slot_common_code_cache import get_all_slot_common_codes
+
+    cached: dict[str, str] = get_all_slot_common_codes(ctx, job_id)
+    # 2) JSON 兜底
+    if not cached:
+        try:
+            job_dir = resolve_job_dir_by_id(ctx, job_id)
+            for fname in (
+                "component_yolo/component_summary.json",
+                "component_yolo/corrected_component_summary.json",
+            ):
+                p = job_dir / fname
+                if not p.exists():
+                    continue
+                try:
+                    raw = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for roi in raw.get("roi_results", []) or []:
+                    for slot in roi.get("slot_results", []) or []:
+                        sid = str(slot.get("slot_id", ""))
+                        code = str(slot.get("slot_common_code", "") or "").strip()
+                        if sid and code and sid not in cached:
+                            cached[sid] = code
+                if cached:
+                    break
+        except Exception as exc:
+            logger.warning("json 回退读取 slot_common_code 失败: %s", exc)
+
+    if not cached:
+        return
+
+    for roi in payload.get("roi_results", []) or []:
+        for slot in roi.get("slot_results", []) or []:
+            sid = str(slot.get("slot_id", ""))
+            if sid in cached and not slot.get("slot_common_code"):
+                slot["slot_common_code"] = cached[sid]
 
 
 def read_component_detections(ctx: AppContext, job_id: str) -> dict:

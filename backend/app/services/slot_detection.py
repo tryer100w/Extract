@@ -229,6 +229,8 @@ def detect_single_slot(
                 "slot_id": slot_id,
                 "components": processed_components,
                 "slot_annotation": slot_annotation,
+                # 公共仓号（LLM 顶层 slot_common_code），MQ 路径下供 mq_consumer 写入 Redis 缓存
+                "slot_common_code": slot_common_code,
             }
         }
 
@@ -278,11 +280,21 @@ def detect_one_slot(
         or result.get("components")
         or []
     )
+    # 补充 slot_annotation / slot_common_code（detect_single_slot 内部已有,
+    # 但 detect_one_slot 返回值之前漏了这两个字段,导致 MQ consumer 写 Redis/json 时取不到）
+    slot_annotation = str(
+        inner.get("slot_annotation") or result.get("slot_annotation") or ""
+    ).strip()
+    slot_common_code = str(
+        inner.get("slot_common_code") or result.get("slot_common_code") or ""
+    ).strip()
     return {
         "slot_id": slot_id,
         "roi_index": int(roi_index),
         "slot_index": int(slot_index),
         "components": components,
+        "slot_annotation": slot_annotation,
+        "slot_common_code": slot_common_code,
         "elapsed_sec": round(elapsed, 3),
     }
 
@@ -406,6 +418,43 @@ async def detect_multiple_slots(
                         slot_annotation = '无'
                     slot_common_code_multi = str(slot_result.get("slot_common_code", "") or "").strip()
 
+                    # DPA/MPA/CVM/DPM 仪表元件过滤：top_left_corner 等于公共仓号则跳过
+                    # 判定 meter 类型时只用 id_text / matched_mapping_key（类型字段）,
+                    # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等),
+                    # 避免非 meter 元件被描述里的 'CVM' 等字样误判。
+                    if slot_common_code_multi:
+                        slot_common_norm_m = _correct_slot_code(slot_common_code_multi)
+                        kept_multi = []
+                        for comp in components:
+                            _type_id = (
+                                (comp.get("id_text", "") or "").strip().upper() + " " +
+                                (comp.get("matched_mapping_key", "") or "").strip().upper()
+                            )
+                            _is_meter = any(
+                                re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', _type_id)
+                                for t in ("DPA", "MPA", "CVM", "DPM")
+                            )
+                            if not _is_meter and not _type_id.strip():
+                                _spec_blob = " ".join(
+                                    (comp.get(k, "") or "").strip().upper()
+                                    for k in ("specification", "line1", "line2", "line3", "line4")
+                                )
+                                if (
+                                    "电路分析" in _spec_blob
+                                    or "POWER ANALYZER" in _spec_blob
+                                    or "MULTI-FUNCTION POWER" in _spec_blob
+                                ):
+                                    _is_meter = True
+                            tlc = (comp.get("top_left_corner", "") or "").strip()
+                            if (
+                                _is_meter
+                                and tlc
+                                and tlc == slot_common_norm_m
+                            ):
+                                continue
+                            kept_multi.append(comp)
+                        components = kept_multi
+
                     # 仓号无效：不占用当前线程原地重试，标记后由批量检测统一调用单仓位检测重试
                     if any_invalid:
                         logger.info(f"detect_multiple_slots {slot_id} 仓号无效，标记待重试（不占用当前线程）")
@@ -449,16 +498,34 @@ async def detect_multiple_slots(
                             comp["top_left_corner"] = comp.get("id_text", "")
 
                     # DPA/MPA/CVM/DPM 仪表元件过滤：top_left_corner 等于公共仓号时跳过
+                    # 判定 meter 类型时只用 id_text / matched_mapping_key（类型字段）,
+                    # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等),
+                    # 避免非 meter 元件被描述里的 'CVM' 等字样误判。
                     if slot_common_code_multi:
                         slot_common_norm = _correct_slot_code(slot_common_code_multi)
                         kept = []
                         for comp in components:
-                            _type_text = " ".join(
-                                (comp.get(k, "") or "").strip().upper()
-                                for k in ("id_text", "matched_mapping_key")
+                            _type_id = (
+                                (comp.get("id_text", "") or "").strip().upper() + " " +
+                                (comp.get("matched_mapping_key", "") or "").strip().upper()
                             )
+                            _is_meter = any(
+                                re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', _type_id)
+                                for t in ("DPA", "MPA", "CVM", "DPM")
+                            )
+                            if not _is_meter and not _type_id.strip():
+                                _spec_blob = " ".join(
+                                    (comp.get(k, "") or "").strip().upper()
+                                    for k in ("specification", "line1", "line2", "line3", "line4")
+                                )
+                                if (
+                                    "电路分析" in _spec_blob
+                                    or "POWER ANALYZER" in _spec_blob
+                                    or "MULTI-FUNCTION POWER" in _spec_blob
+                                ):
+                                    _is_meter = True
                             tlc = (comp.get("top_left_corner", "") or "").strip()
-                            if any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM")) and tlc == slot_common_norm:
+                            if _is_meter and tlc == slot_common_norm:
                                 logger.info(
                                     f"detect_multiple_slots 过滤仓号等于公共仓号的仪表元件: slot={slot_id} "
                                     f"tlc={tlc} id={comp.get('id_text')} matched={comp.get('matched_mapping_key', '')} common={slot_common_norm}"
@@ -836,13 +903,36 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         # DPA/MPA/CVM/DPM 仪表元件过滤：
                         # 元件的 top_left_corner 等于该仓位公共仓号（slot_common_code）时跳过
                         # （只是回退为公共仓号，没有独立仓号）
-                        _type_text = " ".join(
-                            (comp.get(k, "") or "").strip().upper()
-                            for k in ("id_text", "matched_mapping_key")
+                        # 判定 meter 类型时只用 id_text / matched_mapping_key（类型字段）,
+                        # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等),
+                        # 避免非 meter 元件被描述里的 'CVM' 等字样误判。
+                        _type_id = (
+                            ((comp.get("id_text", "") or id_text) + " " +
+                             (comp.get("matched_mapping_key", "") or "")).strip().upper()
                         )
-                        _pipeline_slot_common = (result.get("slot_common_code", "") or "").strip()
+                        _is_meter = any(
+                            re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', _type_id)
+                            for t in ("DPA", "MPA", "CVM", "DPM")
+                        )
+                        if not _is_meter and not _type_id:
+                            _spec_blob = " ".join(
+                                (comp.get(k, "") or "").strip().upper()
+                                for k in ("specification", "line1", "line2", "line3", "line4")
+                            )
+                            if (
+                                "电路分析" in _spec_blob
+                                or "POWER ANALYZER" in _spec_blob
+                                or "MULTI-FUNCTION POWER" in _spec_blob
+                            ):
+                                _is_meter = True
+                        # 与 _process_detected_components / get_component_review_data 保持一致：
+                        # 公共仓号同样经 _correct_slot_code 归一化后再与 top_left_corner 对比，
+                        # 避免因大小写或数字/字母混淆（如 #13g、#13O）导致过滤失效。
+                        _pipeline_slot_common = _correct_slot_code(
+                            (result.get("slot_common_code", "") or "").strip()
+                        )
                         if (
-                            any(t in _type_text for t in ("DPA", "MPA", "CVM", "DPM"))
+                            _is_meter
                             and _pipeline_slot_common
                             and top_left_corner
                             and top_left_corner == _pipeline_slot_common
@@ -916,7 +1006,18 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
             "component_count": len(component_detections),
             "detections": component_detections,
             "slot_annotation": slot_annotation,
+            # 公共仓号（LLM 顶层 slot_common_code）必须写入 component_summary.json，
+            # 否则前端审核读取时拿不到该值, DPA/MPA/CVM/DPM 过滤分支永远不触发。
+            "slot_common_code": str(result.get("slot_common_code", "") or "").strip(),
         })
+        # 同步写入 Redis 缓存, DB 路径下读取时可直接合并（DB 没存这个字段）。
+        try:
+            from app.services.slot_common_code_cache import put_slot_common_code
+            _code = str(result.get("slot_common_code", "") or "").strip()
+            if _code:
+                put_slot_common_code(ctx, job_row["job_id"], slot_id, _code)
+        except Exception as _exc:
+            logger.warning("同步 slot_common_code 到 Redis 失败: %s", _exc)
 
     roi_results = list(roi_results_dict.values())
     

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 
 from app.core.context import AppContext
 from app.core.exceptions import (
@@ -203,10 +204,30 @@ def _process_detected_components(
         # 说明该元件没有独立仓号（只是回退），则过滤掉不写入结果。
         # 其它元件不受此规则影响；slot_common_code 为空时也视为无可比对的公共仓号，
         # 不过滤（保守）。
-        comp_type_tokens = " ".join(
-            (comp.get(k, "") or "").strip().upper() for k in ("id_text", "matched_mapping_key")
+        # 判定 DPA/MPA/CVM/DPM 仪表/电表元件：
+        # 优先看 id_text / matched_mapping_key（类型字段）,
+        # 仅当二者都为空（fill_mapping_details 未匹配 + id_text 仅 #数字+字母）时,
+        # 才回退到看 LLM 描述字段（line3='多功能電路分析表' 等），
+        # 避免 'B.B.C.' 这类元件被描述里的 'CVM' 字样误判为 meter。
+        comp_type_id = (
+            (comp.get("id_text", "") or "").strip().upper() + " " +
+            (comp.get("matched_mapping_key", "") or "").strip().upper()
         )
-        is_meter = any(token in comp_type_tokens for token in ("DPA", "MPA", "CVM", "DPM"))
+        is_meter = any(
+            re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', comp_type_id)
+            for t in ("DPA", "MPA", "CVM", "DPM")
+        )
+        if not is_meter and not comp_type_id.strip():
+            spec_blob = " ".join(
+                (comp.get(k, "") or "").strip().upper()
+                for k in ("specification", "line1", "line2", "line3", "line4")
+            )
+            if (
+                "电路分析" in spec_blob
+                or "POWER ANALYZER" in spec_blob
+                or "MULTI-FUNCTION POWER" in spec_blob
+            ):
+                is_meter = True
         slot_common_norm = _correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
         if is_meter and slot_common_norm and top_left_corner and top_left_corner == slot_common_norm:
             logger.info(
@@ -254,6 +275,9 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
     try:
         job_dir = resolve_job_dir_by_id(ctx, job_id)
 
+        # 审核数据走默认(DB 优先)路径——MQ 路径只写 DB 不写 json,
+        # 强制走 JSON 会漏掉 MQ 检测的结果。slot_common_code 在 DB 路径下
+        # 由 _merge_slot_common_codes 从 Redis/json 兜底合并。
         component_summary = read_component_summary(ctx, job_id)
         slot_summary = read_slot_summary(ctx, job_id)
 
@@ -310,15 +334,50 @@ def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
                     # 公共仓号：用于 DPA/MPA/CVM/DPM 元件过滤（tlc==common 则过滤）
                     slot_common_code = str(slot_result.get("slot_common_code", "") or "").strip()
 
+                    # 兜底：历史 component_summary.json 可能没有 slot_common_code 字段。
+                    # 用该仓位里出现频次最高、且符合 '#数字+字母' 格式的 top_left_corner 推断公共仓号。
+                    if not slot_common_code:
+                        _tlc_counter = Counter()
+                        for _det in slot_result.get("detections", []) or []:
+                            _tlc = str(_det.get("top_left_corner", "") or "").strip()
+                            if re.match(r'^#\d+[A-Za-z]$', _tlc):
+                                _tlc_counter[_tlc] += 1
+                        if _tlc_counter:
+                            inferred = _tlc_counter.most_common(1)[0][0]
+                            slot_common_code = inferred
+
                     components = []
-                    for det in slot_result.get("detections", []):
+                    _raw_dets = slot_result.get("detections", []) or []
+                    for det in _raw_dets:
                         # DPA/MPA/CVM/DPM 元件过滤：top_left_corner 等于公共仓号则跳过
-                        det_type_tokens = " ".join(
-                            (det.get(k, "") or "").strip().upper()
-                            for k in ("id_text", "matched_mapping_key")
+                        # 判定 meter 类型时只用 id_text / matched_mapping_key
+                        # （"类型"字段）——不能用 spec/line1-4 这种描述文本做子串匹配，
+                        # 否则像 'B.B.C.' 这种非 meter 元件若描述里出现 'CVM' 字样会被误判。
+                        # 仅当 id_text / matched_mapping_key 都空时,才退到看
+                        # matched_mapping_key 的前缀关键字（line3 等中文描述里"电路分析表"等）。
+                        det_type_id = (
+                            (det.get("id_text", "") or "").strip().upper() + " " +
+                            (det.get("matched_mapping_key", "") or "").strip().upper()
                         )
+                        is_meter_det = any(
+                            re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', det_type_id)
+                            for t in ("DPA", "MPA", "CVM", "DPM")
+                        )
+                        # 兜底：id/matched 都空时,才去看 mapped/line3 等描述,
+                        # 但仅匹配 MPA 的中文/英文描述("电路分析表" / "Power Analyzer")
+                        if not is_meter_det and not det_type_id.strip():
+                            spec_blob = " ".join(
+                                (det.get(k, "") or "").strip().upper()
+                                for k in ("specification", "line1", "line2", "line3", "line4")
+                            )
+                            if (
+                                "电路分析" in spec_blob
+                                or "POWER ANALYZER" in spec_blob
+                                or "MULTI-FUNCTION POWER" in spec_blob
+                            ):
+                                is_meter_det = True
                         det_tlc = str(det.get("top_left_corner", "") or "").strip()
-                        if slot_common_code and any(t in det_type_tokens for t in ("DPA", "MPA", "CVM", "DPM")):
+                        if slot_common_code and is_meter_det:
                             slot_common_norm = _correct_slot_code(slot_common_code)
                             det_tlc_norm = _correct_slot_code(det_tlc)
                             if det_tlc_norm and det_tlc_norm == slot_common_norm:
@@ -472,12 +531,29 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     if "未匹配到" in review_reason:
                         continue
                     # DPA/MPA/CVM/DPM 元件过滤：top_left_corner 等于公共仓号则跳过
-                    comp_type_tokens = " ".join(
-                        (comp.get(k, "") or "").strip().upper()
-                        for k in ("id_text", "matched_mapping_key")
+                    # 判定 meter 类型时只用 id_text / matched_mapping_key,
+                    # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等)。
+                    comp_type_id = (
+                        (comp.get("id_text", "") or "").strip().upper() + " " +
+                        (comp.get("matched_mapping_key", "") or "").strip().upper()
                     )
+                    is_meter_save = any(
+                        re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', comp_type_id)
+                        for t in ("DPA", "MPA", "CVM", "DPM")
+                    )
+                    if not is_meter_save and not comp_type_id.strip():
+                        spec_blob = " ".join(
+                            (comp.get(k, "") or "").strip().upper()
+                            for k in ("specification", "line1", "line2", "line3", "line4")
+                        )
+                        if (
+                            "电路分析" in spec_blob
+                            or "POWER ANALYZER" in spec_blob
+                            or "MULTI-FUNCTION POWER" in spec_blob
+                        ):
+                            is_meter_save = True
                     comp_tlc = str(comp.get("top_left_corner", "") or "").strip()
-                    if slot_common_code_save and any(t in comp_type_tokens for t in ("DPA", "MPA", "CVM", "DPM")):
+                    if slot_common_code_save and is_meter_save:
                         slot_common_norm_save = _correct_slot_code(slot_common_code_save)
                         comp_tlc_norm = _correct_slot_code(comp_tlc)
                         if comp_tlc_norm and comp_tlc_norm == slot_common_norm_save:
@@ -565,6 +641,25 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     slot_summary = json.load(f)
 
         generate_excel(ctx, row, job_root / "manifest.json", slot_summary, component_summary)
+
+        # 同步:把每个 slot 的 slot_common_code 写入 Redis,供 DB 路径读取时合并
+        try:
+            from app.services.slot_common_code_cache import put_slot_common_code_bulk
+            cache_map: dict[str, str] = {}
+            for _roi in component_summary.get("roi_results", []) or []:
+                for _slot in _roi.get("slot_results", []) or []:
+                    _sid = str(_slot.get("slot_id", ""))
+                    _code = str(_slot.get("slot_common_code", "") or "").strip()
+                    if _sid and _code:
+                        cache_map[_sid] = _code
+            if cache_map:
+                put_slot_common_code_bulk(ctx, job_id, cache_map)
+                logger.info(
+                    "save_component_review 同步 slot_common_code 到 Redis: job_id=%s slots=%d",
+                    job_id, len(cache_map),
+                )
+        except Exception as cache_exc:
+            logger.warning("save_component_review 同步 Redis 失败: %s", cache_exc)
 
         # 双写:component_detections + jobs.status=completed
         from app.repositories import (

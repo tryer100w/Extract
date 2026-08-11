@@ -19,6 +19,12 @@ import json
 import signal
 from typing import Any
 
+from app.repositories.component_detection_repository import bulk_upsert
+from app.services.component_match import resolve_job_dir_by_id
+from app.services.slot_common_code_cache import put_slot_common_code
+from app.services.slot_detection import detect_one_slot
+from app.utils import build_detection_id, write_json
+
 from app.core.context import AppContext
 from app.core.logger import get_logger
 from app.core.mq_dlx import DLXPreconditionFailed, ensure_dlx, get_queue_v2_name
@@ -28,8 +34,6 @@ from app.repositories.component_detection_task_repository import (
     mark_running,
     mark_succeeded,
 )
-from app.repositories.component_detection_repository import bulk_upsert
-from app.utils import build_detection_id
 
 logger = get_logger(__name__)
 
@@ -88,8 +92,6 @@ class ComponentDetectConsumer:
 
             # 2. 调 detect_one_slot(同步函数,在线程池外跑会阻塞 event loop;
             #    detect_single_slot 内部已经是同步 CPU/IO 调用,此处直接 await run_in_executor)
-            from app.services.slot_detection import detect_one_slot
-
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(
                 None, detect_one_slot, self.ctx, job_id, roi_index, slot_index
@@ -140,6 +142,81 @@ class ComponentDetectConsumer:
                         len(rows),
                         affected,
                     )
+
+            # 同步 slot_common_code 到 Redis（DB 表没存这个字段, 必须靠 Redis 缓存供前端审核读取）
+            try:
+                _code = str(result.get("slot_common_code", "") or "").strip()
+                if _code:
+                    put_slot_common_code(self.ctx, job_id, slot_id, _code)
+            except Exception as _exc:
+                logger.warning("mq_consumer 同步 slot_common_code 到 Redis 失败: %s", _exc)
+
+            # 落 component_summary.json（单 slot 增量更新，与 run_real_component_pipeline 对齐）
+            # 这样 DB 路径下审核读取 _merge_slot_common_codes 能取到 slot_common_code,
+            # 不必完全依赖 Redis 兜底。
+            try:
+                _slot_common_code = str(result.get("slot_common_code", "") or "").strip()
+                _slot_annotation = str(result.get("slot_annotation", "") or "").strip()
+                # 把 processed_components 序列化为 json 友好形式（detect 字段已兼容）
+                _slot_detections = result.get("components", []) or []
+                _slot_result_entry = {
+                    "slot_id": slot_id,
+                    "slot_index": int(payload.get("slot_index", 0)),
+                    "component_count": len(_slot_detections),
+                    "detections": _slot_detections,
+                    "slot_annotation": _slot_annotation,
+                    "slot_common_code": _slot_common_code,
+                }
+                _job_dir = resolve_job_dir_by_id(self.ctx, job_id)
+                _json_path = _job_dir / "component_yolo" / "component_summary.json"
+                _created = not _json_path.exists()
+                if _created:
+                    _payload = {
+                        "schema_version": "mq-single-slot-v1",
+                        "artifact_type": "component_summary",
+                        "stage": "component_yolo",
+                        "job_id": job_id,
+                        "roi_results": [
+                            {
+                                "roi_id": (slot_id.rsplit("_slot_", 1)[0] if "_slot_" in slot_id else "mq_only"),
+                                "roi_index": int(payload.get("roi_index", 0)),
+                                "slot_results": [_slot_result_entry],
+                            }
+                        ],
+                    }
+                else:
+                    _payload = json.loads(_json_path.read_text(encoding="utf-8"))
+                    # 找到该 slot_id 对应的 slot_results 列表, 不存在则创建
+                    _roi_idx = int(payload.get("roi_index", 0))
+                    _target_roi = None
+                    for _roi in _payload.get("roi_results", []) or []:
+                        if int(_roi.get("roi_index", -1)) == _roi_idx:
+                            _target_roi = _roi
+                            break
+                    if _target_roi is None:
+                        _target_roi = {
+                            "roi_id": (slot_id.rsplit("_slot_", 1)[0] if "_slot_" in slot_id else "mq_only"),
+                            "roi_index": _roi_idx,
+                            "slot_results": [],
+                        }
+                        _payload.setdefault("roi_results", []).append(_target_roi)
+                    # 按 slot_id 覆盖; 同 slot 多次检测也幂等
+                    _replaced = False
+                    for i, _s in enumerate(_target_roi.get("slot_results", []) or []):
+                        if str(_s.get("slot_id", "")) == str(slot_id):
+                            _target_roi["slot_results"][i] = _slot_result_entry
+                            _replaced = True
+                            break
+                    if not _replaced:
+                        _target_roi["slot_results"].append(_slot_result_entry)
+                # 落盘（write_json 内部会 ensure_dir, 不需要额外 mkdir）
+                write_json(_json_path, _payload)
+            except Exception as _exc:
+                logger.warning(
+                    "[mq_consumer] task_id=%s json 落盘失败(不影响 task succeeded): %s",
+                    task_id, _exc,
+                    exc_info=True,
+                )
 
             # 4. 标 succeeded
             with self.ctx.session() as session:
