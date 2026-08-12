@@ -196,10 +196,29 @@ def delete_by_job(session: Session, job_id: str) -> int:
     return result.rowcount or 0
 
 
+def delete_by_slot(session: Session, job_id: str, slot_id: str, *, commit: bool = True) -> int:
+    """删除某 job 下指定 slot 的全部元件明细. Returns 删除行数.
+
+    用于 detect_single_slot / save_component_review 在覆盖写入前先清空旧行。
+    默认 commit=True 直接落库；commit=False 时不提交，由调用方在同一事务中与
+    bulk_upsert 一起提交——保证"先删后插"原子性，避免 delete 生效但 upsert 失败
+    导致 slot 数据被清空。
+    """
+    sql = text(
+        "DELETE FROM cabinet_extra.component_detections "
+        "WHERE job_id = :job_id AND slot_id = :slot_id"
+    )
+    result = session.execute(sql, {"job_id": job_id, "slot_id": slot_id})
+    if commit:
+        session.commit()
+    return result.rowcount or 0
+
+
 __all__ = [
     "bulk_upsert",
     "list_by_job",
     "delete_by_job",
+    "delete_by_slot",
     "_normalize_style",
     "_VALID_STYLES",
     "_DEFAULT_STYLE",

@@ -221,6 +221,50 @@ def detect_single_slot(
 
         logger.info(f"detect_single_slot 检测完成 {slot_id}, 共 {len(processed_components)} 个元件")
 
+        # 同步回写 DB（与 component_summary.json 增量更新并行）:
+        # - 删除该 slot 旧 component_detections 行（覆盖被过滤掉的旧 DPA/MPA 等）；
+        # - bulk_upsert 当前过滤后的元件明细。
+        # 不再依赖审核端"先读到旧数据再过滤"的链路，前端审核页 DB 路径立即生效。
+        try:
+            from app.repositories.component_detection_repository import (
+                bulk_upsert as _bulk_upsert_detections,
+                delete_by_slot as _delete_detections_by_slot,
+            )
+            from app.utils import build_detection_id as _build_det_id
+
+            detection_rows = []
+            for idx, comp in enumerate(processed_components):
+                detection_rows.append({
+                    "job_id": job_id,
+                    "slot_id": slot_id,
+                    "detection_id": _build_det_id(slot_id, idx, job_id),
+                    "score": comp.get("score", 0),
+                    "id_text": comp.get("id_text", ""),
+                    "specification": comp.get("specification", ""),
+                    "line1": comp.get("line1", ""),
+                    "line2": comp.get("line2", ""),
+                    "line3": comp.get("line3", ""),
+                    "line4": comp.get("line4", ""),
+                    "top_left_corner": comp.get("top_left_corner", ""),
+                    "top_right_corner": comp.get("top_right_corner", ""),
+                    "review_reason": comp.get("review_reason", ""),
+                    "style": comp.get("style", "白底黑字"),
+                })
+            with ctx.session() as session:
+                # delete 与 upsert 共用一个事务:任一步骤失败整体回滚,
+                # 避免 delete 已生效但 upsert 失败导致该 slot 数据凭空消失。
+                _delete_detections_by_slot(session, job_id, slot_id, commit=False)
+                _bulk_upsert_detections(session, detection_rows)
+            logger.info(
+                "detect_single_slot 回写 DB: slot=%s detections=%d",
+                slot_id, len(detection_rows),
+            )
+        except Exception as db_exc:
+            logger.warning(
+                "detect_single_slot 回写 DB 失败(事务已回滚, 旧数据保留): slot=%s err=%s",
+                slot_id, db_exc,
+            )
+
         return {
             "data": {
                 "status": "ok",
@@ -403,12 +447,29 @@ async def detect_multiple_slots(
                         if comp.get("id_text"):
                             comp["id_text"] = _correct_slot_code(comp["id_text"])
 
-                    # top_left_corner 回退为 id_text + 校验是否仍无效
+                    # top_left_corner 回退链:
+                    # 1) 不规范时回退为 id_text;
+                    # 2) 仍不规范时, 用仓位公共仓号 slot_common_code 兜底, 并标记 is_fallback=True
+                    #    (供下方 DPA/MPA/CVM/DPM 过滤分支精准识别"无独立仓号"的仪表元件)
                     any_invalid = False
+                    slot_common_code_multi = str(slot_result.get("slot_common_code", "") or "").strip()
+                    slot_common_norm_m = _correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
                     for comp in components:
                         tlc = comp.get("top_left_corner", "").strip()
+                        # 档位 1: 回退为 id_text
                         if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
                             comp["top_left_corner"] = comp.get("id_text", "")
+                        tlc = comp.get("top_left_corner", "").strip()
+                        # 档位 2: 仍不规范时, 用公共仓号兜底, 标记 is_fallback
+                        is_fallback = False
+                        if (
+                            (not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc))
+                            and slot_common_norm_m
+                            and re.match(r'^#\d+[A-Za-z]$', slot_common_norm_m)
+                        ):
+                            comp["top_left_corner"] = slot_common_norm_m
+                            is_fallback = True
+                        comp["is_fallback"] = is_fallback
                         tlc = comp.get("top_left_corner", "").strip()
                         if not tlc or not re.match(r'^#\d+[A-Za-z]$', tlc):
                             any_invalid = True
@@ -416,14 +477,15 @@ async def detect_multiple_slots(
                     slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
                     if not slot_annotation:
                         slot_annotation = '无'
-                    slot_common_code_multi = str(slot_result.get("slot_common_code", "") or "").strip()
 
-                    # DPA/MPA/CVM/DPM 仪表元件过滤：top_left_corner 等于公共仓号则跳过
+                    # DPA/MPA/CVM/DPM 仪表元件过滤：元件 top_left_corner 等于该仓位公共仓号
+                    # （slot_common_norm_m）时直接过滤，不再要求 is_fallback——与
+                    # _process_detected_components / detect_multiple_slots 单图路径
+                    # 行为对齐。
                     # 判定 meter 类型时只用 id_text / matched_mapping_key（类型字段）,
                     # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等),
                     # 避免非 meter 元件被描述里的 'CVM' 等字样误判。
-                    if slot_common_code_multi:
-                        slot_common_norm_m = _correct_slot_code(slot_common_code_multi)
+                    if slot_common_norm_m:
                         kept_multi = []
                         for comp in components:
                             _type_id = (
@@ -448,9 +510,13 @@ async def detect_multiple_slots(
                             tlc = (comp.get("top_left_corner", "") or "").strip()
                             if (
                                 _is_meter
-                                and tlc
                                 and tlc == slot_common_norm_m
                             ):
+                                logger.info(
+                                    f"detect_multiple_slots(多图批) 过滤仓号等于公共仓号的仪表元件: "
+                                    f"slot={slot_id} tlc={tlc} id={comp.get('id_text')} "
+                                    f"matched={comp.get('matched_mapping_key', '')} common={slot_common_norm_m}"
+                                )
                                 continue
                             kept_multi.append(comp)
                         components = kept_multi
@@ -491,20 +557,38 @@ async def detect_multiple_slots(
                         if comp.get("id_text"):
                             comp["id_text"] = _correct_slot_code(comp["id_text"])
 
-                    # top_left_corner 回退为 id_text
+                    # top_left_corner 回退链 (local_glm 分支):
+                    # 1) 不规范时回退为 id_text;
+                    # 2) 仍不规范时, 用仓位公共仓号 slot_common_code 兜底, 并标记 is_fallback=True.
+                    slot_common_norm_local = _correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
                     for comp in components:
                         tlc = comp.get("top_left_corner", "").strip()
+                        # 档位 1: 回退为 id_text
                         if not tlc or not re.match(r'^\u0023\d+[A-Za-z]$', tlc):
                             comp["top_left_corner"] = comp.get("id_text", "")
+                        tlc = comp.get("top_left_corner", "").strip()
+                        # 档位 2: 仍不规范时, 用公共仓号兜底, 标记 is_fallback
+                        is_fallback = False
+                        if (
+                            (not tlc or not re.match(r'^\u0023\d+[A-Za-z]$', tlc))
+                            and slot_common_norm_local
+                            and re.match(r'^\u0023\d+[A-Za-z]$', slot_common_norm_local)
+                        ):
+                            comp["top_left_corner"] = slot_common_norm_local
+                            is_fallback = True
+                        comp["is_fallback"] = is_fallback
 
                     # DPA/MPA/CVM/DPM 仪表元件过滤：top_left_corner 等于公共仓号时跳过
                     # 判定 meter 类型时只用 id_text / matched_mapping_key（类型字段）,
                     # 二者都空时才回退到 LLM 描述字段(line3='多功能電路分析表' 等),
                     # 避免非 meter 元件被描述里的 'CVM' 等字样误判。
-                    if slot_common_code_multi:
-                        slot_common_norm = _correct_slot_code(slot_common_code_multi)
+                    if slot_common_norm_local:
                         kept = []
                         for comp in components:
+                            # 方案 B: 仅过滤仓号来自公共仓号兜底 (is_fallback=True) 的元件
+                            if not comp.get("is_fallback"):
+                                kept.append(comp)
+                                continue
                             _type_id = (
                                 (comp.get("id_text", "") or "").strip().upper() + " " +
                                 (comp.get("matched_mapping_key", "") or "").strip().upper()
@@ -525,10 +609,10 @@ async def detect_multiple_slots(
                                 ):
                                     _is_meter = True
                             tlc = (comp.get("top_left_corner", "") or "").strip()
-                            if _is_meter and tlc == slot_common_norm:
+                            if _is_meter and tlc == slot_common_norm_local:
                                 logger.info(
                                     f"detect_multiple_slots 过滤仓号等于公共仓号的仪表元件: slot={slot_id} "
-                                    f"tlc={tlc} id={comp.get('id_text')} matched={comp.get('matched_mapping_key', '')} common={slot_common_norm}"
+                                    f"tlc={tlc} id={comp.get('id_text')} matched={comp.get('matched_mapping_key', '')} common={slot_common_norm_local}"
                                 )
                                 continue
                             kept.append(comp)
@@ -892,9 +976,27 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         if specification and not line1:
                             line1 = specification
 
-                        # top_left_corner 校验回退：为空或不符合 '#数字+字母' 格式时回退为 id_text
+                        # top_left_corner 回退链 (pipeline 路径):
+                        # 1) 不规范时回退为 id_text;
+                        # 2) 仍不规范时, 用仓位公共仓号 slot_common_code 兜底, 并标记 _pipeline_is_fallback=True.
+                        # 与 _process_detected_components / get_component_review_data 保持一致：
+                        # 公共仓号同样经 _correct_slot_code 归一化后再与 top_left_corner 对比，
+                        # 避免因大小写或数字/字母混淆（如 #13g、#13O）导致过滤失效。
+                        _pipeline_slot_common = _correct_slot_code(
+                            (result.get("slot_common_code", "") or "").strip()
+                        )
+                        # 档位 1: 回退为 id_text
                         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
                             top_left_corner = id_text
+                        # 档位 2: 仍不规范时, 用公共仓号兜底, 标记 _pipeline_is_fallback
+                        _pipeline_is_fallback = False
+                        if (
+                            (not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner))
+                            and _pipeline_slot_common
+                            and re.match(r'^#\d+[A-Za-z]$', _pipeline_slot_common)
+                        ):
+                            top_left_corner = _pipeline_slot_common
+                            _pipeline_is_fallback = True
 
                         # 仓号回退后仍无效 → 标记该槽位需重试
                         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
@@ -928,14 +1030,12 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         # 与 _process_detected_components / get_component_review_data 保持一致：
                         # 公共仓号同样经 _correct_slot_code 归一化后再与 top_left_corner 对比，
                         # 避免因大小写或数字/字母混淆（如 #13g、#13O）导致过滤失效。
-                        _pipeline_slot_common = _correct_slot_code(
-                            (result.get("slot_common_code", "") or "").strip()
-                        )
+                        # 去掉 _pipeline_is_fallback 前置——只要 tlc 等于公共仓号就过滤，
+                        # 与 MQ 共用的 _process_detected_components / detect_multiple_slots 行为对齐。
                         if (
-                            _is_meter
-                            and _pipeline_slot_common
-                            and top_left_corner
+                            _pipeline_slot_common
                             and top_left_corner == _pipeline_slot_common
+                            and _is_meter
                         ):
                             logger.info(
                                 f"pipeline 过滤仓号等于公共仓号的仪表元件: slot={slot_id} "
@@ -959,7 +1059,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             continue
 
                         slot_detections.append({
-                            "detection_id": build_detection_id(slot_id, idx),
+                            "detection_id": build_detection_id(slot_id, idx, job_row["job_id"]),
                             "bbox_2d": [0.0, 0.0, 0.0, 0.0],
                             "bbox_px": [0, 0, 0, 0],
                             "score": comp.get("confidence", 0.8),
@@ -975,6 +1075,9 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             "top_right_corner": top_right_corner,
                             "review_reason": review_reason,
                             "style": final_pipeline_style,
+                            # 仓号是否经 slot_common_code 兜底（True 表示该元件没有独立仓号），
+                            # 供下游 Excel 标注、DPA/MPA/CVM/DPM 仪表过滤等精准处理。
+                            "is_fallback": _pipeline_is_fallback,
                         })
 
                     if not slot_code_invalid:

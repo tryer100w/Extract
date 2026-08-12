@@ -167,7 +167,7 @@ class ComponentDetectConsumer:
                     {
                         "job_id": job_id,
                         "slot_id": slot_id,
-                        "detection_id": build_detection_id(slot_id, idx),
+                        "detection_id": build_detection_id(slot_id, idx, job_id),
                         "score": comp.get("score"),
                         "id_text": comp.get("id_text", "") or "",
                         "specification": comp.get("specification", "") or "",

@@ -67,6 +67,7 @@ build/
 test_doubao_api.py
 test_minimax_api.py
 test_*.py
+diag_*.py
 
 # Docker
 docker-compose.override.yml
@@ -76,3 +77,6 @@ docker-compose.override.yml
 
 # Reference docs
 README _ref.md
+
+# backfill 备份(回填前 CSV 等): 保留在本地供核查,不进仓库
+scripts/_backfill_backup/

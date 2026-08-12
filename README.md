@@ -31,16 +31,17 @@
 
 ## 项目简介
 
-UI ROI Extraction System 是将电气设备图纸分析流程**自动化**的一站式平台。通过 YOLO 目标检测 + 豆包 Seed 2.0 Mini 视觉模型 + 元件映射表自动匹配，向工程师提供：
+UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web 的一站式平台。通过 FastAPI 后端 + Vue 3 前端，向工程师提供：
 
-- 在浏览器中上传 PDF 图纸并自动预处理
-- YOLO 自动检测仓位区域（Slot Detection）
-- 豆包视觉模型识别仓位内电气元件（断路器、隔离开关、指示灯等）
-- 元件映射表自动匹配 line1-line4 参数（支持精确匹配、模糊匹配、电流/电压数值替换）
+- 在浏览器中上传 PDF 图纸并自动预处理（转 PNG / 逐页预览）
+- YOLO 自动检测仓位区域（Slot Detection），支持人工标注补充
+- 豆包 Seed 2.0 Mini 视觉模型识别仓位内电气元件（断路器、隔离开关、指示灯等）
+- 元件映射表自动匹配 line1-line4 参数（精确匹配 + 模糊匹配 + 电流/电压数值替换）
 - 人工审核与修正（仓位标注、元件确认、风格标注）
 - Excel 导出完整的元件参数表
+- 顶部消息中心实时跟踪上传 / 检测 / 导出任务的处理状态（含 MQ 异步元件检测轮询）
 
-**核心目标**：把原本依赖人工逐页识别图纸的流程，迁移到 AI 辅助 + 人工复核的半自动化 Web 平台。
+**核心目标**：围绕电气图纸仓位与元件的全生命周期管理，提供自动化的仓位识别、元件参数提取、人工复核与 Excel 导出能力，帮助工程师高效完成图纸元件参数表的整理，降低人工识图成本与识别错误率。
 
 ---
 
@@ -235,11 +236,16 @@ ui-extract-roi-3/
 │   ├── DB_MIGRATION_component_detections.md
 │   ├── DB_MIGRATION_slot_detections.md
 │   └── 识别与填充流程说明.md
-├── scripts/                              # 运维脚本（模型下载/映射加载/数据迁移/历史回填）
+├── scripts/                              # 运维脚本
+│   └── backfill_component_detections.py   # 从 JSON 回填 DB（修复 detection_id 跨 job 冲突）
 ├── sql/
 │   └── component_mappings.sql            # 元件映射表建表与初始化数据（127 条）
 ├── .env.example                          # 环境变量示例
 ├── .gitignore                            # Git 忽略规则
+├── Dockerfile                            # 后端镜像
+├── Dockerfile.frontend                   # 前端镜像（含 Nginx 反代）
+├── docker-compose.yml                    # 完整编排（backend + frontend + redis）
+├── restart_services.bat                  # Windows 一键启动（backend + consumer + frontend）
 └── README.md
 ```
 
@@ -553,7 +559,7 @@ MQ 元件检测链路共三层幂等保障：
 
 **补偿 Worker**：`scripts/compensation_worker.py` 独立进程，周期性扫描 `status='queued'` 且 `queued_at < now - 600s` 的任务，重新 publish。`replay_count >= 3` 时改 `failed` 并 error_message 追加 `replay exhausted`，避免无限重发。
 
-**detection_id 后端确定性生成**：`build_detection_id(slot_id, idx)` 统一输出 `{slot_id}_det_{idx:03d}`，不再消费 LLM 返回的 detection_id（LLM 输出不稳定会破坏幂等）。
+**detection_id 后端确定性生成**：`build_detection_id(slot_id, idx, job_id)` 统一输出 `{job_id}_{slot_id}_det_{idx:03d}`，不再消费 LLM 返回的 detection_id（LLM 输出不稳定会破坏幂等）。**job_id 必须传入**：`component_detections.detection_id` 列有 UNIQUE 约束，若只拼 `slot_id + idx`，不同 job 处理同一张图纸时 slot_id 相同 → detection_id 相同 → `ON CONFLICT DO UPDATE` 会把前一个 job 的行覆盖成后一个 job 的（job_id 也被改写），导致前一个 job"几个小时后部分仓位数据消失"。历史遗留的旧格式行（无 job_id 前缀）可通过 `scripts/backfill_component_detections.py` 回填升级。
 
 ### 运维迁移
 
@@ -1090,20 +1096,40 @@ pip install mkl==2021.4.0
 ```powershell
 # 1. 预演（不写入）
 python scripts/backfill_component_detections.py --dry-run
-python scripts/backfill_slot_detections.py --dry-run
+python scripts/backfill_component_detections.py --dry-run
 
-# 2. 实际回填（幂等：ON CONFLICT DO UPDATE）
-python scripts/backfill_component_detections.py --apply
-python scripts/backfill_slot_detections.py --apply
+# 2. 实际回填（幂等：ON CONFLICT DO UPDATE；写入前自动备份到 scripts/_backfill_backup/）
+python scripts/backfill_component_detections.py --apply --backup
 ```
 
-回填脚本会自动跳过 schema 不识别的 JSON 文件，500 行/批，使用 `INSERT ... ON CONFLICT` 保证幂等。
+回填脚本会自动跳过找不到 job 目录的 job，500 行/批，使用 `INSERT ... ON CONFLICT` 保证幂等。
+写入前的 CSV 备份在 `scripts/_backfill_backup/`，**已在 `.gitignore` 中忽略**，仅本地保留供核查。
+
+### Q10：如何修复 detection_id 跨 job 冲突导致的历史数据丢失？
+
+现象：MQ 检测全部 succeeded，但几个小时后查看时部分仓位在 `component_detections` 表中消失。根因是旧版本 `build_detection_id(slot_id, idx)` 不含 `job_id`，不同 job 处理同一 slot_id 时 `ON CONFLICT (detection_id) DO UPDATE` 会把前一个 job 的行覆盖成后一个 job 的（job_id 也被改写）。
+
+修复：
+- 代码已修复（`build_detection_id(slot_id, idx, job_id)` 拼入 job_id 前缀），重启后新数据正常
+- 历史已丢失的 job 用 `scripts/backfill_component_detections.py` 从 `corrected_component_summary.json` 重建
 
 ---
 
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-12 (修复 detection_id 跨 job 冲突 + 文档清理)
+
+- **严重 Bug 修复**：元件检测完后"几个小时后部分仓位数据消失"的根因——`build_detection_id(slot_id, idx)` 不含 `job_id`，不同 job 处理同一张图纸时 slot_id 相同 → detection_id 相同 → `ON CONFLICT (detection_id) DO UPDATE` 会把前一个 job 的行整体改写成后一个 job 的（连 `job_id` 也被改写），导致前一个 job 的部分仓位数据"消失"。
+- **`detection_id_generator.py`**：`build_detection_id(slot_id, idx, job_id="")` 加入 job_id 前缀，输出 `{job_id}_{slot_id}_det_{idx:03d}`（≤60 字符 < VARCHAR(64)），保证跨 job 唯一。
+- **调用点统一传入 job_id**：
+  - `mq_consumer.py` MQ 路径
+  - `slot_detection.py` `detect_single_slot` / `run_real_component_pipeline`
+  - `component_review.py` `save_component_review`
+- **新增回填脚本 `scripts/backfill_component_detections.py`**：从 `corrected_component_summary.json` 重建 `component_detections` 表的行（按新格式 detection_id），支持 dry-run / apply / 备份 / 单 job 指定。备份目录 `scripts/_backfill_backup/` 已在 `.gitignore` 中忽略。
+- **文档清理**：删除 `frontend/README.md`（与主 README 重复）、`DEPLOYMENT.md`、`DB_SCHEMA_CHANGES.md`、`docs/DB_SCHEMA_FULL.md`（已被主 README 完整覆盖）。`.gitignore` 新增 `diag_*.py` 与 `scripts/_backfill_backup/` 忽略项。
+- **FAQ 补 Q10**：detection_id 冲突现象、根因、修复步骤。
 
 ### 2026-08-11-3 (清理无用文件 + 启动脚本)
 
@@ -1146,6 +1172,15 @@ python scripts/backfill_slot_detections.py --apply
   - `component_match.py`：删除 `_merge_slot_common_codes` 的缓存命中 dump 日志
 - **影响范围**：`backend/app/services/{mq_consumer, slot_detection, component_review, component_match, doubao_api_service, job_service, slot_common_code_cache}.py` + `backend/app/routers/jobs.py`
 - **未触发用户可见行为变更**：所有调试日志已被等价非调试日志或同源代码路径取代；MQ 路径与同步单仓位检测的行为差异已消除（均落 DB + 落 json + 写 Redis）
+
+### 2026-08-11 (slot_common_code 二值化 + 仪表过滤放宽)
+
+- **slot_common_code 识别优化**：`doubao_api_service` 新增 `_read_image_base64` 辅助方法——将仓位图先转灰度、自适应对比度拉伸、**Otsu 自适应阈值**二值化为黑白图后再编码输入 LLM（去除灰阶底纹/浅色噪声，突出文字与线条轮廓；用 Otsu 而非固定 128 阈值，避免偏亮/偏暗图把细文字抹掉），提升 LLM 对右下角公共仓号 `slot_common_code` 及元件文字的识别准确率；单图路径 `extract_components_from_image` 与多图批量路径 `extract_components_multi_slot` 均统一走该辅助方法，并打印「仓位图二值化已生效」日志（含阈值与图幅）；PIL 不可用或解码失败时自动回退原始图片编码并打 warning，不影响主流程
+- **DPA/MPA/CVM/DPM 过滤放宽（MQ + 实时同步生效）**：`component_review._process_detected_components` 中的仪表过滤条件去除 `is_fallback` 限制，只要 DPA/MPA/CVM/DPM 元件的 `top_left_corner` 等于该仓位公共仓号（`slot_common_norm`）即过滤；同时覆盖 MQ 路径（`detect_one_slot`）与实时检测路径（前端点"确认并继续"），并同步更新上方注释
+- **detect_single_slot 过滤后回写 DB**：`detect_single_slot` 在 `_process_detected_components` 过滤完成后，按 `(job_id, slot_id)` 调用新增的 `component_detection_repository.delete_by_slot` 删除该 slot 旧 `component_detections` 行，再 `bulk_upsert` 当前过滤后的元件明细——保证前端审核页 DB 路径读到的就是当前过滤后的结果，不再依赖"先读到旧数据再过滤"的兜底链路；DB 写失败降级为 warning，不影响 `component_summary.json` 增量落盘
+- **批量流水线过滤对齐**：`detect_multiple_slots` 多图批路径原本用 `if not comp.get("is_fallback"): kept_multi.append(comp); continue` 反向条件，导致**任何情况下都不会进入 `_is_meter and tlc==common` 过滤分支**（这是上一轮保留方案 B 时写反的逻辑）；改为只看 `_is_meter and tlc == slot_common_norm`，并加 INFO 日志。`run_real_component_pipeline` 落库路径去掉 `_pipeline_is_fallback` 前置，与 MQ 共用的 `_process_detected_components` / `detect_multiple_slots` 单图路径行为对齐
+- **save_component_review 改为增量 merge**：旧逻辑用 `component_summary["roi_results"] = []` + 整体重建 + `bulk_upsert(flat_detections)`，会清空前端没传的 slot 的数据（典型场景：前端审核页因 Pinia 缓存/DB 路径只看到部分 slot）。改为以 raw `component_summary.json` 为基底，按 `slot_id` 建索引后只覆盖前端传来的 slot，前端没传的 slot 重新挂回 `roi_results` 保留原状；DB 双写也对应改为「仅对 incoming_slot_ids 做 delete_by_slot + bulk_upsert」，不会清空其他 slot 的历史数据
+- **DB 写入原子化（修复 DB 数据凭空消失）**：`delete_by_slot` 之前立即 `commit`，但 `bulk_upsert` 失败时 `session.rollback()` 只能回滚 upsert，不能回滚已 commit 的 delete——导致 `save_component_review` / `detect_single_slot` 在 DB 写入失败时**只剩 delete 生效、upsert 被回滚**，slot 数据凭空消失。改为 `delete_by_slot(commit=False)`，让 delete 与 bulk_upsert 共用同一事务，任一步骤失败都整体回滚，slot 旧数据保留。`save_component_review` 双写 DB 状态独立 INFO 日志，便于排查写入失败
 
 ### 2026-08-10 (style 字段修复 + LLM 与基色解耦)
 

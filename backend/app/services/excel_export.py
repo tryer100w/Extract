@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -86,8 +87,12 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
                 if "未匹配到" in review_reason:
                     continue
 
-                if not top_left_corner:
-                    top_left_corner = detection.get("id_text", "").strip()
+                if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
+                    # 兜底回退到 id_text 仅在 id_text 本身也是合法 '#数字+字母' 格式时使用,
+                    # 否则保留为空, 由前端审核补全. 避免 '630A TPN MCCB' / 'E' 这类
+                    # 非仓号内容被错误写入仓号列.
+                    id_text_fallback = detection.get("id_text", "").strip()
+                    top_left_corner = id_text_fallback if re.match(r'^#\d+[A-Za-z]$', id_text_fallback) else ""
 
                 # style：元件级优先，回退到 slot 级；非法/方向不符的历史残留归一为基色默认
                 det_style = str(detection.get("style", "") or "").strip()

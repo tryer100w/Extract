@@ -81,6 +81,10 @@ def _process_detected_components(
     """
     processed_components = []
     any_slot_code_invalid = False
+    logger.info(
+        "_process_detected_components 入口: api_provider=%s slot_common_code=%r 共 %d 个元件待处理",
+        api_provider, slot_common_code, len(components or []),
+    )
     for comp in components:
         id_text = _correct_slot_code(comp.get("id_text", "").strip())
         line_name = comp.get("line_name", "").strip()
@@ -195,15 +199,31 @@ def _process_detected_components(
         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
             top_left_corner = id_text
 
+        # 仓号回退 2：id_text 仍非 '#数字+字母' 格式时，用仓位公共仓号 slot_common_code 兜底。
+        # 这是 LLM prompt 规则 1 中规定的"元件正下方/内部均无仓号时回退到右下角公共仓号"，
+        # 旧逻辑缺失此兜底，导致同一仓位内部分元件仓号被写入空字符串。
+        # 同时计算归一化后的公共仓号，供下方 DPA 过滤分支复用。
+        slot_common_norm = _correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
+        # 仓号是否经过 slot_common_code 兜底（区别于 LLM 直接识别出或 id_text 回退命中），
+        # 用于下方 DPA/MPA/CVM/DPM 过滤分支精准识别"无独立仓号"的仪表元件。
+        is_fallback = False
+        if (
+            (not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner))
+            and slot_common_norm
+            and re.match(r'^#\d+[A-Za-z]$', slot_common_norm)
+        ):
+            top_left_corner = slot_common_norm
+            is_fallback = True
+
         # 仓号回退后仍无效（用于触发重试）
         if not top_left_corner or not re.match(r'^#\d+[A-Za-z]$', top_left_corner):
             any_slot_code_invalid = True
 
         # DPA / MPA / CVM / DPM 仪表/电表元件过滤：
-        # 若元件的 top_left_corner 等于该仓位的公共仓号（slot_common_code），
-        # 说明该元件没有独立仓号（只是回退），则过滤掉不写入结果。
-        # 其它元件不受此规则影响；slot_common_code 为空时也视为无可比对的公共仓号，
-        # 不过滤（保守）。
+        # 元件的 top_left_corner 等于该仓位公共仓号（slot_common_norm）时直接过滤，
+        # 无论仓号是经 slot_common_code 兜底得到，还是 LLM 直接识别出独立仓号但与公共仓号相同。
+        # 同时覆盖 MQ 路径与实时检测路径（_process_detected_components 为两者共用入口）。
+        # slot_common_code 为空时无公共仓号可比对，不过滤（保守）。
         # 判定 DPA/MPA/CVM/DPM 仪表/电表元件：
         # 优先看 id_text / matched_mapping_key（类型字段）,
         # 仅当二者都为空（fill_mapping_details 未匹配 + id_text 仅 #数字+字母）时,
@@ -228,7 +248,6 @@ def _process_detected_components(
                 or "MULTI-FUNCTION POWER" in spec_blob
             ):
                 is_meter = True
-        slot_common_norm = _correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
         if is_meter and slot_common_norm and top_left_corner and top_left_corner == slot_common_norm:
             logger.info(
                 "过滤仓号等于公共仓号的仪表元件: slot=%s id_text=%s spec=%s matched=%s common=%s",
@@ -265,6 +284,9 @@ def _process_detected_components(
             "line_name": line_name,
             "specification": specification,
             "style": style_value,
+            # 仓号是否经 slot_common_code 兜底回退（True 表示该元件没有独立仓号）。
+            # 下游 DPA/MPA/CVM/DPM 仪表过滤、Excel 标注等都可根据此标志精准处理。
+            "is_fallback": is_fallback,
         })
 
     return processed_components, any_slot_code_invalid
@@ -506,10 +528,22 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
         else:
             component_summary = {}
 
-        component_summary["roi_results"] = []
+        # 以 raw component_summary.json 为基底,按 slot_id 索引化;
+        # 前端传来的 rois 仅作为"待覆盖项"做局部 merge——避免清空前端没传的 slot。
+        # 之前用 component_summary["roi_results"] = [] + 整体重建,
+        # 会导致前端没传的 slot 数据丢失(典型场景: 前端审核页因 Pinia 缓存/DB 路径只看到部分 slot)。
+        existing_rois = component_summary.get("roi_results", []) or []
+        existing_slots_by_id: dict[str, dict] = {}
+        for _roi in existing_rois:
+            for _slot in _roi.get("slot_results", []) or []:
+                _sid = str(_slot.get("slot_id", ""))
+                if _sid:
+                    existing_slots_by_id[_sid] = _slot
 
-        # 同步收集用于双写到 component_detections 的扁平化记录
+        # 同步收集用于双写到 component_detections 的扁平化记录（仅前端传来的 slot）
         flat_detections: list[dict] = []
+        # 跟踪前端传来的 slot_id 集合,用于 DB 增量更新
+        incoming_slot_ids: list[str] = []
 
         for roi_entry in rois:
             roi_id = roi_entry.get("roi_id", "")
@@ -567,7 +601,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     comp_style = str(comp.get("style", "") or "").strip()
                     if comp_style not in _STYLE_VALUES or not _style_matches_base(comp_style, jobs_style):
                         comp_style = slot_style
-                    detection_id = build_detection_id(slot_id, len(detections))
+                    detection_id = build_detection_id(slot_id, len(detections), job_id)
                     detection_record = {
                         "detection_id": detection_id,
                         "bbox_2d": comp.get("bbox_2d", [0.0, 0.0, 0.0, 0.0]),
@@ -615,12 +649,40 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                     "slot_common_code": slot_common_code_save,
                 })
 
+                # 标记为"前端传来",从 existing_slots_by_id 中移除（剩下的就是没传的,要保留原状）
+                existing_slots_by_id.pop(slot_id, None)
+                if slot_id:
+                    incoming_slot_ids.append(slot_id)
+
             component_summary["roi_results"].append({
                 "roi_id": roi_id,
                 "roi_index": roi_index,
                 "roi_png_path": roi_png_path,
                 "slot_results": slot_results,
             })
+
+        # 把前端没传的 slot 重新补回 component_summary["roi_results"]（保持原状）
+        # 按 roi_id 重新挂回各自 ROI;若原 slot 的 roi_id 找不到对应 ROI 则挂到最后一个 ROI
+        if existing_slots_by_id:
+            preserved = list(existing_slots_by_id.values())
+            last_roi_index = len(component_summary["roi_results"]) - 1
+            for preserved_slot in preserved:
+                preserved_roi_id = ""  # 旧数据无 roi_id 关联信息,挂到最后一个 ROI
+                attached = False
+                if preserved_roi_id:
+                    for _roi in component_summary["roi_results"]:
+                        if _roi.get("roi_id") == preserved_roi_id:
+                            _roi.setdefault("slot_results", []).append(preserved_slot)
+                            attached = True
+                            break
+                if not attached and last_roi_index >= 0:
+                    component_summary["roi_results"][last_roi_index].setdefault(
+                        "slot_results", []
+                    ).append(preserved_slot)
+            logger.info(
+                "save_component_review 保留前端未传入的 slot: job_id=%s preserved=%d",
+                job_id, len(preserved),
+            )
 
         component_summary_dir.mkdir(parents=True, exist_ok=True)
         corrected_path = component_summary_dir / "corrected_component_summary.json"
@@ -662,26 +724,44 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
             logger.warning("save_component_review 同步 Redis 失败: %s", cache_exc)
 
         # 双写:component_detections + jobs.status=completed
+        # 仅对前端传来的 slot 做 delete_by_slot + bulk_upsert（增量覆盖）,
+        # 不会清空前端没传的 slot 在 DB 里的历史数据——与上面 corrected json 的 merge 策略一致。
+        # delete_by_slot(commit=False) 与 bulk_upsert 共用一个事务:任一步骤失败都整体回滚,
+        # 避免 delete 已生效但 upsert 失败导致的"slot 数据凭空消失"。
         from app.repositories import (
             bulk_upsert as repo_bulk_upsert,
+            delete_by_slot as repo_delete_by_slot,
             update_job as repo_update_job,
         )
         with ctx.session() as session:
             upserted = 0
-            if flat_detections:
-                try:
+            db_write_ok = True
+            try:
+                # 1) 先删前端传来的 slot 旧行(commit=False, 与 bulk_upsert 同事务)
+                for _sid in incoming_slot_ids:
+                    repo_delete_by_slot(session, job_id, _sid, commit=False)
+                # 2) 再 bulk_upsert 新的 flat_detections（内部 commit）
+                if flat_detections:
                     upserted = repo_bulk_upsert(session, flat_detections)
-                    logger.info(
-                        "save_component_review 双写 DB: job_id=%s detections=%d",
-                        job_id, upserted,
-                    )
-                except Exception as db_exc:
-                    # DB 写入失败不影响 JSON/Excel 落盘,只记录告警
-                    logger.error(
-                        "save_component_review 双写 DB 失败(不影响 JSON/Excel): job_id=%s err=%s",
-                        job_id, db_exc,
-                    )
+                logger.info(
+                    "save_component_review 双写 DB(增量): job_id=%s incoming_slots=%d detections=%d",
+                    job_id, len(incoming_slot_ids), upserted,
+                )
+            except Exception as db_exc:
+                db_write_ok = False
+                # 回滚整个事务(删除 + upsert)，保留 slot 旧数据
+                logger.error(
+                    "save_component_review 双写 DB 失败(事务已回滚, slot 旧数据保留): "
+                    "job_id=%s incoming_slots=%d err=%s",
+                    job_id, len(incoming_slot_ids), db_exc,
+                )
+            # jobs.status=completed 与 DB 写入解耦：失败也照常标记 completed,
+            # 仅日志告警（前端 Excel 导出仍可走 corrected_component_summary.json）
             repo_update_job(session, job_id, status="completed")
+            logger.info(
+                "save_component_review 双写 DB 状态: job_id=%s ok=%s",
+                job_id, db_write_ok,
+            )
 
         return {"data": {"status": "ok", "job_id": job_id, "corrected_path": str(corrected_path)}}
     except (NotFoundError, BadRequestError, DatabaseError):

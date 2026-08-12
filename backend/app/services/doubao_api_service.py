@@ -508,7 +508,7 @@ class DoubaoAPIService:
 
         slot_annotation_rule = self._build_slot_annotation_rule(jobs_style)
 
-        prompt = f"""你是一个电气柜图纸分析专家。请分析这张电气柜仓位图片，提取其中的元件信息。
+        prompt = f"""你是一个电气柜图纸分析专家。请分析这张电气柜仓位图片，提取其中的元件信息，特别注意右下角的公共仓号的识别，不要识别错了或漏了。
 
 重要规则：
 1. top_left_corner为该元件自己的仓号。**仓号必须是'# + 数字 + 大写字母'的格式（如#3B、#12A），不符合此格式的文本绝对不能当作仓号**。**每个元件必须独立判断**：先看该元件正下方或元件内部是否有符合'#数字+字母'格式的仓号（包括(#3B)这样被括号包起来的形式），若有则该元件top_left_corner就填它（去掉括号后只保留#3B）；只有当元件正下方和元件内部都没有这样的仓号时，才回退使用仓位图片右下角的整体仓号（必须也是'#数字+字母'格式）。**绝对不要把仓位右下角的仓号统一写到所有元件**，必须逐个元件独立判断。**如果某处文本不是'#数字+字母'格式，即使它紧挨着元件，也不能视为仓号**
@@ -535,7 +535,7 @@ class DoubaoAPIService:
    - 单字符元件（1、2、3、4、N、E、H、T、L、R、S、O、P 等）和多字符元件（如L1、L2、L3、H1、T1）是独立条目，必须按视觉识别到的实际字符精确匹配，不得相互替代。
 18. 单字符优先规则：当元件旁只显示一个字符时，该字符就是完整的元件标识，不要因为旁边有L1/L2/L3等同组元件就自动推断成"L"+数字的组合。L1/L2/L3 的匹配需要元件旁明确出现"L+数字"的组合文字（如"L1"），单独出现"1"不构成L1的匹配依据。
 19. 单独的文字"M"不是元件标识（不要把"M"作为独立元件返回）。如必须需要"M"组合（如"MCCB"、"M/SW"等），需要元件旁明确出现"MCCB"或"M/SW"等完整文字才能返回。
-20. 顶层字段 slot_common_code（重要）：这是该仓位**公共仓号**——指仓位图片**右下角**的仓号（如#1H、#13G），**所有元件共享**的仓号。请从图片右下角识别并填入；如果右下角没有可识别的'#数字+字母'格式仓号则填空字符串。后端会用该值与每个元件的 top_left_corner 对比：若 DPA/MPA/CVM/DPM 这 4 类仪表/电表元件的 top_left_corner == slot_common_code（即只是公共仓号回退、没有独立仓号），后端会自动过滤掉不写入结果；其他类型元件不受此对比影响。**因此：必须如实填写 slot_common_code**，不要照搬其它元件的 top_left_corner。
+20. 顶层字段 slot_common_code（重要）：这是该仓位**公共仓号**——指仓位图片**右下角**的仓号（如#1H、#13G），**所有元件共享**的仓号。请从图片右下角识别并填入；如果右下角没有可识别的'#数字+字母'格式仓号则填空字符串。后端会用该值与每个元件的 top_left_corner 对比：若 DPA/MPA/CVM/DPM 这 4 类仪表/电表元件的 top_left_corner == slot_common_code（即只是公共仓号回退、没有独立仓号），后端会自动过滤掉不写入结果；其他类型元件不受此对比影响。**因此：必须如实填写 slot_common_code**。
 
 {extra_hint}
 {mapping_text}
@@ -562,7 +562,7 @@ class DoubaoAPIService:
   "total_components": 元件总数,
   "recognized": true/false,
   "slot_annotation": "仓位三角R标记:如果该仓位图片右下角仓号正上方存在'三角形内嵌字母R'的符号则填'有',否则填'无'",
-  "slot_common_code": "该仓位公共仓号，即仓位图片右下角'#数字+字母'格式的仓号（如'#1H'、'#13G'）。如果右下角无法识别则填空字符串"
+  "slot_common_code": "该仓位公共仓号，即仓位图片右下角'#数字+字母'格式的仓号（如'#1H'、'#13G'）。"
 }}
 
 字段说明：
@@ -616,6 +616,11 @@ class DoubaoAPIService:
 
                 parsed_result = self._extract_json_from_response(content)
                 if parsed_result:
+                    # 调试日志: 打印 LLM 返回的完整 JSON（含仓号 top_left_corner / 公共仓号 slot_common_code）
+                    logger.info(
+                        "Doubao 单图识别返回完整JSON: %s",
+                        json.dumps(parsed_result, ensure_ascii=False, indent=2),
+                    )
                     # 线路名字段暂时不使用，强制清空（不依赖LLM识别）
                     for comp in parsed_result.get("components", []) or []:
                         comp["top_right_corner"] = ""
@@ -831,6 +836,11 @@ class DoubaoAPIService:
 
                         parsed_result = self._extract_json_from_response(content)
                         if parsed_result and "results" in parsed_result:
+                            # 调试日志: 打印 LLM 返回的完整 JSON（含仓号 top_left_corner / 公共仓号 slot_common_code）
+                            logger.info(
+                                "Doubao 多图识别返回完整JSON: %s",
+                                json.dumps(parsed_result, ensure_ascii=False, indent=2),
+                            )
                             for slot_result in parsed_result["results"]:
                                 slot_id = slot_result.get("slot_id", "")
                                 # 线路名字段暂时不使用，强制清空每个元件的 top_right_corner
