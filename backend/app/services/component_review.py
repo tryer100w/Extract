@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from typing import Any
 
 from app.core.context import AppContext
 from app.core.exceptions import (
@@ -22,17 +23,18 @@ from app.core.logger import get_logger
 from app.repositories import get_job, update_job
 from app.utils import build_detection_id
 from app.services.component_match import (
-    _normalize_component_text,
-    _correct_slot_code,
+    normalize_component_text,
+    correct_slot_code,
+    is_meter_detection,
     resolve_job_dir_by_id,
     read_component_summary,
     read_slot_summary,
     read_slot_crop_map,
     read_slot_bbox_map,
-    _STYLE_VALUES,
-    _normalize_jobs_style,
-    _style_matches_base,
-    _resolve_final_style,
+    STYLE_VALUES,
+    normalize_jobs_style,
+    style_matches_base,
+    resolve_final_style,
 )
 from app.services.excel_export import generate_excel
 
@@ -86,14 +88,14 @@ def _process_detected_components(
         api_provider, slot_common_code, len(components or []),
     )
     for comp in components:
-        id_text = _correct_slot_code(comp.get("id_text", "").strip())
+        id_text = correct_slot_code(comp.get("id_text", "").strip())
         line_name = comp.get("line_name", "").strip()
         specification = comp.get("specification", "").strip()
         line1 = comp.get("line1", "").strip()
         line2 = comp.get("line2", "").strip()
         line3 = comp.get("line3", "").strip()
         line4 = comp.get("line4", "").strip()
-        top_left_corner = _correct_slot_code(comp.get("top_left_corner", "").strip())
+        top_left_corner = correct_slot_code(comp.get("top_left_corner", "").strip())
         # 线路名字段暂时不使用，强制清空
         top_right_corner = ""
         review_reason = comp.get("review_reason", "").strip()
@@ -133,12 +135,12 @@ def _process_detected_components(
                 all_texts = [t.strip().upper() for t in all_texts if t and t.strip()]
 
                 for mapping_key in component_mapping:
-                    normalized_key = _normalize_component_text(mapping_key)
+                    normalized_key = normalize_component_text(mapping_key)
                     key_words = set(normalized_key.split())
 
                     score = 0
                     for text in all_texts:
-                        normalized_text = _normalize_component_text(text)
+                        normalized_text = normalize_component_text(text)
                         text_words = set(normalized_text.split())
 
                         common_words = key_words & text_words
@@ -162,7 +164,7 @@ def _process_detected_components(
                         field_value = entry.get(field, "").upper()
                         if field_value:
                             for text in all_texts:
-                                normalized_text = _normalize_component_text(text)
+                                normalized_text = normalize_component_text(text)
                                 if _has_consecutive_match_simple(normalized_text, field_value):
                                     score += 3
 
@@ -203,7 +205,7 @@ def _process_detected_components(
         # 这是 LLM prompt 规则 1 中规定的"元件正下方/内部均无仓号时回退到右下角公共仓号"，
         # 旧逻辑缺失此兜底，导致同一仓位内部分元件仓号被写入空字符串。
         # 同时计算归一化后的公共仓号，供下方 DPA 过滤分支复用。
-        slot_common_norm = _correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
+        slot_common_norm = correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
         # 仓号是否经过 slot_common_code 兜底（区别于 LLM 直接识别出或 id_text 回退命中），
         # 用于下方 DPA/MPA/CVM/DPM 过滤分支精准识别"无独立仓号"的仪表元件。
         is_fallback = False
@@ -220,40 +222,17 @@ def _process_detected_components(
             any_slot_code_invalid = True
 
         # DPA / MPA / CVM / DPM 仪表/电表元件过滤：
-        # 元件的 top_left_corner 等于该仓位公共仓号（slot_common_norm）时直接过滤，
-        # 无论仓号是经 slot_common_code 兜底得到，还是 LLM 直接识别出独立仓号但与公共仓号相同。
-        # 同时覆盖 MQ 路径与实时检测路径（_process_detected_components 为两者共用入口）。
-        # slot_common_code 为空时无公共仓号可比对，不过滤（保守）。
-        # 判定 DPA/MPA/CVM/DPM 仪表/电表元件：
-        # 优先看 id_text / matched_mapping_key（类型字段）,
-        # 仅当二者都为空（fill_mapping_details 未匹配 + id_text 仅 #数字+字母）时,
-        # 才回退到看 LLM 描述字段（line3='多功能電路分析表' 等），
-        # 避免 'B.B.C.' 这类元件被描述里的 'CVM' 字样误判为 meter。
-        comp_type_id = (
-            (comp.get("id_text", "") or "").strip().upper() + " " +
-            (comp.get("matched_mapping_key", "") or "").strip().upper()
+        # 统一调用 component_match.is_meter_detection(comp, slot_common_code)
+        # 判定并决策是否过滤（避免与 get_component_review_data 重复实现）。
+        _is_meter, comp_type_id, _slot_common_norm2, _should_skip = is_meter_detection(
+            comp, slot_common_code
         )
-        is_meter = any(
-            re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', comp_type_id)
-            for t in ("DPA", "MPA", "CVM", "DPM")
-        )
-        if not is_meter and not comp_type_id.strip():
-            spec_blob = " ".join(
-                (comp.get(k, "") or "").strip().upper()
-                for k in ("specification", "line1", "line2", "line3", "line4")
-            )
-            if (
-                "电路分析" in spec_blob
-                or "POWER ANALYZER" in spec_blob
-                or "MULTI-FUNCTION POWER" in spec_blob
-            ):
-                is_meter = True
-        if is_meter and slot_common_norm and top_left_corner and top_left_corner == slot_common_norm:
+        if _should_skip:
             logger.info(
                 "过滤仓号等于公共仓号的仪表元件: slot=%s id_text=%s spec=%s matched=%s common=%s",
                 top_left_corner, id_text, specification,
                 (comp.get("matched_mapping_key", "") or "").strip(),
-                slot_common_norm,
+                _slot_common_norm2,
             )
             continue
 
@@ -268,7 +247,7 @@ def _process_detected_components(
 
         # style 取值: 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到最终枚举
         # (用户上传时已选基色 → 见 jobs_style; 是否翻红字仅看 slot_annotation)
-        style_value = _resolve_final_style(jobs_style, slot_annotation)
+        style_value = resolve_final_style(jobs_style, slot_annotation)
 
         processed_components.append({
             "score": comp.get("confidence", 0.8),
@@ -292,204 +271,245 @@ def _process_detected_components(
     return processed_components, any_slot_code_invalid
 
 
-def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
-    """合并元件检测和仓位结果，返回前端审核数据结构（rois/slots/components）."""
-    try:
-        job_dir = resolve_job_dir_by_id(ctx, job_id)
+def _resolve_component_style(
+    det_style_raw: Any,
+    jobs_style: str,
+    slot_style: str,
+) -> str:
+    """解析单元件最终 style。
 
-        # 审核数据走默认(DB 优先)路径——MQ 路径只写 DB 不写 json,
-        # 强制走 JSON 会漏掉 MQ 检测的结果。slot_common_code 在 DB 路径下
-        # 由 _merge_slot_common_codes 从 Redis/json 兜底合并。
+    规则：优先使用 detection 自身的 style 字段（已落库为 4 枚举最终值）；
+    若缺失/非法/与 jobs.style 基色方向不符（历史残留，如黑底白字任务里的旧'白底红字'），
+    则继承 slot 级翻译后的最终值。
+
+    参数：
+        - det_style_raw: 单个 detection 的 style 字段（可能是任意值）。
+        - jobs_style: 任务级基色（jobs.style，'白底黑字' / '黑底白字'）。
+        - slot_style: slot 级翻译后的最终 style。
+
+    返回：合法的 4 枚举之一。
+    """
+    det_style = str(det_style_raw or "").strip()
+    if det_style in STYLE_VALUES and style_matches_base(det_style, jobs_style):
+        return det_style
+    return slot_style
+
+
+def _infer_slot_common_code(detections: list) -> str:
+    """从 detections 推断该仓位的公共仓号。
+
+    历史 component_summary.json 可能没有 slot_common_code 字段。
+    用该仓位里出现频次最高、且符合 '#数字+字母' 格式的 top_left_corner 推断公共仓号。
+
+    参数：
+        - detections: 单 slot 下的 detection 列表。
+
+    返回：推断的公共仓号；找不到则返回空串。
+    """
+    counter: Counter = Counter()
+    for det in detections or []:
+        tlc = str(det.get("top_left_corner", "") or "").strip()
+        if re.match(r'^#\d+[A-Za-z]$', tlc):
+            counter[tlc] += 1
+    if not counter:
+        return ""
+    return counter.most_common(1)[0][0]
+
+
+def _build_slot_view(
+    slot_id: str,
+    slot_index: int,
+    slot_result: dict,
+    slot_bbox_map: dict,
+    slot_crop_map: dict,
+    jobs_style: str,
+    roi_id: str,
+    x0: int,
+    y0: int,
+    job_id: str,
+) -> dict:
+    """装配单个 slot 的前端展示结构。
+
+    负责 4 件事：
+      1. slot_style 翻译（LLM 的 slot_annotation + jobs.style 基色 → 最终 4 枚举）。
+      2. 公共仓号兜底（优先 slot_result.slot_common_code，缺失则按 tlc 频次推断）。
+      3. DPA/MPA/CVM/DPM 仪表过滤（复用 is_meter_detection）。
+      4. 单元件 bbox 坐标变换（局部 → 全局）。
+
+    参数：slot_id / slot_index / slot_result（component_summary 单个 slot_result 节点）
+    / slot_bbox_map / slot_crop_map / jobs_style / roi_id / x0 / y0 / job_id。
+
+    返回：可直接序列化给前端的 slot view dict。
+    """
+    slot_key = f"{roi_id}_{slot_index}"
+    if slot_key not in slot_bbox_map:
+        return None
+    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
+    slot_crop_path = slot_crop_map.get(slot_key, "")
+
+    slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
+    slot_style = resolve_final_style(jobs_style, slot_annotation)
+    slot_common_code = str(slot_result.get("slot_common_code", "") or "").strip()
+    if not slot_common_code:
+        slot_common_code = _infer_slot_common_code(slot_result.get("detections", []) or [])
+
+    components: list[dict] = []
+    raw_dets = slot_result.get("detections", []) or []
+    for det in raw_dets:
+        _is_meter_det, _det_type_id, _slot_common_norm3, should_skip = is_meter_detection(
+            det, slot_common_code
+        )
+        if should_skip:
+            logger.info(
+                "get_component_review_data 过滤仓号等于公共仓号的仪表元件: "
+                "slot=%s id=%s tlc=%s common=%s",
+                slot_id,
+                det.get("id_text", ""),
+                det.get("top_left_corner", ""),
+                _slot_common_norm3,
+            )
+            continue
+
+        det_bbox = det.get("bbox_px", [0, 0, 0, 0])
+        global_bbox = [
+            det_bbox[0] + x0,
+            det_bbox[1] + y0,
+            det_bbox[2] + x0,
+            det_bbox[3] + y0,
+        ]
+        det_style = _resolve_component_style(det.get("style", ""), jobs_style, slot_style)
+        components.append({
+            "score": det.get("score", 0),
+            "bbox_px": global_bbox,
+            "ocr_text": "",
+            "line1": det.get("line1", ""),
+            "line2": det.get("line2", ""),
+            "line3": det.get("line3", ""),
+            "line4": det.get("line4", ""),
+            "top_left_corner": det.get("top_left_corner", ""),
+            "top_right_corner": det.get("top_right_corner", ""),
+            "review_reason": det.get("review_reason", ""),
+            "id_text": det.get("id_text", ""),
+            "line_name": det.get("line_name", ""),
+            "specification": det.get("specification", ""),
+            "style": det_style,
+        })
+
+    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
+    return {
+        "slot_id": slot_id,
+        "slot_index": slot_index,
+        "bbox_px": slot_bbox,
+        "components": components,
+        "ocr_text": "",
+        "ocr_confidence": 0.0,
+        "slot_image_url": slot_image_url,
+    }
+
+
+def _build_empty_slot_view(
+    roi_id: str,
+    record: dict,
+    slot_bbox_map: dict,
+    slot_crop_map: dict,
+    job_id: str,
+) -> dict:
+    """当 component_summary 为空、但 slot_summary 有 records 时,
+    用占位 (空 components) 装配一个 slot view。供前端展示仓位骨架。"""
+    slot_index = record.get("slot_index", 0)
+    slot_id = record.get("slot_id", f"{roi_id}_slot_{slot_index:03d}")
+    slot_key = f"{roi_id}_{slot_index}"
+    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
+    slot_crop_path = slot_crop_map.get(slot_key, "")
+    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
+    return {
+        "slot_id": slot_id,
+        "slot_index": slot_index,
+        "bbox_px": slot_bbox,
+        "components": [],
+        "ocr_text": "",
+        "ocr_confidence": 0.0,
+        "slot_image_url": slot_image_url,
+    }
+
+
+def _assemble_roi_with_components(
+    roi_entry: dict,
+    slot_bbox_map: dict,
+    slot_crop_map: dict,
+    jobs_style: str,
+    job_id: str,
+) -> dict:
+    """component_summary.roi_results 单节点 → 前端 roi 视图（含 slot 装配 + 坐标变换）。"""
+    roi_id = str(roi_entry.get("roi_id", ""))
+    image_url = f"/api/jobs/{job_id}/artifacts/{roi_entry.get('roi_png_path', '') or ''}"
+    slots: list[dict] = []
+    for slot_result in roi_entry.get("slot_results", []) or []:
+        slot_id = slot_result.get("slot_id", "")
+        slot_index = slot_result.get("slot_index", 0)
+        slot_bbox = slot_bbox_map.get(f"{roi_id}_{slot_index}", [0, 0, 0, 0])
+        x0, y0 = slot_bbox[0], slot_bbox[1]
+        view = _build_slot_view(
+            slot_id, slot_index, slot_result,
+            slot_bbox_map, slot_crop_map,
+            jobs_style, roi_id, x0, y0, job_id,
+        )
+        if view is not None:
+            slots.append(view)
+    return {
+        "roi_id": roi_id,
+        "roi_index": roi_entry.get("roi_index", 1),
+        "image_url": image_url,
+        "slots": slots,
+    }
+
+
+def get_component_review_data(ctx: AppContext, job_id: str) -> dict:
+    """合并元件检测和仓位结果，返回前端审核数据结构（rois/slots/components）。
+
+    编排流程：
+      1) DB 优先读 component_summary / slot_summary（MQ 路径只写 DB）
+      2) 读 jobs.style 基色
+      3) 遍历 rois → 对每个 roi 调用 _assemble_roi_with_components 装配
+      4) component_summary 为空时退化用 slot_summary 占位
+    """
+    try:
         component_summary = read_component_summary(ctx, job_id)
         slot_summary = read_slot_summary(ctx, job_id)
 
-        # 读取 jobs.style 基色（用于把 component_summary 里残留的旧 slot_annotation
-        # 翻译成最终 4 枚举,保持向后兼容历史 corrected 摘要）
         jobs_style = "白底黑字"
         try:
             with ctx.session() as session:
                 job_row = get_job(session, job_id)
             if job_row:
-                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+                jobs_style = normalize_jobs_style(job_row.get("style", "白底黑字"))
         except Exception as db_exc:
             logger.warning(f"get_component_review_data 读 jobs.style 失败,使用默认: {db_exc}")
 
         slot_bbox_map = read_slot_bbox_map(slot_summary)
         slot_crop_map = read_slot_crop_map(slot_summary)
 
-        # slot_summary 中 roi 的 roi_id -> roi_png_path 映射,用于补齐 DB 路径缺失的 roi_png_path
-        slot_roi_png_by_id = {
-            str(roi.get("roi_id", "")): str(roi.get("roi_png_path", "") or "")
-            for roi in slot_summary.get("roi_results", [])
-        }
-
-        rois = []
         component_roi_results = component_summary.get("roi_results", [])
-
         if component_roi_results:
-            for roi_entry in component_roi_results:
-                roi_id = str(roi_entry.get("roi_id", ""))
-                roi_index = roi_entry.get("roi_index", 1)
-                roi_png_path = roi_entry.get("roi_png_path", "") or slot_roi_png_by_id.get(roi_id, "")
-
-                image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
-
-                slots = []
-                for slot_result in roi_entry.get("slot_results", []):
-                    slot_id = slot_result.get("slot_id", "")
-                    slot_index = slot_result.get("slot_index", 0)
-
-                    slot_key = f"{roi_id}_{slot_index}"
-                    if slot_key not in slot_bbox_map:
-                        continue
-                    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
-                    slot_crop_path = slot_crop_map.get(slot_key, "")
-
-                    x0, y0 = slot_bbox[0], slot_bbox[1]
-
-                    ocr_text = ""
-                    ocr_confidence = 0.0
-
-                    # slot 级注解: 旧版是 LLM 输出的 3 枚举事实信号,新版翻译成 4 枚举最终值
-                    slot_annotation = str(slot_result.get("slot_annotation", "") or "").strip()
-                    slot_style = _resolve_final_style(jobs_style, slot_annotation)
-                    # 公共仓号：用于 DPA/MPA/CVM/DPM 元件过滤（tlc==common 则过滤）
-                    slot_common_code = str(slot_result.get("slot_common_code", "") or "").strip()
-
-                    # 兜底：历史 component_summary.json 可能没有 slot_common_code 字段。
-                    # 用该仓位里出现频次最高、且符合 '#数字+字母' 格式的 top_left_corner 推断公共仓号。
-                    if not slot_common_code:
-                        _tlc_counter = Counter()
-                        for _det in slot_result.get("detections", []) or []:
-                            _tlc = str(_det.get("top_left_corner", "") or "").strip()
-                            if re.match(r'^#\d+[A-Za-z]$', _tlc):
-                                _tlc_counter[_tlc] += 1
-                        if _tlc_counter:
-                            inferred = _tlc_counter.most_common(1)[0][0]
-                            slot_common_code = inferred
-
-                    components = []
-                    _raw_dets = slot_result.get("detections", []) or []
-                    for det in _raw_dets:
-                        # DPA/MPA/CVM/DPM 元件过滤：top_left_corner 等于公共仓号则跳过
-                        # 判定 meter 类型时只用 id_text / matched_mapping_key
-                        # （"类型"字段）——不能用 spec/line1-4 这种描述文本做子串匹配，
-                        # 否则像 'B.B.C.' 这种非 meter 元件若描述里出现 'CVM' 字样会被误判。
-                        # 仅当 id_text / matched_mapping_key 都空时,才退到看
-                        # matched_mapping_key 的前缀关键字（line3 等中文描述里"电路分析表"等）。
-                        det_type_id = (
-                            (det.get("id_text", "") or "").strip().upper() + " " +
-                            (det.get("matched_mapping_key", "") or "").strip().upper()
-                        )
-                        is_meter_det = any(
-                            re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', det_type_id)
-                            for t in ("DPA", "MPA", "CVM", "DPM")
-                        )
-                        # 兜底：id/matched 都空时,才去看 mapped/line3 等描述,
-                        # 但仅匹配 MPA 的中文/英文描述("电路分析表" / "Power Analyzer")
-                        if not is_meter_det and not det_type_id.strip():
-                            spec_blob = " ".join(
-                                (det.get(k, "") or "").strip().upper()
-                                for k in ("specification", "line1", "line2", "line3", "line4")
-                            )
-                            if (
-                                "电路分析" in spec_blob
-                                or "POWER ANALYZER" in spec_blob
-                                or "MULTI-FUNCTION POWER" in spec_blob
-                            ):
-                                is_meter_det = True
-                        det_tlc = str(det.get("top_left_corner", "") or "").strip()
-                        if slot_common_code and is_meter_det:
-                            slot_common_norm = _correct_slot_code(slot_common_code)
-                            det_tlc_norm = _correct_slot_code(det_tlc)
-                            if det_tlc_norm and det_tlc_norm == slot_common_norm:
-                                logger.info(
-                                    "get_component_review_data 过滤仓号等于公共仓号的仪表元件: "
-                                    "slot=%s id=%s tlc=%s common=%s",
-                                    slot_id, det.get("id_text", ""), det_tlc, slot_common_norm,
-                                )
-                                continue
-
-                        det_bbox = det.get("bbox_px", [0, 0, 0, 0])
-                        global_bbox = [
-                            det_bbox[0] + x0,
-                            det_bbox[1] + y0,
-                            det_bbox[2] + x0,
-                            det_bbox[3] + y0,
-                        ]
-                        # 优先使用 detection 自身的 style 字段（已落库为 4 枚举最终值）；
-                        # 若缺失/非法/与 jobs.style 基色方向不符（历史残留，如黑底白字任务里的旧'白底红字'）
-                        # 则继承 slot 级翻译后的最终值。
-                        det_style = str(det.get("style", "") or "").strip()
-                        if det_style not in _STYLE_VALUES or not _style_matches_base(det_style, jobs_style):
-                            det_style = slot_style
-                        components.append({
-                            "score": det.get("score", 0),
-                            "bbox_px": global_bbox,
-                            "ocr_text": ocr_text,
-                            "line1": det.get("line1", ""),
-                            "line2": det.get("line2", ""),
-                            "line3": det.get("line3", ""),
-                            "line4": det.get("line4", ""),
-                            "top_left_corner": det.get("top_left_corner", ""),
-                            "top_right_corner": det.get("top_right_corner", ""),
-                            "review_reason": det.get("review_reason", ""),
-                            "id_text": det.get("id_text", ""),
-                            "line_name": det.get("line_name", ""),
-                            "specification": det.get("specification", ""),
-                            "style": det_style,
-                        })
-
-                    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
-
-                    slots.append({
-                        "slot_id": slot_id,
-                        "slot_index": slot_index,
-                        "bbox_px": slot_bbox,
-                        "components": components,
-                        "ocr_text": ocr_text,
-                        "ocr_confidence": ocr_confidence,
-                        "slot_image_url": slot_image_url,
-                    })
-
-                rois.append({
-                    "roi_id": roi_id,
-                    "roi_index": roi_index,
-                    "image_url": image_url,
-                    "slots": slots,
-                })
+            rois = [
+                _assemble_roi_with_components(
+                    roi_entry, slot_bbox_map, slot_crop_map, jobs_style, job_id,
+                )
+                for roi_entry in component_roi_results
+            ]
         else:
-            for roi_entry in slot_summary.get("roi_results", []):
+            # 退化路径：component_summary 为空, 用 slot_summary.records 占位(空 components)
+            rois = []
+            for roi_entry in slot_summary.get("roi_results", []) or []:
                 roi_id = str(roi_entry.get("roi_id", ""))
-                roi_index = roi_entry.get("roi_index", 1)
-                roi_png_path = roi_entry.get("roi_png_path", "")
-
-                image_url = f"/api/jobs/{job_id}/artifacts/{roi_png_path}"
-
-                slots = []
-                for record in roi_entry.get("records", []):
-                    slot_index = record.get("slot_index", 0)
-                    slot_id = record.get("slot_id", f"{roi_id}_slot_{slot_index:03d}")
-
-                    slot_key = f"{roi_id}_{slot_index}"
-                    slot_bbox = slot_bbox_map.get(slot_key, [0, 0, 0, 0])
-                    slot_crop_path = slot_crop_map.get(slot_key, "")
-
-                    slot_image_url = f"/api/jobs/{job_id}/artifacts/{slot_crop_path}" if slot_crop_path else ""
-
-                    slots.append({
-                        "slot_id": slot_id,
-                        "slot_index": slot_index,
-                        "bbox_px": slot_bbox,
-                        "components": [],
-                        "ocr_text": "",
-                        "ocr_confidence": 0.0,
-                        "slot_image_url": slot_image_url,
-                    })
-
+                image_url = f"/api/jobs/{job_id}/artifacts/{str(roi_entry.get('roi_png_path', '') or '')}"
+                slots = [
+                    _build_empty_slot_view(roi_id, rec, slot_bbox_map, slot_crop_map, job_id)
+                    for rec in roi_entry.get("records", []) or []
+                ]
                 rois.append({
                     "roi_id": roi_id,
-                    "roi_index": roi_index,
+                    "roi_index": roi_entry.get("roi_index", 1),
                     "image_url": image_url,
                     "slots": slots,
                 })
@@ -516,7 +536,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
 
         employee_id = row["employee_id"]
         created_at = row.get("created_at")
-        jobs_style = _normalize_jobs_style(row.get("style", "白底黑字"))
+        jobs_style = normalize_jobs_style(row.get("style", "白底黑字"))
 
         job_root = ctx.job_root(employee_id, created_at, job_id)
         component_summary_dir = job_root / "component_yolo"
@@ -555,7 +575,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                 slot_id = slot.get("slot_id", "")
                 slot_index = slot.get("slot_index", 0)
 
-                slot_style = _resolve_final_style(jobs_style, str(slot.get("slot_annotation", "") or "").strip())
+                slot_style = resolve_final_style(jobs_style, str(slot.get("slot_annotation", "") or "").strip())
                 slot_common_code_save = str(slot.get("slot_common_code", "") or "").strip()
 
                 detections = []
@@ -588,8 +608,8 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                             is_meter_save = True
                     comp_tlc = str(comp.get("top_left_corner", "") or "").strip()
                     if slot_common_code_save and is_meter_save:
-                        slot_common_norm_save = _correct_slot_code(slot_common_code_save)
-                        comp_tlc_norm = _correct_slot_code(comp_tlc)
+                        slot_common_norm_save = correct_slot_code(slot_common_code_save)
+                        comp_tlc_norm = correct_slot_code(comp_tlc)
                         if comp_tlc_norm and comp_tlc_norm == slot_common_norm_save:
                             logger.info(
                                 "save_component_review 过滤仓号等于公共仓号的仪表元件: "
@@ -599,7 +619,7 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
                             continue
                     # style 字段：元件级优先，回退到 slot 级；非法/方向不符的历史残留归一为基色默认
                     comp_style = str(comp.get("style", "") or "").strip()
-                    if comp_style not in _STYLE_VALUES or not _style_matches_base(comp_style, jobs_style):
+                    if comp_style not in STYLE_VALUES or not style_matches_base(comp_style, jobs_style):
                         comp_style = slot_style
                     detection_id = build_detection_id(slot_id, len(detections), job_id)
                     detection_record = {

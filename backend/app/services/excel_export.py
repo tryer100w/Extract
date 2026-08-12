@@ -17,10 +17,10 @@ from app.core.logger import get_logger
 from app.models.database import PIPELINE_SCHEMA_VERSION
 from app.repositories import update_job
 from app.services.component_match import (
-    _STYLE_VALUES,
-    _normalize_jobs_style,
-    _style_matches_base,
-    _resolve_final_style,
+    STYLE_VALUES,
+    normalize_jobs_style,
+    style_matches_base,
+    resolve_final_style,
 )
 from app.utils.excel_utils import write_simple_xlsx
 from app.utils.file_utils import read_json, write_json
@@ -65,12 +65,12 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
     sequence_counter = 1
 
     # jobs.style 基色,用于把 slot_annotation('有'/'无')与元件 style 统一翻译成最终枚举
-    jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+    jobs_style = normalize_jobs_style(job_row.get("style", "白底黑字"))
 
     for roi_entry in component_summary.get("roi_results", []):
         for slot_result in roi_entry.get("slot_results", []):
             # slot 级 style:由 jobs.style 基色 + slot_annotation('有'/'无'三角+R) 翻译得到
-            slot_style = _resolve_final_style(
+            slot_style = resolve_final_style(
                 jobs_style, str(slot_result.get("slot_annotation", "") or "").strip()
             )
 
@@ -96,7 +96,7 @@ def generate_excel(ctx: AppContext, job_row: Any, manifest_path: Path, slot_summ
 
                 # style：元件级优先，回退到 slot 级；非法/方向不符的历史残留归一为基色默认
                 det_style = str(detection.get("style", "") or "").strip()
-                if det_style not in _STYLE_VALUES or not _style_matches_base(det_style, jobs_style):
+                if det_style not in STYLE_VALUES or not style_matches_base(det_style, jobs_style):
                     det_style = slot_style
 
                 excel_rows.append({

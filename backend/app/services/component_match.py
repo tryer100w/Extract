@@ -1,18 +1,26 @@
 """元件匹配与公共辅助模块。
 
 承载从 pipeline_service / job_service 中下沉的公共函数：
-1. 文本处理：_normalize_component_text / _simplify_specification / _correct_slot_code（元件匹配用）
-2. 元件检测 API 服务工厂：_get_component_api_service
-3. 任务产物读取公共辅助：resolve_job_dir / resolve_job_dir_by_id / read_component_summary /
+1. 文本处理：normalize_component_text / simplify_specification / correct_slot_code（元件匹配用）
+2. 元件风格映射公共逻辑：STYLE_VALUES / normalize_jobs_style / style_matches_base /
+   resolve_final_style / is_meter_detection（component_review / excel_export / slot_detection 共用）
+3. 元件检测 API 服务工厂：_get_component_api_service
+4. 任务产物读取公共辅助：resolve_job_dir / resolve_job_dir_by_id / read_component_summary /
    read_slot_summary / read_slot_crop_map / read_slot_bbox_map（job_service 与子模块共同依赖）
 
 本模块不依赖任何 service 层模块，可独立导入。
+
+注意：本模块是 cross-module 复用的"公共契约层"——所有 public 函数（无下划线前缀）都被
+component_review / excel_export / slot_detection / mq_consumer / doubao_api_service 等其他
+service 模块直接 import。新增公共函数请同步加 docstring 与 __all__；模块内一次性辅助函数仍
+以下划线开头。
 """
 from __future__ import annotations
 
 import json
 import re
 from pathlib import Path
+from typing import Any
 
 from app.core.context import AppContext
 from app.core.exceptions import NotFoundError
@@ -31,7 +39,7 @@ _SYNONYM_MAP = {
 }
 
 
-def _normalize_component_text(text: str) -> str:
+def normalize_component_text(text: str) -> str:
     """归一化文本：转大写、替换同义词。"""
     result = text.strip().upper()
     for old, new in _SYNONYM_MAP.items():
@@ -39,7 +47,7 @@ def _normalize_component_text(text: str) -> str:
     return result
 
 
-def _simplify_specification(text: str) -> str:
+def simplify_specification(text: str) -> str:
     """精简规格型号文本，按顺序提取关键信息并用空格连接。
 
     提取顺序：电流/电压数值+单位、极数、元件类型、关系词（FOR/FROM）。
@@ -82,7 +90,7 @@ def _simplify_specification(text: str) -> str:
     return ' '.join(parts)
 
 
-def _correct_slot_code(text: str) -> str:
+def correct_slot_code(text: str) -> str:
     """校正仓号识别错误：数字与字母混淆。
 
     仓号规范为 '#数字+字母'（数字可为1-2位，如 #3B、#12A），LLM 识别时易混淆：
@@ -566,12 +574,12 @@ def read_slot_bbox_map(slot_summary: dict) -> dict:
 
 
 # ===== 元件风格(style)映射公共逻辑 =====
-# 落库 style 枚举白名单(jobs.style / component_detections.style 共用)。
-# 含 4 个最终枚举,白底橘字已被收敛删除(用户选择"不区分 O,仅区分 R")。
-_STYLE_VALUES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
+# 公共契约层常量：jobs.style / component_detections.style 校验白名单。
+# 含 4 个最终枚举；白底橘字已被收敛删除（用户选择"不区分 O,仅区分 R"）。
+STYLE_VALUES = ("白底红字", "白底黑字", "红底白字", "黑底白字")
 
 
-def _normalize_jobs_style(style: str) -> str:
+def normalize_jobs_style(style: str) -> str:
     """归一 jobs.style 基色,非法值视为默认 '白底黑字'."""
     style = (style or "").strip()
     if style in ("白底黑字", "黑底白字"):
@@ -579,21 +587,85 @@ def _normalize_jobs_style(style: str) -> str:
     return "白底黑字"
 
 
-def _style_matches_base(style: str, jobs_style: str) -> bool:
+def style_matches_base(style: str, jobs_style: str) -> bool:
     """校验 style 枚举方向是否与 jobs.style 基色一致.
 
     白底基色(jobs_style='白底黑字')只接受 白底* (白底红字/白底黑字);
     黑底基色(jobs_style='黑底白字')只接受 红底*/黑底* (红底白字/黑底白字).
     用于拦截历史数据中方向不符的残留枚举(如黑底白字任务里遗留的 '白底红字').
     """
-    base = _normalize_jobs_style(jobs_style)
+    base = normalize_jobs_style(jobs_style)
     is_white_base = style in ("白底红字", "白底黑字")
     if base == "黑底白字":
         return not is_white_base
     return is_white_base
 
 
-def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
+def is_meter_detection(
+    comp: dict,
+    slot_common_code: str = "",
+) -> tuple[bool, str, str, bool]:
+    """判断元件是否属于 DPA/MPA/CVM/DPM 仪表/电表,并决定是否应被过滤。
+
+    业务规则：DPA / MPA / CVM / DPM 这类电表/分析仪元件,在某些仓位下没有独立仓号
+    （只回退为公共仓号），容易被错误地当成"独立元件"写入审核数据。本函数同时给出
+    "是否为 meter 元件"和"是否应被过滤掉"两个结论，避免下游每个调用点重复实现。
+
+    判定步骤：
+      1. 拼接 comp_type_id = id_text + matched_mapping_key（类型字段），
+         用 \\bDPA\\b、\\bMPA\\b、\\bCVM\\b、\\bDPM\\b 单词边界正则匹配。
+      2. 若 id_text / matched_mapping_key 都为空,回退看 description 字段
+         (specification/line1-line4)，匹配 "电路分析"/"POWER ANALYZER"/
+         "MULTI-FUNCTION POWER" 等关键词。
+      3. 过滤决策:元件被判定为 meter AND 其 tlc (经 correct_slot_code 归一化) 等于
+         该仓位的 slot_common_norm → 应被过滤；否则保留。
+
+    参数：
+      - comp: 单个元件 dict（含 id_text/matched_mapping_key/specification/line1-4/
+        top_left_corner 等字段）。
+      - slot_common_code: 该仓位图片右下角的公共仓号（LLM 顶层字段）。
+        若为空字符串则视为"无公共仓号可比对"，返回 should_skip=False（保守不过滤）。
+
+    返回：
+      - is_meter: 是否判定为 DPA/MPA/CVM/DPM 元件。
+      - comp_type_id_norm: 用于判定的归一化字符串（"ID_TEXT MAP_KEY"），
+        便于上游日志诊断。
+      - slot_common_norm: 经 correct_slot_code 归一化后的公共仓号，""表示无。
+      - should_skip: 是否应在本轮过滤中跳过该元件。
+    """
+    comp_type_id = (
+        (comp.get("id_text", "") or "").strip().upper() + " " +
+        (comp.get("matched_mapping_key", "") or "").strip().upper()
+    )
+    is_meter = any(
+        re.search(r'(?<![A-Z0-9])' + re.escape(t) + r'(?![A-Z0-9])', comp_type_id)
+        for t in ("DPA", "MPA", "CVM", "DPM")
+    )
+    if not is_meter and not comp_type_id.strip():
+        spec_blob = " ".join(
+            (comp.get(k, "") or "").strip().upper()
+            for k in ("specification", "line1", "line2", "line3", "line4")
+        )
+        if (
+            "电路分析" in spec_blob
+            or "POWER ANALYZER" in spec_blob
+            or "MULTI-FUNCTION POWER" in spec_blob
+        ):
+            is_meter = True
+
+    slot_common_norm = correct_slot_code(slot_common_code.strip()) if slot_common_code else ""
+    det_tlc_raw = (comp.get("top_left_corner", "") or "").strip()
+    det_tlc_norm = correct_slot_code(det_tlc_raw) if det_tlc_raw else ""
+    should_skip = bool(
+        is_meter
+        and slot_common_norm
+        and det_tlc_norm
+        and det_tlc_norm == slot_common_norm
+    )
+    return is_meter, comp_type_id, slot_common_norm, should_skip
+
+
+def resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
     """根据 jobs.style 基色 + LLM 的 slot_annotation 输出翻译最终 style.
 
     LLM 输出格式:
@@ -606,7 +678,7 @@ def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
       - 基色 黑底白字: 有三角+R → '红底白字'; 无 → '黑底白字'
       - 基色 白底黑字: 有三角+R → '白底红字'; 无 → '白底黑字'
     """
-    base = _normalize_jobs_style(jobs_style)
+    base = normalize_jobs_style(jobs_style)
     red_value, default_value = ("红底白字", "黑底白字") if base == "黑底白字" else ("白底红字", "白底黑字")
 
     ann = (slot_annotation or "").strip()
@@ -616,26 +688,34 @@ def _resolve_final_style(jobs_style: str, slot_annotation: str) -> str:
     if ann == "无":
         return default_value
     # LLM 偶尔按旧习惯输出 4 枚举:按"含三角+R"语义降级,颜色信息丢弃
-    if ann in _STYLE_VALUES:
+    if ann in STYLE_VALUES:
         if ann in ("白底红字", "红底白字"):
             return red_value
         return default_value
     return default_value
 
 
+# 公共契约层对外暴露的 API（无下划线前缀）
+# 注意：以下符号被 component_review / excel_export / slot_detection / mq_consumer /
+# doubao_api_service 等 service 模块直接 import。修改名字前先确认所有调用点。
 __all__ = [
-    "_normalize_component_text",
-    "_simplify_specification",
-    "_correct_slot_code",
+    # 文本处理
+    "normalize_component_text",
+    "simplify_specification",
+    "correct_slot_code",
+    # 元件风格(style)映射公共逻辑
+    "STYLE_VALUES",
+    "normalize_jobs_style",
+    "style_matches_base",
+    "resolve_final_style",
+    "is_meter_detection",
+    # 元件检测 API 服务工厂（仍私有，跨模块未引用）
     "_get_component_api_service",
+    # 任务产物读取公共辅助
     "resolve_job_dir",
     "resolve_job_dir_by_id",
     "read_component_summary",
     "read_slot_summary",
     "read_slot_crop_map",
     "read_slot_bbox_map",
-    "_STYLE_VALUES",
-    "_normalize_jobs_style",
-    "_style_matches_base",
-    "_resolve_final_style",
 ]

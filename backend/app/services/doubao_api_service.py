@@ -457,7 +457,7 @@ class DoubaoAPIService:
         """生成 slot_annotation 规则:LLM 只能返回'有'或'无',由后端按基色翻译.
 
         LLM 只负责视觉判断"仓位右下角仓号正上方是否有三角形内嵌字母R",
-        最终 4 枚举(白底红字/白底黑字/红底白字/黑底白字)由后端 _resolve_final_style
+        最终 4 枚举(白底红字/白底黑字/红底白字/黑底白字)由后端 resolve_final_style
         按 jobs.style 基色 + 此标志翻译,避免 LLM 颜色枚举输出与基色不一致.
         """
         base = (jobs_style or "").strip()

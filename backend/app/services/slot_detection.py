@@ -32,16 +32,16 @@ from app.utils import write_json, build_detection_id
 from app.repositories import get_job
 from app.services.component_match import (
     _get_component_api_service,
-    _correct_slot_code,
-    _simplify_specification,
+    correct_slot_code,
+    simplify_specification,
     resolve_job_dir_by_id,
     read_component_summary,
     read_slot_summary,
 )
 from app.services.component_review import (
     _process_detected_components,
-    _resolve_final_style,
-    _normalize_jobs_style,
+    resolve_final_style,
+    normalize_jobs_style,
 )
 
 logger = get_logger(__name__)
@@ -134,7 +134,7 @@ def detect_single_slot(
             with ctx.session() as session:
                 job_row = get_job(session, job_id)
             if job_row:
-                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+                jobs_style = normalize_jobs_style(job_row.get("style", "白底黑字"))
         except Exception as db_exc:
             logger.warning(f"detect_single_slot 读 jobs.style 失败,使用默认: {db_exc}")
 
@@ -385,7 +385,7 @@ async def detect_multiple_slots(
             with ctx.session() as session:
                 job_row = get_job(session, job_id)
             if job_row:
-                jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+                jobs_style = normalize_jobs_style(job_row.get("style", "白底黑字"))
         except Exception as db_exc:
             logger.warning(f"detect_multiple_slots 读 jobs.style 失败,使用默认: {db_exc}")
 
@@ -443,9 +443,9 @@ async def detect_multiple_slots(
                     # 仓号校正：修正数字与字母混淆
                     for comp in components:
                         if comp.get("top_left_corner"):
-                            comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                            comp["top_left_corner"] = correct_slot_code(comp["top_left_corner"])
                         if comp.get("id_text"):
-                            comp["id_text"] = _correct_slot_code(comp["id_text"])
+                            comp["id_text"] = correct_slot_code(comp["id_text"])
 
                     # top_left_corner 回退链:
                     # 1) 不规范时回退为 id_text;
@@ -453,7 +453,7 @@ async def detect_multiple_slots(
                     #    (供下方 DPA/MPA/CVM/DPM 过滤分支精准识别"无独立仓号"的仪表元件)
                     any_invalid = False
                     slot_common_code_multi = str(slot_result.get("slot_common_code", "") or "").strip()
-                    slot_common_norm_m = _correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
+                    slot_common_norm_m = correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
                     for comp in components:
                         tlc = comp.get("top_left_corner", "").strip()
                         # 档位 1: 回退为 id_text
@@ -553,14 +553,14 @@ async def detect_multiple_slots(
                     # 仓号校正
                     for comp in components:
                         if comp.get("top_left_corner"):
-                            comp["top_left_corner"] = _correct_slot_code(comp["top_left_corner"])
+                            comp["top_left_corner"] = correct_slot_code(comp["top_left_corner"])
                         if comp.get("id_text"):
-                            comp["id_text"] = _correct_slot_code(comp["id_text"])
+                            comp["id_text"] = correct_slot_code(comp["id_text"])
 
                     # top_left_corner 回退链 (local_glm 分支):
                     # 1) 不规范时回退为 id_text;
                     # 2) 仍不规范时, 用仓位公共仓号 slot_common_code 兜底, 并标记 is_fallback=True.
-                    slot_common_norm_local = _correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
+                    slot_common_norm_local = correct_slot_code(slot_common_code_multi) if slot_common_code_multi else ""
                     for comp in components:
                         tlc = comp.get("top_left_corner", "").strip()
                         # 档位 1: 回退为 id_text
@@ -621,7 +621,7 @@ async def detect_multiple_slots(
                 # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
                 # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
                 if slot_annotation:
-                    final_style = _resolve_final_style(jobs_style, slot_annotation)
+                    final_style = resolve_final_style(jobs_style, slot_annotation)
                     for comp in components:
                         # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
                         reason = comp.get("review_reason", "") or ""
@@ -777,7 +777,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
     # 读取 jobs.style 基色,供下游落库时翻译最终 style（jobs.style 已经由 create_job 写入,
     # job_row 是上游传来的行字典,直接 .get 即可,无需再开 DB session）
-    pipeline_jobs_style = _normalize_jobs_style(job_row.get("style", "白底黑字"))
+    pipeline_jobs_style = normalize_jobs_style(job_row.get("style", "白底黑字"))
 
     try:
         logger.info(f"[{api_provider.upper()}] Creating API service...")
@@ -961,11 +961,11 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         review_reason = comp.get("review_reason", "").strip()
 
                         # 仓号校正：修正数字与字母混淆（如 #3O->#30、#7I->#71、#1B->IB）
-                        id_text = _correct_slot_code(id_text)
-                        top_left_corner = _correct_slot_code(top_left_corner)
+                        id_text = correct_slot_code(id_text)
+                        top_left_corner = correct_slot_code(top_left_corner)
 
                         # 规格型号精简：用精简结果覆盖原 specification（用于后续匹配、line1 填充与输出）
-                        simplified_spec = _simplify_specification(specification)
+                        simplified_spec = simplify_specification(specification)
                         if simplified_spec:
                             specification = simplified_spec
 
@@ -980,9 +980,9 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                         # 1) 不规范时回退为 id_text;
                         # 2) 仍不规范时, 用仓位公共仓号 slot_common_code 兜底, 并标记 _pipeline_is_fallback=True.
                         # 与 _process_detected_components / get_component_review_data 保持一致：
-                        # 公共仓号同样经 _correct_slot_code 归一化后再与 top_left_corner 对比，
+                        # 公共仓号同样经 correct_slot_code 归一化后再与 top_left_corner 对比，
                         # 避免因大小写或数字/字母混淆（如 #13g、#13O）导致过滤失效。
-                        _pipeline_slot_common = _correct_slot_code(
+                        _pipeline_slot_common = correct_slot_code(
                             (result.get("slot_common_code", "") or "").strip()
                         )
                         # 档位 1: 回退为 id_text
@@ -1028,7 +1028,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             ):
                                 _is_meter = True
                         # 与 _process_detected_components / get_component_review_data 保持一致：
-                        # 公共仓号同样经 _correct_slot_code 归一化后再与 top_left_corner 对比，
+                        # 公共仓号同样经 correct_slot_code 归一化后再与 top_left_corner 对比，
                         # 避免因大小写或数字/字母混淆（如 #13g、#13O）导致过滤失效。
                         # 去掉 _pipeline_is_fallback 前置——只要 tlc 等于公共仓号就过滤，
                         # 与 MQ 共用的 _process_detected_components / detect_multiple_slots 行为对齐。
@@ -1046,7 +1046,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
                         # 白底颜色标记：作为独立 'style' 字段，不再追加到 review_reason
                         # 最终 style 由 jobs.style 基色 + slot_annotation 是否含三角+R 翻译得到
-                        final_pipeline_style = _resolve_final_style(pipeline_jobs_style, slot_annotation)
+                        final_pipeline_style = resolve_final_style(pipeline_jobs_style, slot_annotation)
                         # 反向剥离 review_reason 中残留的历史白底标签（兼容旧数据）
                         for legacy_tag in ('白底红字', '白底橘字', '白底黑字', '红底白字', '黑底白字'):
                             if review_reason.endswith(legacy_tag):

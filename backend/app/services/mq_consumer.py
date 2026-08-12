@@ -105,7 +105,20 @@ class ComponentDetectConsumer:
         return None
 
     async def _handle_one(self, payload: dict[str, Any]) -> None:
-        """处理一条已解析的 payload."""
+        """处理一条已解析的 payload。
+
+        幂等性保障（MQ redelivery 防护）：
+          1) 终态短路：查询 task 状态若已是 succeeded/failed/cancelled,直接 ACK 返回,
+             不再调豆包 API（避免 ack 丢失引发的"已 succeeded 还重跑 detect"）。
+          2) ON CONFLICT (detection_id) 幂等：bulk_upsert 用 detection_id（包含 job_id 前缀）
+             作为唯一键,同一 (job_id, slot_id, idx) 重投递会被更新而非重复写入。
+          3) JSON 落盘：component_summary.json 按 slot_id 单 slot 增量更新,
+             业务读取路径不依赖 MQ 是否成功落盘。
+          4) Redis slot_common_code 缓存：跨进程共享公共仓号,DB 路径读取时合并。
+
+        失败处理：mark_failed 写库 + 业务异常 throw → 上层 _on_message
+        路由到 DLQ,运维可人工 requeue 或丢弃。
+        """
         task_id = payload.get("task_id", "")
         job_id = payload.get("job_id", "")
         roi_index = int(payload.get("roi_index", 0))

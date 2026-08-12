@@ -23,9 +23,9 @@ from ..core.context import (
 from ..models.database import PIPELINE_SCHEMA_VERSION
 from ..repositories import get_job, update_job
 from .component_match import (
-    _normalize_component_text,
-    _simplify_specification,
-    _correct_slot_code,
+    normalize_component_text,
+    simplify_specification,
+    correct_slot_code,
     _get_component_api_service,
 )
 from .excel_export import generate_excel, generate_demo_excel
@@ -40,11 +40,23 @@ logger = get_logger(__name__)
 
 
 def process_job_pipeline(ctx: AppContext, job_id: str) -> None:
-    """Process a job through the pipeline.
+    """调度 job 的处理流水线（Background task 入口）。
 
-    Resumes from current status. If the job is in `waiting_slot_review` or
-    `waiting_component_review`, the pipeline picks up from the saved slot
-    summary and runs component / OCR / Excel without re-running YOLO.
+    状态机分支（依据 jobs.status 决定从哪一步续跑）：
+      uploaded / annotating / new
+        → processing_slot_yolo（YOLO 仓位检测）→ waiting_slot_review
+      waiting_slot_review
+        → processing_component_yolo（豆包元件识别）→ waiting_component_review
+      waiting_component_review
+        → processing_excel → completed
+
+    续跑语义：若 status 已是 waiting_*/completed，不再标记为 processing_*，
+    直接跳到下一阶段。失败统一标记为 failed（jobs.error_message 记录异常）。
+
+    关键不变量：
+      - in_flight 前缀 (processing_* / uploaded / annotating / queued) 拒绝重入：
+        避免 Background 任务与 HTTP 重试同时跑导致状态混乱。
+      - run_mock_pipeline / run_real_pipeline 由 ctx.pipeline_mode 决定。
     """
     with ctx.session() as session:
         job_row = get_job(session, job_id)

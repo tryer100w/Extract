@@ -27,7 +27,7 @@ def _resolve_style_color(raw_style: str) -> str:
     非法输入(包括空串): 默认 '白底' → '白底黑字'.
 
     说明: 这里只决定基色(用户选择的底色系列),具体是否翻成红字由下游 LLM
-    三角+R 检测结果决定,见 component_review._resolve_final_style.
+    三角+R 检测结果决定,见 component_review.resolve_final_style.
     """
     if raw_style == "白字":
         return "黑底白字"
