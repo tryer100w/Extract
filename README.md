@@ -54,7 +54,7 @@ UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web
 | 仓位检测 | YOLO 模型自动检测电气图纸中的仓位区域（ROI） | `POST /api/jobs/{job_id}/process` |
 | 仓位标注 | 手动绘制 ROI 标注框，支持撤销/恢复、快捷键操作 | `POST /api/jobs/{job_id}/pages/{page_index}/rois` |
 | 仓位审核 | 审核 YOLO 检测结果，支持手动新增/删除仓位 | `GET/POST /api/jobs/{job_id}/slot-review` |
-| 元件识别 | 豆包视觉模型识别仓位内元件，返回 specification/line_name/id_text/style | `POST /api/jobs/{job_id}/detect-slot` |
+| 元件识别 | 豆包视觉模型识别仓位内元件，返回 specification/line_name/id_text/style。**单仓位检测固定走同步路径，不经 MQ**；批量检测在 MQ 启用时走异步路径 | `POST /api/jobs/{job_id}/detect-slot` |
 | 元件映射 | 根据识别结果自动匹配元件映射表，填充 line1-line4（支持模糊匹配） | — |
 | 元件审核 | 人工审核元件识别结果，确认或修正识别信息 | `GET/POST /api/jobs/{job_id}/component-review` |
 | Excel 导出 | 将审核完成的元件参数表导出为 Excel | `POST /api/jobs/{job_id}/process`（导出阶段） |
@@ -77,7 +77,7 @@ UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web
 | Excel 导出 | ✅ ready | 按任务导出完整元件参数表 |
 | 映射管理 | ✅ ready | 在线增删改查映射条目 |
 | 明细持久化 | ✅ ready | 元件/仓位/检测任务入库 PostgreSQL（2026-08-06 迁库 + MQ 异步化） |
-| MQ 异步检测 | ✅ ready（可选） | `MQ_ENABLED=true` 启用，独立 consumer 进程 |
+| MQ 异步检测 | ✅ ready（可选，仅批次） | `MQ_ENABLED=true` 启用，单仓位检测仍走同步路径 |
 
 ---
 
@@ -125,24 +125,33 @@ UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web
 ### 分层
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│  Vue 3 + Vite  ───── /api/* ──► Vite Proxy ──► :8018    │
-└──────────────────────────────────────────────────────────┘
-                                │
-                                ▼
-┌──────────────────────────────────────────────────────────┐
-│                    FastAPI (:8018)                       │
-│  Router → Service → Repository → PostgreSQL              │
-│     │         │                                          │
-│     │         ├──► YOLO (仓位检测)                       │
-│     │         ├──► Doubao API (元件识别)                 │
-│     │         └──► PaddleOCR (仓位 OCR)                  │
-└──────────────────────────────────────────────────────────┘
-                                │
-                                ▼
-    PostgreSQL (cabinet_extra.{jobs,rois,job_logs,
-                component_mappings,component_detections,slot_detections})
-    本地文件系统 (data/runtime_data/)
+                              Browser
+                                 │  /api/*
+                                 ▼
+              ┌───────────────────────────────────────┐
+              │  Vite Dev (开发)  /  Nginx (生产)     │
+              │  反向代理 + 负载均衡器                 │
+              │  upstream: :8018 / :8019 / :8020     │
+              │  Vite: 自定义中间件多端口轮询         │
+              │  Nginx: max_fails=3 fail_timeout=10s  │
+              └───────────────────────────────────────┘
+                                 │
+                                 ▼
+        ┌──────────────┬──────────────┬──────────────┐
+        │  uvicorn     │  uvicorn     │  uvicorn     │
+        │  FastAPI     │  FastAPI     │  FastAPI     │
+        │   :8018      │   :8019      │   :8020      │
+        │  (Router → Service → Repository)            │
+        │     │         │                             │
+        │     │         ├──► YOLO (仓位检测)          │
+        │     │         ├──► Doubao API (元件识别)    │
+        │     │         └──► PaddleOCR (仓位 OCR)     │
+        └──────────────┴──────────────┴──────────────┘
+                                 │
+                                 ▼
+   PostgreSQL (cabinet_extra.{jobs,rois,job_logs,
+               component_mappings,component_detections,slot_detections})
+   本地文件系统 (data/runtime_data/)
 ```
 
 ### 目录树
@@ -367,7 +376,7 @@ npm run dev
 | GET | `/api/jobs/{job_id}/component-review` | 获取元件审核数据 |
 | POST | `/api/jobs/{job_id}/component-review` | 保存元件审核结果（DB + JSON 双写） |
 | GET | `/api/jobs/{job_id}/component-result` | 获取元件检测历史数据 |
-| POST | `/api/jobs/{job_id}/detect-slot` | 单仓位元件检测（MQ 启用时返回 `task_id`，否则返回同步结果） |
+| POST | `/api/jobs/{job_id}/detect-slot` | 单仓位元件检测（固定走同步路径，**不走 MQ**，直接返回检测结果） |
 | POST | `/api/jobs/{job_id}/detect-slots` | 批次元件检测（MQ 启用时返回 `task_id` 数组，否则返回同步结果） |
 | GET | `/api/jobs/{job_id}/detect-tasks/{task_id}` | 查询 MQ 元件检测任务状态（轮询使用） |
 | POST | `/api/jobs/{job_id}/detect-tasks/{task_id}/cancel` | 取消 MQ 元件检测任务（已进入 succeeded/failed 则直接返回当前状态） |
@@ -1122,6 +1131,15 @@ python scripts/backfill_component_detections.py --apply --backup
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-13-2 (单仓位检测改走同步 + 分层图更新)
+
+- **`backend/app/routers/jobs.py::detect_single_slot`**：移除 MQ 分支，**单仓位元件检测固定走同步路径**，不再调用 `enqueue_component_detect_single`，直接调用 `detect_single_slot` 并返回同步结果。批量接口 `detect_multiple_slots` 仍保留 MQ 路径与回退逻辑
+- **`README.md`**：
+  - "核心功能"表 "元件识别" 行补充"**单仓位检测固定走同步路径，不经 MQ**；批量检测在 MQ 启用时走异步路径"
+  - "模块完成度" 表 MQ 行说明改为"**仅批次**"
+  - API 接口表 `POST /api/jobs/{job_id}/detect-slot` 行同步为"固定走同步路径，**不走 MQ**"
+  - "架构与目录 → 分层"图重画：浏览器请求先经"反向代理 + 负载均衡器"（开发 Vite 自定义中间件 / 生产 Nginx），再分发给 `:8018` / `:8019` / `:8020` 三个 uvicorn 实例；图中文案与 Nginx `max_fails=3 fail_timeout=10s` 配置对齐
 
 ### 2026-08-13 (负载均衡改进 + 文档同步)
 

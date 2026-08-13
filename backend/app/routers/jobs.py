@@ -224,32 +224,18 @@ async def get_component_result(request: Request, job_id: str):
 @router.post(
     "/{job_id}/detect-slot",
     summary="检测单个仓位元件",
-    response_description="MQ 启用时返回 task_id(queued),否则返回同步结果",
+    response_description="同步返回检测结果(不走 MQ)",
     responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}},
 )
 async def detect_single_slot(request: Request, job_id: str):
     """检测单个仓位的元件.
 
-    MQ 路径: 调用 job_service.enqueue_component_detect_single 入队并返回 task_id.
-    同步路径(MQ 关闭或连接失败): 走原 detect_single_slot,返回同步结果.
+    单仓位检测固定走同步路径,不经过 MQ(批量检测仍走 MQ)。
     """
     payload = await request.json()
     roi_index = payload.get("roi_index", 0)
     slot_index = payload.get("slot_index", 0)
     ctx = request.app.state.ctx
-    if job_service._is_mq_enabled(ctx):
-        try:
-            result = await job_service.enqueue_component_detect_single(
-                ctx, job_id, int(roi_index), int(slot_index)
-            )
-            return ok(**result)
-        except Exception as exc:
-            logger.warning(
-                "[detect-slot] MQ 入队失败, 回退同步路径: %s", exc
-            )
-            # 回退同步
-            result = job_service.detect_single_slot(ctx, job_id, roi_index, slot_index)
-            return ok(**result)
     result = job_service.detect_single_slot(ctx, job_id, roi_index, slot_index)
     return ok(**result)
 
