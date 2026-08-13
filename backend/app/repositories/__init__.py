@@ -14,6 +14,7 @@ from .component_detection_repository import (
     bulk_upsert,
     list_by_job as list_component_detections_by_job,
     delete_by_job as delete_component_detections_by_job,
+    delete_by_slot,
     count_by_job as count_component_detections_by_job,
 )
 from .slot_detection_repository import (
@@ -33,6 +34,7 @@ __all__ = [
     "bulk_upsert",
     "list_component_detections_by_job",
     "delete_component_detections_by_job",
+    "delete_by_slot",
     "count_component_detections_by_job",
     "bulk_upsert_slot_detections",
     "list_slot_detections_by_job",
