@@ -94,19 +94,19 @@
           @click="batchDetectAll" 
           :disabled="isBatchDetecting" 
           :loading="isBatchDetecting">
-          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress}%` : `批量检测所有仓位` }}
+          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress.done}/${batchDetectProgress.total}` : `批量检测所有仓位` }}
         </el-button>
         <div class="selection-actions">
           <el-checkbox v-model="isAllSelected" @change="toggleSelectAll">全选</el-checkbox>
           <el-button @click="clearSelection">清空选择</el-button>
           <span class="selected-count">已选 {{ selectedCount }} 个仓位</span>
         </div>
-        <el-button 
-          type="warning" 
-          @click="batchDetectSelected" 
-          :disabled="isBatchDetecting || selectedCount === 0" 
+        <el-button
+          type="warning"
+          @click="batchDetectSelected"
+          :disabled="isBatchDetecting || selectedCount === 0"
           :loading="isBatchDetecting">
-          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress}%` : `批量检测选中仓位 (${selectedCount})` }}
+          {{ isBatchDetecting ? `批量检测中 ${batchDetectProgress.done}/${batchDetectProgress.total}` : `批量检测选中仓位 (${selectedCount})` }}
         </el-button>
         <el-button type="success" @click="confirmAndExport" :disabled="isProcessing">确认并导出</el-button>
       </div>
@@ -203,7 +203,28 @@ const autoDetectTriggered = ref(false)
 
 const detectingSlots = reactive({})
 const isBatchDetecting = ref(false)
-const batchDetectProgress = ref(0)
+// 批量检测进度: 已完成 / 该任务仓位总数
+const batchDetectProgress = reactive({ done: 0, total: 0 })
+
+/** 计算该任务当前已检测完成的仓位数(以本地 componentData.components 非空为准)。 */
+const countDetectedSlots = () => {
+  let n = 0
+  for (const roi of componentData.value.rois || []) {
+    for (const slot of roi.slots || []) {
+      if (slot.components && slot.components.length > 0) n += 1
+    }
+  }
+  return n
+}
+
+/** 计算该任务的仓位总数(按 ROI 内 slot 数累加)。 */
+const countTotalSlots = () => {
+  let n = 0
+  for (const roi of componentData.value.rois || []) {
+    n += (roi.slots || []).length
+  }
+  return n
+}
 
 // 仓位选择状态
 const selectedSlots = reactive({})
@@ -624,6 +645,9 @@ const batchDetectSelected = async () => {
 const batchDetectRequest = async (slotsToDetect, label) => {
   try {
     isBatchDetecting.value = true
+    // 总数按任务实际仓位总数展示, 起始已完成按当前已检测数(避免重复检测时进度倒退)
+    batchDetectProgress.total = countTotalSlots()
+    batchDetectProgress.done = countDetectedSlots()
 
     const batchSize = BATCH_SIZE
     const totalBatches = Math.ceil(slotsToDetect.length / batchSize)
@@ -648,7 +672,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
         mqModeActive = true
         mqTasks.push(...payload.tasks)
         processedCount += payload.tasks.length
-        batchDetectProgress.value = Math.round((processedCount / slotsToDetect.length) * 100)
+        batchDetectProgress.done = processedCount
+        batchDetectProgress.total = countTotalSlots()
         continue
       }
 
@@ -684,7 +709,9 @@ const batchDetectRequest = async (slotsToDetect, label) => {
       }
 
       processedCount += results.length
-      batchDetectProgress.value = Math.round((processedCount / slotsToDetect.length) * 100)
+      // 进度按"该任务仓位总数"展示; 已完成数取本地实际含 components 的仓位
+      batchDetectProgress.total = countTotalSlots()
+      batchDetectProgress.done = countDetectedSlots()
       triggerRef(componentData)
     }
 
@@ -723,6 +750,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
             const resp = await reviewApi.getComponentReview(jobId)
             if (resp?.data?.data) {
               mergeComponentDataFromServer(resp.data.data)
+              batchDetectProgress.total = countTotalSlots()
+              batchDetectProgress.done = countDetectedSlots()
             }
           } catch (mergeErr) {
             console.warn('[batchDetectRequest] 增量合并失败:', mergeErr)
@@ -760,7 +789,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
     ElMessage.error(`批量检测失败: ${error?.message || '未知错误'}`)
   } finally {
     isBatchDetecting.value = false
-    batchDetectProgress.value = 0
+    batchDetectProgress.done = 0
+    batchDetectProgress.total = 0
   }
 }
 
