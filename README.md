@@ -1132,6 +1132,17 @@ python scripts/backfill_component_detections.py --apply --backup
 
 按日期**倒序**排列。
 
+### 2026-08-13-3 (元件审核页"边检测边显示"体验)
+
+- **`frontend/src/views/ComponentReviewView.vue`**：
+  - **删除** `componentData.rois.length === 0` 早退分支。进入页面后只要后端返回任何 ROI 骨架就直接渲染仓位图，无元件的仓位显示"该仓位未识别到元件"占位，**不再被"所有仓位检测完成才显示"的全屏 loading 挡住**。极端无数据情况保留"正在加载仓位信息..."提示
+  - 新增 `mergeComponentDataFromServer(serverData)`：按 `slot_id` 维度把服务端最新 `components / ocr_text / ocr_confidence / bbox_px` 合并到本地，**保留本地仓位图骨架**，避免整个 `rois` 重写导致的图片闪烁
+  - `loadComponentData`：首次加载用服务端数据填充骨架，后续调用走 `mergeComponentDataFromServer` 增量合并
+  - **单仓同步检测** (`detectSlot`)：检测完成后直接写入 `slot.components`，原地刷新该仓位
+  - **批量同步检测** (`batchDetectRequest`)：每批结束后仅更新该批 slot 的 `components`，按批渲染
+  - **批量 MQ 路径**：轮询期间**每发现一个 task 结束就立即合并一次**（按 `slot_id` 粒度），不再等所有 task 跑完才一次性拉取，实现"边检测边显示"
+- **后端无需改动**：`get_component_review_data` 已有完整降级链路（`component_summary` 为空时按 `slot_summary.records` 占位返回带 `slot_image_url` 的空 slot 骨架）
+
 ### 2026-08-13-2 (单仓位检测改走同步 + 分层图更新)
 
 - **`backend/app/routers/jobs.py::detect_single_slot`**：移除 MQ 分支，**单仓位元件检测固定走同步路径**，不再调用 `enqueue_component_detect_single`，直接调用 `detect_single_slot` 并返回同步结果。批量接口 `detect_multiple_slots` 仍保留 MQ 路径与回退逻辑

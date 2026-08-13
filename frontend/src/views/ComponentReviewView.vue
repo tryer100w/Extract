@@ -19,9 +19,9 @@
         show-icon />
 
       <el-result
-        v-else-if="componentData.rois.length === 0"
+        v-if="!componentData.rois || componentData.rois.length === 0"
         icon="loading"
-        title="正在调用LLM进行检测，请稍后......">
+        title="正在加载仓位信息...">
         <template #extra>
           <el-button @click="goBack">返回仓位审核</el-button>
         </template>
@@ -688,9 +688,8 @@ const batchDetectRequest = async (slotsToDetect, label) => {
       triggerRef(componentData)
     }
 
-    // MQ 路径:轮询所有 task 直到全部完成,再统一拉取 component-review
+    // MQ 路径:轮询所有 task,每完成一个就增量合并一次,实现"边检测边显示"
     if (mqModeActive) {
-      // 简单轮询策略:每 3s 拉一次所有 task,直到全部 succeeded/failed/cancelled
       const taskIds = mqTasks.map((t) => t.task_id)
       const taskMap = new Map(mqTasks.map((t) => [t.task_id, t]))
       const finishedStates = new Set(['succeeded', 'failed', 'cancelled'])
@@ -698,6 +697,7 @@ const batchDetectRequest = async (slotsToDetect, label) => {
       while (taskIds.length > 0 && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 3000))
         const stillPending = []
+        let hasFinishedThisRound = false
         for (const tid of taskIds) {
           try {
             const r = await reviewApi.getDetectTask(jobId, tid)
@@ -707,6 +707,7 @@ const batchDetectRequest = async (slotsToDetect, label) => {
               if (t && d.status === 'failed') {
                 console.error(`仓位 ${t.roi_index}-${t.slot_index} 检测失败:`, d.error_message)
               }
+              hasFinishedThisRound = true
             } else {
               stillPending.push(tid)
             }
@@ -716,8 +717,19 @@ const batchDetectRequest = async (slotsToDetect, label) => {
           }
         }
         taskIds.splice(0, taskIds.length, ...stillPending)
+        // 每轮有 task 结束时,增量合并到本地,实现边检测边显示
+        if (hasFinishedThisRound) {
+          try {
+            const resp = await reviewApi.getComponentReview(jobId)
+            if (resp?.data?.data) {
+              mergeComponentDataFromServer(resp.data.data)
+            }
+          } catch (mergeErr) {
+            console.warn('[batchDetectRequest] 增量合并失败:', mergeErr)
+          }
+        }
       }
-      // 一次性拉取最新数据
+      // 最后再拉一次兜底
       await loadComponentData(true)
       if (label === '选中仓位') {
         clearSelection()
@@ -794,11 +806,43 @@ const loadComponentData = async (forceRefresh = false) => {
 
   try {
     const response = await reviewApi.getComponentReview(jobId)
-    componentData.value = response.data.data
-    setComponentData(jobId, JSON.parse(JSON.stringify(response.data.data)))
+    // 首次加载用服务端数据填充骨架；后续增量合并避免仓位图闪烁。
+    if (!componentData.value.rois || componentData.value.rois.length === 0) {
+      componentData.value = response.data.data
+    } else {
+      mergeComponentDataFromServer(response.data.data)
+    }
+    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
   } catch (error) {
     console.error('加载元件数据失败', error)
   }
+}
+
+/**
+ * 按 slot_id 维度把服务端返回的最新 components / ocr_text / ocr_confidence
+ * 合并到本地 componentData，避免整个 rois 重写导致仓位图骨架闪烁。
+ * 本地新增/编辑/删除的元件会先调 saveComponentReview 落库再合并，所以服务端
+ * 数据总是最新的权威值。
+ */
+const mergeComponentDataFromServer = (serverData) => {
+  if (!serverData || !serverData.rois) return
+  const serverSlotMap = new Map()
+  for (const roi of serverData.rois) {
+    for (const slot of roi.slots || []) {
+      if (slot.slot_id) serverSlotMap.set(slot.slot_id, slot)
+    }
+  }
+  for (const localRoi of componentData.value.rois) {
+    for (const localSlot of localRoi.slots || []) {
+      const serverSlot = serverSlotMap.get(localSlot.slot_id)
+      if (!serverSlot) continue
+      localSlot.components = serverSlot.components || []
+      localSlot.ocr_text = serverSlot.ocr_text || ''
+      localSlot.ocr_confidence = serverSlot.ocr_confidence ?? 0.0
+      localSlot.bbox_px = serverSlot.bbox_px || localSlot.bbox_px
+    }
+  }
+  triggerRef(componentData)
 }
 
 let searchTimeout = null
