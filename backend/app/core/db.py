@@ -95,8 +95,17 @@ class DatabaseManager:
                 f"{self._config.get('port')}/"
                 f"{self._config.get('dbname')}"
             )
+            # 多后端实例(uvicorn x3)并发时,SQLAlchemy 必须使用有界连接池,
+            # 否则 pool_size 默认 5 + max_overflow 10 = 15 连接 / 进程,
+            # 3 个进程就可能开出 45 个连接,迅速撞上 PG 默认 max_connections=100。
+            # 这里显式收紧,加上 pool_recycle 让空闲连接定期回收,
+            # pool_pre_ping 在 PG 主动断开后自动重建连接,避免 'server closed' 异常。
             self._engine = create_engine(
                 url,
+                pool_size=int(self._config.get("pool_size", 5)),
+                max_overflow=int(self._config.get("max_overflow", 3)),
+                pool_timeout=int(self._config.get("pool_timeout", 10)),
+                pool_recycle=int(self._config.get("pool_recycle", 1800)),
                 pool_pre_ping=True,
                 future=True,
             )

@@ -170,6 +170,20 @@ def init_app_context():
     
     storage_root = storage_root.resolve()
     storage_root.mkdir(parents=True, exist_ok=True)
+
+    # 防呆:若配置的 storage root 是空的(刚创建),大概率是配置指向错误,
+    # 自动回退到项目内 backend/data/runtime_data(历史数据所在位置),
+    # 避免"历史任务列表正常但检测结果为空"的静默数据丢失。
+    # 判断依据:root 下没有任何子目录(真实的 runtime_data 必然有 employee_id 目录)。
+    if not any(storage_root.iterdir()):
+        legacy_root = base_dir / "backend" / "data" / "runtime_data"
+        if legacy_root.exists() and any(legacy_root.iterdir()):
+            logger.warning(
+                f"startup Storage root {storage_root} is empty, "
+                f"falling back to {legacy_root} (contains historical data)"
+            )
+            storage_root = legacy_root.resolve()
+            storage_root.mkdir(parents=True, exist_ok=True)
     
     logger.info(f"startup Storage root: {storage_root}")
 
@@ -180,6 +194,14 @@ def init_app_context():
         "user": os.getenv("DB_USER"),
         "password": os.getenv("DB_PASSWORD"),
         "sslmode": os.getenv("DB_SSLMODE", "disable"),
+        # SQLAlchemy connection pool sizing. 多个 uvicorn worker 共享 PG 时,
+        # 默认 pool_size=5 + max_overflow=10 = 15/进程,极易耗尽 PG 的 max_connections.
+        # 单机 3 后端时建议:pool_size=3, max_overflow=2 -> 每进程最多 5 个连接,
+        # 3 进程 = 15,远低于 PG 默认 100。
+        "pool_size": int(os.getenv("DB_POOL_SIZE", "3")),
+        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "2")),
+        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "10")),
+        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
     }
 
     # Redis 连接配置：从环境变量读取，默认启用（REDIS_ENABLED 可取 0/false/off/no 关闭）

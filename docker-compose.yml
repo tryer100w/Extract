@@ -28,17 +28,22 @@ services:
     networks:
       - app-network
 
-  # 后端API服务
+  # 后端API服务(部署 3 个实例,由 frontend(Nginx) upstream 负载均衡)
   ui-extract-roi:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: ui-extract-roi
+    # replicas 仅在 swarm / compose v3.8+ 受支持;若不支持可改用手动 scale:
+    #   docker compose up -d --scale ui-extract-roi=3
+    # 同时需要删掉 container_name(同名容器只能起一个)
+    # container_name: ui-extract-roi
     expose:
       - "8018"
     volumes:
       - ./models:/models
       - ./config:/app/config
+      # 注意:多实例共享 runtime_data 需保证文件操作并发安全
+      # 如果 YOLO/OCR 结果写入有 race condition,可改用 shared_tmpfs 或 NFS
       - runtime_data:/app/data/runtime_data
     env_file:
       - .env

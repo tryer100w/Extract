@@ -280,6 +280,17 @@ Copy-Item .env.example .env
 
 ### 3. 启动后端
 
+**推荐方式（一键启动 3 个后端 + MQ consumer + 前端）**：
+
+```powershell
+# Windows（推荐）
+.\restart_services.bat
+```
+
+脚本会启动 `:8018` / `:8019` / `:8020` 三个 uvicorn 实例，由前端 Vite 中间件做负载均衡（含失败冷却），并独立启动 MQ consumer 进程（若启用）。详见「前端代理与负载均衡」章节。
+
+**手动启动单个后端**：
+
 ```powershell
 cd backend
 python -m venv .venv
@@ -961,24 +972,17 @@ proxy:
 
 **优先级**：环境变量 > YAML 配置。
 
-### 前端代理说明
+### 前端代理与负载均衡
 
-`frontend/vite.config.js`：
+开发环境由 `frontend/vite.config.js` 内置的自定义 Vite 中间件做 `/api/*` 代理：
 
-```js
-export default defineConfig({
-  server: {
-    proxy: {
-      '/api': {
-        target: 'http://localhost:8018',
-        changeOrigin: true,
-      },
-    },
-  },
-})
-```
+- **多后端轮询**：默认连接 `:8018` / `:8019` / `:8020` 三个 uvicorn 实例（与 `restart_services.bat` 的 `BACKEND_COUNT=3` 保持一致）。`BACKEND_PORTS` 常量维护端口列表，加减实例时同步修改
+- **健康探测**：每 1 秒向每个实例发一次 `GET /api/health`（1.5s 超时），失败的实例移出健康池，状态变化时才打印日志
+- **失败冷却**：当请求级连接失败时（如实例被同步检测阻塞事件循环），立即把该实例移出分发池并进入 5 秒冷却，冷却期内不再向它分发新请求，避免把历史任务等无关请求也分给繁忙实例
+- **回退兜底**：全部实例处于冷却时回退到全端口轮询，保证至少有一个请求路径
+- **日志示例**：`[proxy-lb] probe -> 8018:ok 8019:DOWN 8020:ok`（被同步检测阻塞的实例会在 1~2 秒内显示 DOWN）
 
-所有 `/api/*` 请求经 Vite 代理转发到后端 `:8018`。
+生产环境由前端容器内的 Nginx 做 upstream 负载均衡（详见 `frontend/nginx.conf`，`max_fails=3 fail_timeout=10s`）。
 
 ---
 
@@ -1118,6 +1122,16 @@ python scripts/backfill_component_detections.py --apply --backup
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-13 (负载均衡改进 + 文档同步)
+
+- **`frontend/vite.config.js`**：自定义 `/api` 代理中间件加强负载均衡：
+  - 健康探针周期从 5 秒缩短到 1 秒，被同步检测阻塞事件循环的实例可在 1~2 秒内被剔除分发池
+  - 新增 `BACKEND_FAIL_COOLDOWN_MS=5000` 失败冷却机制：请求级连接错误时立即移出健康池并进入冷却，冷却期内不再向该实例分发新请求，避免把历史任务等无关请求也分给繁忙实例
+  - 全部实例处于冷却时回退到全端口轮询，保证至少有一条请求路径
+  - 探针日志改为状态变化时打印，避免 1 秒周期下刷屏
+- **`README.md`**：将过时的「前端代理说明」小节（单端口 `:8018` 配置示例）替换为「前端代理与负载均衡」，记录多后端轮询 / 健康探测 / 失败冷却 / 回退兜底机制与生产 Nginx upstream 配置
+- **清理**：从 git 跟踪中移除 5 个误跟踪的 Trae IDE 内部 spec 文档（`.trae/documents/*` 2 份 + `.trae/specs/optimize-smart-fill-and-docs/*` 3 份；目录已在 `.gitignore` 中忽略）
 
 ### 2026-08-12 (修复 detection_id 跨 job 冲突 + 文档清理)
 
