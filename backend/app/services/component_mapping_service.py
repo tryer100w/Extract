@@ -1,6 +1,7 @@
 """元件映射表服务 - 封装映射表在 PostgreSQL 中的读写业务逻辑."""
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Dict, List, Optional
 
@@ -196,3 +197,28 @@ def delete_mapping_item(ctx, item_id: str) -> None:
         session.commit()
 
     _invalidate_cache(ctx)
+
+
+# ---------------------------------------------------------------------------
+# 异步包装层（HTTP 路由使用，后台调用方保持同步调用不变）
+# ---------------------------------------------------------------------------
+# 路由入口已经在 event loop 中，需通过 asyncio.to_thread 让出事件循环，
+# 避免同步 DB + 同步 Redis 阻塞同 worker 内的其它请求。同步函数本体不变，
+# 只是额外暴露 *_async 入口让 routers 直接 await。
+
+async def list_mappings_async(ctx, keyword: Optional[str] = None) -> List[MappingItem]:
+    return await asyncio.to_thread(list_mappings, ctx, keyword)
+
+
+async def create_mapping_item_async(ctx, item: MappingItemCreate) -> MappingItem:
+    return await asyncio.to_thread(create_mapping_item, ctx, item)
+
+
+async def update_mapping_item_async(
+    ctx, item_id: str, item: MappingItemUpdate
+) -> MappingItem:
+    return await asyncio.to_thread(update_mapping_item, ctx, item_id, item)
+
+
+async def delete_mapping_item_async(ctx, item_id: str) -> None:
+    return await asyncio.to_thread(delete_mapping_item, ctx, item_id)

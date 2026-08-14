@@ -1,6 +1,7 @@
 """ROI service - business logic for ROI management."""
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from typing import Any
 
@@ -638,3 +639,54 @@ def build_corrected_slot_summary(
         "updated_at": now_iso(),
     }
     return corrected
+
+
+# ---------------------------------------------------------------------------
+# 异步包装层（HTTP 路由使用，后台调用方保持同步调用不变）
+# ---------------------------------------------------------------------------
+# 路由入口已经在 event loop 中，需通过 asyncio.to_thread 让出事件循环，
+# 避免同步 DB / 文件 IO / PyMuPDF 渲染阻塞同 worker 内的其它请求。
+# 同步函数本体不变，只是额外暴露 *_async 入口让 routers 直接 await。
+
+async def render_preview_for_page_async(
+    ctx: AppContext, job_row: Any, page_index: int
+) -> dict[str, Any]:
+    return await asyncio.to_thread(render_preview_for_page, ctx, job_row, page_index)
+
+
+async def get_page_rois_async(
+    ctx: AppContext, job_id: str, page_index: int
+) -> list[dict[str, Any]]:
+    return await asyncio.to_thread(get_page_rois, ctx, job_id, page_index)
+
+
+async def save_page_rois_async(
+    ctx: AppContext, job_id: str, page_index: int, rois: list[dict[str, Any]]
+) -> int:
+    return await asyncio.to_thread(save_page_rois, ctx, job_id, page_index, rois)
+
+
+async def get_annotate_rotation_async(ctx: AppContext, job_id: str) -> int:
+    return await asyncio.to_thread(get_annotate_rotation, ctx, job_id)
+
+
+async def save_annotate_rotation_async(
+    ctx: AppContext, job_id: str, rotation: int
+) -> None:
+    return await asyncio.to_thread(save_annotate_rotation, ctx, job_id, rotation)
+
+
+async def get_job_result_async(ctx: AppContext, job_id: str) -> dict[str, Any]:
+    return await asyncio.to_thread(get_job_result, ctx, job_id)
+
+
+async def get_slot_review_payload_async(
+    ctx: AppContext, job_id: str
+) -> dict[str, Any]:
+    return await asyncio.to_thread(get_slot_review_payload, ctx, job_id)
+
+
+async def save_slot_review_async(
+    ctx: AppContext, job_id: str, rois: list[dict[str, Any]], decision: str
+) -> Path:
+    return await asyncio.to_thread(save_slot_review, ctx, job_id, rois, decision)

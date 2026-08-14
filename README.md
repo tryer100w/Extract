@@ -1132,6 +1132,31 @@ python scripts/backfill_component_detections.py --apply --backup
 
 按日期**倒序**排列。
 
+### 2026-08-13-5 (后端豆包 API + 高频路由 + service 异步化)
+
+- **`backend/app/services/doubao_api_service.py`** (`DoubaoAPIService`)：
+  - `__init__` 新增 `use_async: bool = False` 开关，按需额外构造 `AsyncOpenAI` + `httpx.AsyncClient`，**复用** proxy / timeout / verify 配置
+  - `extract_components_from_image` 拆为同步分发壳 + 共享 `_extract_components_from_image_impl` + 新增 `extract_components_from_image_async`（用 `await client.responses.create`，retry 中 `await asyncio.sleep` 让出事件循环）
+  - `extract_components_multi_slot` 拆为同步分发壳 + `_extract_components_multi_slot_impl` + 新增 `extract_components_multi_slot_async`（内部用 `asyncio.gather` 并发调用单图 async 入口）
+  - `create_doubao_service(config, use_async=False)` 默认行为不变；HTTP 路由层传入 `use_async=True` 时同时持有 sync/async 两个 client
+- **`backend/app/services/{job_service,roi_service,component_review,component_mapping_service}.py`**：
+  - 给所有"被 HTTP 路由直接调用"的同步 service 函数新增 `*_async` 包装：`async def xxx_async(...): return await asyncio.to_thread(xxx, ...)`
+  - **后台调用方**（`pipeline_service` / `mq_consumer` / `BackgroundTasks` 回调）保持同步 `def` 不动，避免重复改造
+- **`backend/app/routers/{jobs,rois,component_mapping}.py`**：
+  - 所有路由原本已是 `async def`，现统一改为 `await service_fn_async(...)`，消除同步 DB / 文件 IO / PyMuPDF 渲染阻塞事件循环的风险
+  - `process_job` 把 `ensure_job_exists` 同步 DB 查询也包到 `asyncio.to_thread`，后台 pipeline 调度仍走 `BackgroundTasks`
+  - `detect-slots` 中 `_is_mq_enabled` 同步属性读取改为 `await asyncio.to_thread`
+- **效果**：报告里 P0 的 27 处阻塞点（HTTP 路由层）全部用 `asyncio.to_thread` 让出事件循环；豆包 API 新增 async 客户端为后续 P1 改造（`detect_single_slot` async 化等）铺好基础。同步函数本体一行不动，回归风险最小
+- **测试**：`python -c "from app.main import app"` 启动校验 import 通过；`DoubaoAPIService(use_async=True)` 实例化成功，`async_client` 为 `AsyncOpenAI`，`extract_components_from_image_async / extract_components_multi_slot_async` 均为 `async def`
+
+### 2026-08-13-4 (单仓位检测路由改异步非阻塞)
+
+- **`backend/app/routers/jobs.py::detect_single_slot`**：路由改为 `async def`，同步 `job_service.detect_single_slot` 调用通过 `asyncio.to_thread` 丢到默认 `ThreadPoolExecutor` 执行
+- **解决什么问题**：同步 service 内部走 `httpx.Client` 同步客户端 + OpenAI 同步 SDK 调豆包 API，最长 5 分钟 read 超时 + 仓号无效最多 3 次重试，单 worker 单事件循环下 HTTP 请求会卡住 worker 线程，导致同一 worker 内的其它请求（如 `GET /api/jobs` 历史任务）被阻塞
+- **为什么最小改动**：MQ / pipeline / review 等其它调用点都跑在 `BackgroundTasks` 或 `ThreadPoolExecutor` 中，本就不占事件循环，不动；只改 HTTP 路由这一处
+- **并发上限**：依赖 `asyncio.to_thread` 默认线程池（`min(32, os.cpu_count()+4)`），DB 连接池 `pool_size=3+max_overflow=2=5/进程` 不受影响
+- **多 worker 仍推荐**：跨进程负载均衡依旧有效，本改动只解决"单 worker 内 HTTP 不互阻塞"，跨 worker 仍依赖多实例 + Nginx/Vite 反代
+
 ### 2026-08-13-3 (元件审核页"边检测边显示"体验)
 
 - **`frontend/src/views/ComponentReviewView.vue`**：

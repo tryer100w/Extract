@@ -1,4 +1,9 @@
-"""任务路由 - 仅负责 HTTP 层，业务逻辑统一由 service 层处理."""
+"""任务路由 - 仅负责 HTTP 层，业务逻辑统一由 service 层处理.
+
+所有路由入口都已是 `async def`，且内部对同步 service 的调用统一通过
+`*_async` 包装（asyncio.to_thread），避免同步 DB / 文件 IO 阻塞事件循环。
+"""
+import asyncio
 from typing import Optional
 
 from fastapi import (
@@ -48,7 +53,7 @@ async def list_jobs(
     end_date: Optional[str] = None,
 ):
     ctx = request.app.state.ctx
-    result = job_service.list_jobs_view(
+    result = await job_service.list_jobs_view_async(
         ctx,
         employee_id=employee_id,
         status=status,
@@ -76,7 +81,7 @@ async def create_job(
     ctx = request.app.state.ctx
     # 用户上传的 style 是基色开关（白底 / 白字），映射成基色枚举后透传给 service
     style_color = _resolve_style_color(style)
-    result = job_service.create_job(
+    result = await job_service.create_job_async(
         ctx,
         employee_id=employee_id,
         filename=pdf_file.filename or "source.pdf",
@@ -96,7 +101,7 @@ async def create_job(
 )
 async def get_job(request: Request, job_id: str):
     ctx = request.app.state.ctx
-    result = job_service.get_job_view(ctx, job_id)
+    result = await job_service.get_job_view_async(ctx, job_id)
     return ok(**result)
 
 
@@ -109,7 +114,7 @@ async def get_job(request: Request, job_id: str):
 async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)):
     content = await file.read()
     ctx = request.app.state.ctx
-    result = job_service.upload_pdf(ctx, job_id, content)
+    result = await job_service.upload_pdf_async(ctx, job_id, content)
     return ok(**result)
 
 
@@ -120,8 +125,13 @@ async def upload_pdf(request: Request, job_id: str, file: UploadFile = File(...)
     responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
 )
 async def process_job(request: Request, job_id: str, background_tasks: BackgroundTasks):
-    """通过管道处理任务（仓位检测、OCR、元件检测、融合）."""
+    """通过管道处理任务（仓位检测、OCR、元件检测、融合）.
+
+    同步 service 启动逻辑（ensure_job_exists）放到线程池内执行，
+    避免同步 DB 查询阻塞事件循环；后台 pipeline 任务仍由 BackgroundTask 调度。
+    """
     ctx = request.app.state.ctx
+    await asyncio.to_thread(job_service.ensure_job_exists, ctx, job_id)
     job_service.start_pipeline(ctx, job_id, background_tasks)
     return ok(data={"status": "processing", "job_id": job_id})
 
@@ -134,7 +144,9 @@ async def process_job(request: Request, job_id: str, background_tasks: Backgroun
 )
 async def get_artifact(request: Request, job_id: str, artifact_type: str, filename: str):
     ctx = request.app.state.ctx
-    file_path = job_service.get_artifact_path(ctx, job_id, artifact_type, filename)
+    file_path = await job_service.get_artifact_path_async(
+        ctx, job_id, artifact_type, filename
+    )
     return FileResponse(file_path)
 
 
@@ -147,7 +159,7 @@ async def get_artifact(request: Request, job_id: str, artifact_type: str, filena
 async def get_component_review(request: Request, job_id: str):
     """获取元件审核数据（元件检测 + OCR 结果）."""
     ctx = request.app.state.ctx
-    result = job_service.get_component_review_data(ctx, job_id)
+    result = await job_service.get_component_review_data_async(ctx, job_id)
     return ok(**result)
 
 
@@ -160,7 +172,7 @@ async def get_component_review(request: Request, job_id: str):
 async def get_slot_review(request: Request, job_id: str):
     """获取仓位审核数据（任务信息 + 检测到的仓位列表）."""
     ctx = request.app.state.ctx
-    result = job_service.get_slot_review_view(ctx, job_id)
+    result = await job_service.get_slot_review_view_async(ctx, job_id)
     return ok(**result)
 
 
@@ -176,7 +188,9 @@ async def save_slot_review(request: Request, job_id: str):
     rois = payload.get("rois", [])
     decision = payload.get("decision", "corrected")
     ctx = request.app.state.ctx
-    result = job_service.save_slot_review_view(ctx, job_id, rois, decision)
+    result = await job_service.save_slot_review_view_async(
+        ctx, job_id, rois, decision
+    )
     return ok(**result)
 
 
@@ -191,7 +205,7 @@ async def save_component_review(request: Request, job_id: str):
     payload = await request.json()
     rois = payload.get("rois", [])
     ctx = request.app.state.ctx
-    result = job_service.save_component_review(ctx, job_id, rois)
+    result = await job_service.save_component_review_async(ctx, job_id, rois)
     return ok(**result)
 
 
@@ -204,7 +218,7 @@ async def save_component_review(request: Request, job_id: str):
 async def get_slot_result(request: Request, job_id: str):
     """获取仓位检测结果数据（历史视图）."""
     ctx = request.app.state.ctx
-    result = job_service.get_slot_result_data(ctx, job_id)
+    result = await job_service.get_slot_result_data_async(ctx, job_id)
     return ok(**result)
 
 
@@ -217,7 +231,7 @@ async def get_slot_result(request: Request, job_id: str):
 async def get_component_result(request: Request, job_id: str):
     """获取元件检测结果数据（历史视图）."""
     ctx = request.app.state.ctx
-    result = job_service.get_component_result_data(ctx, job_id)
+    result = await job_service.get_component_result_data_async(ctx, job_id)
     return ok(**result)
 
 
@@ -231,12 +245,18 @@ async def detect_single_slot(request: Request, job_id: str):
     """检测单个仓位的元件.
 
     单仓位检测固定走同步路径,不经过 MQ(批量检测仍走 MQ)。
+    同步 service 调用通过 asyncio.to_thread 丢到默认线程池执行,
+    避免豆包 API 同步 HTTP 调用阻塞 FastAPI 事件循环,
+    进而阻塞同一 worker 内的其它 HTTP 请求(如查询历史任务)。
     """
     payload = await request.json()
     roi_index = payload.get("roi_index", 0)
     slot_index = payload.get("slot_index", 0)
     ctx = request.app.state.ctx
-    result = job_service.detect_single_slot(ctx, job_id, roi_index, slot_index)
+    result = await asyncio.to_thread(
+        job_service.detect_single_slot,
+        ctx, job_id, roi_index, slot_index,
+    )
     return ok(**result)
 
 
@@ -250,13 +270,13 @@ async def detect_multiple_slots(request: Request, job_id: str):
     """批量检测多个仓位的元件.
 
     MQ 路径: 每个 slot 独立入队,返回 task_id 数组.
-    同步路径: 沿用 ThreadPoolExecutor 并行执行.
+    同步路径: 沿用 ThreadPoolExecutor 并行执行（async def，内部已异步化）。
     """
     payload = await request.json()
     slots_to_detect = payload.get("slots", [])
     batch_size = payload.get("batch_size", 4)
     ctx = request.app.state.ctx
-    if job_service._is_mq_enabled(ctx):
+    if await asyncio.to_thread(job_service._is_mq_enabled, ctx):
         try:
             results = await job_service.enqueue_component_detect_batch(ctx, job_id, slots_to_detect)
             return ok(data={"mode": "queued", "tasks": results})
@@ -281,7 +301,7 @@ async def detect_multiple_slots(request: Request, job_id: str):
 async def get_component_detect_task(request: Request, job_id: str, task_id: str):
     """按 task_id 查询检测任务状态(MQ 路径下前端轮询使用)."""
     ctx = request.app.state.ctx
-    result = job_service.get_component_detect_task(ctx, job_id, task_id)
+    result = await job_service.get_component_detect_task_async(ctx, job_id, task_id)
     return ok(data=result)
 
 
@@ -294,5 +314,5 @@ async def get_component_detect_task(request: Request, job_id: str, task_id: str)
 async def cancel_component_detect_task(request: Request, job_id: str, task_id: str):
     """可选能力: 取消一个尚未结束的检测任务."""
     ctx = request.app.state.ctx
-    result = job_service.cancel_component_detect_task(ctx, job_id, task_id)
+    result = await job_service.cancel_component_detect_task_async(ctx, job_id, task_id)
     return ok(data=result)

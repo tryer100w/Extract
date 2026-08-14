@@ -1,4 +1,8 @@
-"""元件映射路由 - 仅负责 HTTP 层，调用 service 层处理业务逻辑."""
+"""元件映射路由 - 仅负责 HTTP 层，调用 service 层处理业务逻辑.
+
+所有路由入口都已是 `async def`，且内部对同步 service 的调用统一通过
+`*_async` 包装（asyncio.to_thread），避免同步 DB + 同步 Redis 阻塞事件循环。
+"""
 from __future__ import annotations
 
 from typing import Optional
@@ -12,10 +16,10 @@ from app.schemas.mapping_schema import (
     MappingItemUpdate,
 )
 from app.services.component_mapping_service import (
-    list_mappings,
-    create_mapping_item,
-    update_mapping_item,
-    delete_mapping_item,
+    list_mappings_async,
+    create_mapping_item_async,
+    update_mapping_item_async,
+    delete_mapping_item_async,
 )
 
 logger = get_logger(__name__)
@@ -31,7 +35,7 @@ router = APIRouter(prefix="/api/component-mapping", tags=["component-mapping"])
 )
 async def list_mappings_endpoint(request: Request, keyword: Optional[str] = None):
     ctx = request.app.state.ctx
-    items = list_mappings(ctx, keyword)
+    items = await list_mappings_async(ctx, keyword)
     return ok(data=items)
 
 
@@ -43,7 +47,7 @@ async def list_mappings_endpoint(request: Request, keyword: Optional[str] = None
 )
 async def create_mapping_endpoint(request: Request, item: MappingItemCreate):
     ctx = request.app.state.ctx
-    result = create_mapping_item(ctx, item)
+    result = await create_mapping_item_async(ctx, item)
     return ok(data=result)
 
 
@@ -58,7 +62,7 @@ async def create_mapping_endpoint(request: Request, item: MappingItemCreate):
 )
 async def update_mapping_endpoint(request: Request, item_id: str, item: MappingItemUpdate):
     ctx = request.app.state.ctx
-    result = update_mapping_item(ctx, item_id, item)
+    result = await update_mapping_item_async(ctx, item_id, item)
     return ok(data=result)
 
 
@@ -70,5 +74,5 @@ async def update_mapping_endpoint(request: Request, item_id: str, item: MappingI
 )
 async def delete_mapping_endpoint(request: Request, item_id: str):
     ctx = request.app.state.ctx
-    delete_mapping_item(ctx, item_id)
+    await delete_mapping_item_async(ctx, item_id)
     return ok(message="删除成功")

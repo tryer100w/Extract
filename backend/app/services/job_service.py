@@ -4,9 +4,15 @@
 （get_component_review_data / save_component_review / get_slot_result_data /
 get_component_result_data / detect_single_slot / detect_multiple_slots），
 保证 routers 中 `job_service.xxx(...)` 式调用不受影响。
+
+异步包装：
+所有 HTTP 路由直接调用的同步 service 函数都额外提供 `xxx_async` 包装，
+内部用 `await asyncio.to_thread(xxx, ...)` 让出事件循环。pipeline_service /
+mq_consumer / BackgroundTasks 仍直接调用同步版本，不做修改。
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -402,3 +408,113 @@ def get_job_row(ctx: AppContext, job_id: str) -> Optional[dict]:
     """获取任务完整数据库行（未格式化），不存在时返回 None."""
     with ctx.session() as session:
         return get_job(session, job_id)
+
+
+# ---------------------------------------------------------------------------
+# 异步包装层（HTTP 路由使用，后台调用方保持同步调用不变）
+# ---------------------------------------------------------------------------
+# 路由入口已经在 event loop 中，需通过 asyncio.to_thread 让出事件循环，
+# 避免同步 DB / 文件 IO 阻塞同 worker 内的其它请求。同步函数本体不变，
+# 只是额外暴露 *_async 入口让 routers 直接 await。
+
+async def list_jobs_view_async(
+    ctx: AppContext,
+    employee_id: Optional[str] = None,
+    status: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+) -> dict:
+    return await asyncio.to_thread(
+        list_jobs_view,
+        ctx,
+        employee_id=employee_id,
+        status=status,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+async def get_job_view_async(ctx: AppContext, job_id: str) -> dict:
+    return await asyncio.to_thread(get_job_view, ctx, job_id)
+
+
+async def get_slot_review_view_async(ctx: AppContext, job_id: str) -> dict:
+    return await asyncio.to_thread(get_slot_review_view, ctx, job_id)
+
+
+async def save_slot_review_view_async(
+    ctx: AppContext, job_id: str, rois: list, decision: str
+) -> dict:
+    return await asyncio.to_thread(save_slot_review_view, ctx, job_id, rois, decision)
+
+
+async def create_job_async(
+    ctx: AppContext,
+    employee_id: str,
+    filename: str,
+    payload: bytes,
+    project_number: str = "",
+    cabinet_name: str = "",
+    style: str = "白底黑字",
+) -> dict:
+    return await asyncio.to_thread(
+        create_job,
+        ctx,
+        employee_id=employee_id,
+        filename=filename,
+        payload=payload,
+        project_number=project_number,
+        cabinet_name=cabinet_name,
+        style=style,
+    )
+
+
+async def upload_pdf_async(ctx: AppContext, job_id: str, content: bytes) -> dict:
+    return await asyncio.to_thread(upload_pdf, ctx, job_id, content)
+
+
+async def get_artifact_path_async(
+    ctx: AppContext, job_id: str, artifact_type: str, filename: str
+) -> Path:
+    return await asyncio.to_thread(
+        get_artifact_path, ctx, job_id, artifact_type, filename
+    )
+
+
+async def get_component_detect_task_async(
+    ctx: AppContext, job_id: str, task_id: str
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        get_component_detect_task, ctx, job_id, task_id
+    )
+
+
+async def cancel_component_detect_task_async(
+    ctx: AppContext, job_id: str, task_id: str
+) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        cancel_component_detect_task, ctx, job_id, task_id
+    )
+
+
+async def get_job_row_async(ctx: AppContext, job_id: str) -> Optional[dict]:
+    return await asyncio.to_thread(get_job_row, ctx, job_id)
+
+
+async def get_component_review_data_async(ctx: AppContext, job_id: str) -> dict:
+    """元件审核数据查询（来自 component_review 模块 re-export）."""
+    return await asyncio.to_thread(get_component_review_data, ctx, job_id)
+
+
+async def save_component_review_async(
+    ctx: AppContext, job_id: str, rois: list
+) -> dict:
+    return await asyncio.to_thread(save_component_review, ctx, job_id, rois)
+
+
+async def get_slot_result_data_async(ctx: AppContext, job_id: str) -> dict:
+    return await asyncio.to_thread(get_slot_result_data, ctx, job_id)
+
+
+async def get_component_result_data_async(ctx: AppContext, job_id: str) -> dict:
+    return await asyncio.to_thread(get_component_result_data, ctx, job_id)

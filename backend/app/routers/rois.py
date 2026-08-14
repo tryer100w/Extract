@@ -1,5 +1,12 @@
-"""ROI routes - API endpoints for ROI management."""
+"""ROI routes - API endpoints for ROI management.
+
+所有路由入口都已是 `async def`，且内部对同步 service 的调用统一通过
+`*_async` 包装（asyncio.to_thread），避免同步 DB / 文件 IO / PyMuPDF 渲染
+阻塞事件循环。
+"""
 from __future__ import annotations
+
+import asyncio
 
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
@@ -9,14 +16,14 @@ from app.core.response import ok
 
 from ..core.context import AppContext
 from ..services.roi_service import (
-    get_annotate_rotation,
-    get_job_result,
-    get_page_rois,
-    get_slot_review_payload,
-    render_preview_for_page,
-    save_annotate_rotation,
-    save_page_rois,
-    save_slot_review,
+    get_annotate_rotation_async,
+    get_job_result_async,
+    get_page_rois_async,
+    get_slot_review_payload_async,
+    render_preview_for_page_async,
+    save_annotate_rotation_async,
+    save_page_rois_async,
+    save_slot_review_async,
 )
 from app.services import job_service
 
@@ -37,17 +44,17 @@ def get_ctx(request: Request) -> AppContext:
 async def get_page_preview(request: Request, job_id: str, page_index: int):
     """Get preview image for a page."""
     ctx = get_ctx(request)
-    job_row = job_service.get_job_row(ctx, job_id)
+    job_row = await job_service.get_job_row_async(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
-    
-    meta = render_preview_for_page(ctx, job_row, page_index)
-    
+
+    meta = await render_preview_for_page_async(ctx, job_row, page_index)
+
     from app.utils.file_utils import resolve_db_path
     image_path = resolve_db_path(ctx.storage_root, meta["image_path"])
     if not image_path.exists():
         raise NotFoundError(message="Preview image not found.")
-    
+
     return FileResponse(str(image_path))
 
 
@@ -60,7 +67,7 @@ async def get_page_preview(request: Request, job_id: str, page_index: int):
 async def get_rois(request: Request, job_id: str, page_index: int):
     """Get ROIs for a page."""
     ctx = get_ctx(request)
-    rois = get_page_rois(ctx, job_id, page_index)
+    rois = await get_page_rois_async(ctx, job_id, page_index)
     return ok(data={"job_id": job_id, "page_index": page_index, "rois": rois})
 
 
@@ -75,7 +82,7 @@ async def save_rois(request: Request, job_id: str, page_index: int):
     ctx = get_ctx(request)
     payload = await request.json()
     rois = payload.get("rois", [])
-    saved_count = save_page_rois(ctx, job_id, page_index, rois)
+    saved_count = await save_page_rois_async(ctx, job_id, page_index, rois)
     return ok(data={
         "status": "ok",
         "job_id": job_id,
@@ -92,7 +99,7 @@ async def save_rois(request: Request, job_id: str, page_index: int):
 async def get_rotation(request: Request, job_id: str):
     """Get annotated page rotation angle."""
     ctx = get_ctx(request)
-    rotation = get_annotate_rotation(ctx, job_id)
+    rotation = await get_annotate_rotation_async(ctx, job_id)
     return ok(data={"job_id": job_id, "rotation": rotation})
 
 
@@ -106,7 +113,7 @@ async def save_rotation(request: Request, job_id: str):
     ctx = get_ctx(request)
     payload = await request.json()
     rotation = int(payload.get("rotation", 3)) % 4
-    save_annotate_rotation(ctx, job_id, rotation)
+    await save_annotate_rotation_async(ctx, job_id, rotation)
     return ok(data={"job_id": job_id, "rotation": rotation})
 
 
@@ -119,7 +126,7 @@ async def save_rotation(request: Request, job_id: str):
 async def get_result(request: Request, job_id: str):
     """Get job result with all artifacts."""
     ctx = get_ctx(request)
-    result = get_job_result(ctx, job_id)
+    result = await get_job_result_async(ctx, job_id)
     return ok(data=result)
 
 
@@ -132,7 +139,7 @@ async def get_result(request: Request, job_id: str):
 async def get_slot_review(request: Request, job_id: str):
     """Get slot review payload."""
     ctx = get_ctx(request)
-    payload = get_slot_review_payload(ctx, job_id)
+    payload = await get_slot_review_payload_async(ctx, job_id)
     return ok(data=payload)
 
 
@@ -148,7 +155,7 @@ async def save_slot_review_route(request: Request, job_id: str):
     payload = await request.json()
     rois = payload.get("rois", [])
     decision = payload.get("decision", "corrected")
-    corrected_path = save_slot_review(ctx, job_id, rois, decision)
+    corrected_path = await save_slot_review_async(ctx, job_id, rois, decision)
     return ok(data={
         "status": "ok",
         "job_id": job_id,
@@ -165,13 +172,13 @@ async def save_slot_review_route(request: Request, job_id: str):
 async def get_artifact(request: Request, job_id: str, artifact_path: str):
     """Get artifact file."""
     ctx = get_ctx(request)
-    job_row = job_service.get_job_row(ctx, job_id)
+    job_row = await job_service.get_job_row_async(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
-    
+
     from pathlib import Path
     artifact_full_path = ctx.resolve_job_root(job_row) / artifact_path
     if not artifact_full_path.exists():
         raise NotFoundError(message="Artifact not found.")
-    
+
     return FileResponse(str(artifact_full_path))
