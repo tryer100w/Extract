@@ -1132,6 +1132,23 @@ python scripts/backfill_component_detections.py --apply --backup
 
 按日期**倒序**排列。
 
+### 2026-08-14 (异步化端到端收尾 + 噪声日志过滤 + 深拷贝 Proxy 兼容)
+
+- **后端：豆包 async 路径真实接入**
+  - `backend/app/services/slot_detection.py::detect_multiple_slots` 整体 `async def`，内部 `def detect_one_sync` + `loop.run_in_executor` 改为 `async def detect_one_async` + `await asyncio.gather` + `asyncio.Semaphore(batch_size)`，调 `api_service.extract_components_from_image_async`（AsyncOpenAI + httpx.AsyncClient）
+  - 重试路径 `def retry_one_sync` 改为 `async def retry_one_async`，同步 `detect_single_slot` 用 `await asyncio.to_thread` 包装
+  - 非 doubao provider 走 `await asyncio.to_thread(api_service.extract_components_from_image, ...)` 让出 loop
+  - `_get_component_api_service` 增加 `use_async=True` 形参；`detect_multiple_slots` 内启用 async 客户端，`detect_single_slot` / `run_real_component_pipeline`（后台调用方）保持同步客户端
+- **后端：日志噪声过滤**
+  - `backend/app/core/logger.py` 新增 `_AccessPathFilter` 过滤 `uvicorn.access` 与 root logger 中所有 handler 上的 `/api/health` 路径（前端 Vite 1 秒健康探针 + LB 健康检查每条都打 INFO 会刷屏）
+  - 其它访问日志（`GET /api/jobs`、`POST /api/jobs/.../detect-slot` 等）不受影响
+- **前端：深拷贝 Proxy 兼容**
+  - 新增 `frontend/src/utils/clone.js`：`deepClone(value)` 用 `toRaw()` 剥离 Vue3 / Pinia 的 reactive Proxy，再 `structuredClone()`；遇到 Function / 循环引用时回退到 `JSON.parse(JSON.stringify(...))`，最后兜底返回原值
+  - **根因**：直接 `structuredClone()` Vue/Pinia reactive 对象会抛 `DataCloneError: [object Object] could not be cloned`，导致 `AnnotationsView` 等页面在 finally 块把空数组覆盖 Pinia 缓存
+  - `AnnotateView.vue`（9）/ `ComponentReviewView.vue`（6）/ `SlotReviewView.vue`（5）共 22 处 `structuredClone(...)` 全部替换为 `deepClone(...)`
+- **同步 service 签名保持不变**：mq_consumer / pipeline_service / BackgroundTasks 回调继续调用同步版本，零回归
+- **静态校验**：`python -m py_compile` 全部通过；`from app.main import app` 应用加载 OK，10 router / 30+ endpoint 全部注册
+
 ### 2026-08-13-5 (后端豆包 API + 高频路由 + service 异步化)
 
 - **`backend/app/services/doubao_api_service.py`** (`DoubaoAPIService`)：

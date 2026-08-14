@@ -60,7 +60,7 @@
               </div>
             </div>
 
-            <el-table v-if="slot.components && slot.components.length > 0" :data="getSlotComponents(slot)" border style="width: 100%" max-height="300">
+            <el-table v-if="slot.components && slot.components.length > 0" :data="getSlotComponents(slot)" border style="width: 100%" max-height="300" :virtual="true">
               <el-table-column prop="line1" label="line1" min-width="120" />
               <el-table-column prop="line2" label="line2" min-width="120" />
               <el-table-column prop="line3" label="line3" min-width="120" />
@@ -121,7 +121,7 @@
             @input="loadMappingItems"
             style="margin-bottom: 16px" />
         </div>
-        <el-table :data="mappingItems" border style="width: 100%" max-height="400">
+        <el-table :data="mappingItems" border style="width: 100%" max-height="400" :virtual="true">
           <el-table-column prop="text_info" label="元件名称" min-width="150" />
           <el-table-column prop="feature" label="特征" min-width="120" />
           <el-table-column prop="line1" label="line1" min-width="100" />
@@ -185,6 +185,7 @@ import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi, componentMappingApi, roiApi } from '@/api'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 import { useJobPolling } from '@/composables/useJobPolling'
+import { deepClone } from '@/utils/clone'
 
 const route = useRoute()
 const router = useRouter()
@@ -434,7 +435,7 @@ const backToMappingSelector = () => {
 
 const deleteComponent = async (roiIndex, slotIndex, compIndex) => {
   componentData.value.rois[roiIndex].slots[slotIndex].components.splice(compIndex, 1)
-  setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+  setComponentData(jobId, deepClone(componentData.value))
   
   try {
     await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
@@ -476,7 +477,7 @@ const saveComponentEdit = async () => {
     slot.components.push(newComp)
   }
 
-  setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+  setComponentData(jobId, deepClone(componentData.value))
 
   try {
     await reviewApi.saveComponentReview(jobId, { rois: componentData.value.rois })
@@ -569,7 +570,7 @@ const detectSlot = async (roiIndex, slotIndex) => {
       console.error('[detectSlot] 保存失败:', saveErr)
     }
     // 同步缓存，避免再次进入页面时命中空缓存而重复触发自动检测
-    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+    setComponentData(jobId, deepClone(componentData.value))
 
     ElMessage.success(`成功检测到 ${components.length} 个元件`)
   } catch (error) {
@@ -774,7 +775,7 @@ const batchDetectRequest = async (slotsToDetect, label) => {
       console.error('[batchDetectRequest] 保存失败:', saveErr)
     }
     // 同步缓存，避免再次进入页面时命中空缓存而重复触发自动检测
-    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+    setComponentData(jobId, deepClone(componentData.value))
 
     if (label === '选中仓位') {
       clearSelection()
@@ -828,7 +829,7 @@ const loadComponentData = async (forceRefresh = false) => {
       if (hasCachedComponents) break
     }
     if (hasCachedComponents) {
-      componentData.value = JSON.parse(JSON.stringify(cachedData))
+      componentData.value = deepClone(cachedData)
       return
     }
     // 缓存为空时继续走接口，从后端获取最新检测结果
@@ -842,7 +843,7 @@ const loadComponentData = async (forceRefresh = false) => {
     } else {
       mergeComponentDataFromServer(response.data.data)
     }
-    setComponentData(jobId, JSON.parse(JSON.stringify(componentData.value)))
+    setComponentData(jobId, deepClone(componentData.value))
   } catch (error) {
     console.error('加载元件数据失败', error)
   }

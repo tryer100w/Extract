@@ -349,7 +349,19 @@ async def detect_multiple_slots(
     slots_to_detect: list,
     batch_size: int = 4,
 ) -> dict:
-    """批量检测多个仓位（使用 ThreadPoolExecutor + asyncio），返回 results 列表."""
+    """批量检测多个仓位（async 入口 + AsyncOpenAI），返回 results 列表.
+
+    改造要点:
+      - 内部 `detect_one_async` 为 async 协程, 通过 `await api_service.extract_components_from_image_async`
+        调用豆包 async 客户端, 不再阻塞事件循环;
+      - 原 `loop.run_in_executor` 替换为 `await asyncio.gather`, 整体并发数仍由 batch_size 控制
+        (超过 batch_size 时通过切片分批 await, 保持与旧实现相同的并发上限);
+      - 业务语义保持不变: 仓号校正、top_left_corner 回退链、DPA/MPA/CVM/DPM 过滤、
+        仓号无效重试、日志格式都保持一致;
+      - 单仓位重试 (`retry_one_async`) 走 `detect_single_slot` (同步 service) 时
+        用 `await asyncio.to_thread` 包装, 避免同步豆包 HTTP 阻塞事件循环;
+      - 后台调用方 (`mq_consumer` / `BackgroundTasks`) 不经此入口, 不受影响.
+    """
     if not slots_to_detect:
         return {"data": {"results": []}}
 
@@ -373,13 +385,14 @@ async def detect_multiple_slots(
                     slot_crop_map[f"{roi_idx}_{slot_idx}"] = crop_path
 
         api_provider = ctx.config.get("pipeline", {}).get("component_api_provider", "doubao").lower()
-        api_service = _get_component_api_service(ctx.config, api_provider)
+        # 当前函数由事件循环直接调用, 用 async 客户端避免豆包同步 HTTP 阻塞 loop
+        api_service = _get_component_api_service(ctx.config, api_provider, use_async=True)
 
         from app.services.component_mapping_service import load_component_mapping
 
         component_mapping = load_component_mapping(ctx)
 
-        # 读取 jobs.style 基色,供 detect_one_sync 内联注入最终 style
+        # 读取 jobs.style 基色,供 detect_one_async 内联注入最终 style
         jobs_style = "白底黑字"
         try:
             with ctx.session() as session:
@@ -389,7 +402,8 @@ async def detect_multiple_slots(
         except Exception as db_exc:
             logger.warning(f"detect_multiple_slots 读 jobs.style 失败,使用默认: {db_exc}")
 
-        def detect_one_sync(slot_info):
+        async def detect_one_async(slot_info):
+            """单仓位 async 检测: 仅豆包 API 调用走 await, 其它路径处理仍是同步 CPU 计算."""
             # 单仓位检测开始时间，用于统计每个仓位的 API 耗时
             slot_start_ts = time.time()
             roi_idx = slot_info["roi_index"]
@@ -419,7 +433,7 @@ async def detect_multiple_slots(
 
             try:
                 if api_provider == "doubao":
-                    result = api_service.extract_components_from_image(
+                    result = await api_service.extract_components_from_image_async(
                         crop_abs_path, component_mapping=component_mapping, use_keys_only=True,
                         jobs_style=jobs_style,
                     )
@@ -521,9 +535,9 @@ async def detect_multiple_slots(
                             kept_multi.append(comp)
                         components = kept_multi
 
-                    # 仓号无效：不占用当前线程原地重试，标记后由批量检测统一调用单仓位检测重试
+                    # 仓号无效：不占用当前协程原地重试，标记后由批量检测统一调用单仓位检测重试
                     if any_invalid:
-                        logger.info(f"detect_multiple_slots {slot_id} 仓号无效，标记待重试（不占用当前线程）")
+                        logger.info(f"detect_multiple_slots {slot_id} 仓号无效，标记待重试（不占用当前协程）")
                         return {
                             "roi_index": roi_idx,
                             "slot_index": slot_idx,
@@ -534,7 +548,12 @@ async def detect_multiple_slots(
                             "retry_required": True,
                         }
                 else:
-                    result = api_service.extract_components_from_image(crop_abs_path, component_mapping)
+                    # 非 doubao provider 走同步客户端, 用 to_thread 让出事件循环,
+                    # 避免 httpx.Client / requests 阻塞 loop.
+                    result = await asyncio.to_thread(
+                        api_service.extract_components_from_image,
+                        crop_abs_path, component_mapping,
+                    )
                     if "error" in result:
                         logger.error(
                             f"detect_multiple_slots 检测 {slot_id} API 失败"
@@ -660,14 +679,20 @@ async def detect_multiple_slots(
                     "components": [],
                 }
 
-        def retry_one_sync(slot_info):
-            """对仓号无效的仓位调用单仓位检测进行重试（单仓位检测自带仓号重试循环）."""
+        async def retry_one_async(slot_info):
+            """对仓号无效的仓位调用单仓位检测进行重试（单仓位检测自带仓号重试循环）.
+
+            detect_single_slot 是同步函数（含豆包同步 HTTP 调用）,
+            用 asyncio.to_thread 包装以让出事件循环.
+            """
             roi_idx = slot_info["roi_index"]
             slot_idx = slot_info["slot_index"]
             slot_id = f"roi_{roi_idx}_slot_{slot_idx:03d}"
             logger.info(f"detect_multiple_slots 单仓位重试 {slot_id}")
             try:
-                single = detect_single_slot(ctx, job_id, roi_idx, slot_idx)
+                single = await asyncio.to_thread(
+                    detect_single_slot, ctx, job_id, roi_idx, slot_idx
+                )
                 data = single.get("data", {})
                 return {
                     "roi_index": roi_idx,
@@ -696,10 +721,16 @@ async def detect_multiple_slots(
             f"[{', '.join(batch_slot_ids)}]，批内最大并发 {min(batch_size, total_slots)}，provider={api_provider}"
         )
 
-        loop = asyncio.get_event_loop()
-        with ThreadPoolExecutor(max_workers=min(batch_size, total_slots)) as executor:
-            futures = [loop.run_in_executor(executor, detect_one_sync, s) for s in slots_to_detect]
-            all_results = await asyncio.gather(*futures)
+        # 并发上限与旧实现保持一致: 用 Semaphore 限制 batch_size 路并发,
+        # 内部全部 await detect_one_async 让出事件循环, 单 worker 下其它 HTTP 请求可并发.
+        concurrency = max(1, min(batch_size, total_slots))
+        sem = asyncio.Semaphore(concurrency)
+
+        async def _guarded(s):
+            async with sem:
+                return await detect_one_async(s)
+
+        all_results = await asyncio.gather(*[_guarded(s) for s in slots_to_detect])
 
         # 仓号无效的仓位：不阻塞批次主流程，之后单独调用单仓位检测重试（最多 batch_size 并发）
         retry_slots = [r for r in all_results if r.get("retry_required")]
@@ -709,9 +740,16 @@ async def detect_multiple_slots(
                 f"detect_multiple_slots 有 {len(retry_slots)} 个仓位仓号无效"
                 f"（{', '.join(retry_slot_ids)}），调用单仓位检测重试"
             )
-            with ThreadPoolExecutor(max_workers=min(batch_size, len(retry_slots))) as executor:
-                retry_futures = [loop.run_in_executor(executor, retry_one_sync, r) for r in retry_slots]
-                retry_results = await asyncio.gather(*retry_futures)
+            retry_concurrency = max(1, min(batch_size, len(retry_slots)))
+            retry_sem = asyncio.Semaphore(retry_concurrency)
+
+            async def _retry_guarded(r):
+                async with retry_sem:
+                    return await retry_one_async(r)
+
+            retry_results = await asyncio.gather(
+                *[_retry_guarded(r) for r in retry_slots]
+            )
 
             retry_map = {f"{r['roi_index']}_{r['slot_index']}": r for r in retry_results}
             for idx, r in enumerate(all_results):

@@ -100,6 +100,7 @@ import { jobApi, reviewApi, roiApi } from '@/api'
 import { unwrap } from '@/utils/response'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 import { useJobPolling } from '@/composables/useJobPolling'
+import { deepClone } from '@/utils/clone'
 
 const route = useRoute()
 const router = useRouter()
@@ -341,7 +342,7 @@ const deleteSelectedSlot = () => {
   if (!selectedSlot.value || selectedRoiIndex.value < 0) return
   
   slotData.value.rois[selectedRoiIndex.value].slots.splice(selectedSlotIndex.value, 1)
-  setSlotData(jobId, JSON.parse(JSON.stringify(slotData.value)))
+  setSlotData(jobId, deepClone(slotData.value))
   ElMessage.success('仓位已删除')
   drawAllSlots(selectedRoiIndex.value)
   clearSelection()
@@ -486,7 +487,7 @@ const confirmAddSlot = async () => {
   }
   
   roi.slots.push(newSlot)
-  setSlotData(jobId, JSON.parse(JSON.stringify(slotData.value)))
+  setSlotData(jobId, deepClone(slotData.value))
   
   try {
     await reviewApi.saveSlotReview(jobId, slotData.value.rois)
@@ -495,7 +496,7 @@ const confirmAddSlot = async () => {
   } catch (error) {
     ElMessage.error('保存仓位失败')
     roi.slots.pop()
-    setSlotData(jobId, JSON.parse(JSON.stringify(slotData.value)))
+    setSlotData(jobId, deepClone(slotData.value))
     return
   }
   
@@ -530,7 +531,7 @@ const loadSlotData = async (forceRefresh = false) => {
   const cachedData = getSlotData(jobId)
   
   if (!forceRefresh && cachedData && cachedData.rois && cachedData.rois.length > 0 && !isProcessing) {
-    slotData.value = JSON.parse(JSON.stringify(cachedData))
+    slotData.value = deepClone(cachedData)
     return
   }
 
@@ -539,7 +540,7 @@ const loadSlotData = async (forceRefresh = false) => {
     // 后端 /slot-review 已统一 ok() 包装，unwrap 解出业务数据 { job, rois }
     const data = unwrap(response)
     slotData.value = data
-    setSlotData(jobId, JSON.parse(JSON.stringify(data)))
+    setSlotData(jobId, deepClone(data))
   } catch (error) {
     console.error('加载仓位数据失败', error)
   }

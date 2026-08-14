@@ -50,7 +50,7 @@
         </el-form-item>
       </el-form>
 
-      <el-table :data="jobs" v-loading="loading" stripe>
+      <el-table :data="jobs" v-loading="loading" stripe max-height="600" :virtual="true">
         <el-table-column prop="job_id" label="任务ID" width="200" />
         <el-table-column prop="employee_id" label="工号" width="120" />
         <el-table-column prop="source_pdf_name" label="文件名" />

@@ -18,7 +18,7 @@
         </el-form-item>
       </el-form>
 
-      <el-table :data="mappings" v-loading="loading" stripe>
+      <el-table :data="mappings" v-loading="loading" stripe max-height="600" :virtual="true">
         <el-table-column prop="text_info" label="文字信息" min-width="200" />
         <el-table-column prop="line1" label="Line1" min-width="150" />
         <el-table-column prop="line2" label="Line2" min-width="150" />

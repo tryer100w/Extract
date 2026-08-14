@@ -104,6 +104,7 @@ import { jobApi, roiApi, pdfApi } from '@/api'
 import { unwrap } from '@/utils/response'
 import { useJobStore } from '@/store/jobStore'
 import { useCanvasAnnotation } from '@/composables/useCanvasAnnotation'
+import { deepClone } from '@/utils/clone'
 
 const route = useRoute()
 const router = useRouter()
@@ -143,14 +144,14 @@ const historyIndex = ref(-1)
 
 const saveHistory = () => {
   history.value = history.value.slice(0, historyIndex.value + 1)
-  history.value.push(JSON.parse(JSON.stringify(annotations.value)))
+  history.value.push(deepClone(annotations.value))
   historyIndex.value = history.value.length - 1
 }
 
 const undoAnnotation = () => {
   if (historyIndex.value > 0) {
     historyIndex.value--
-    annotations.value = JSON.parse(JSON.stringify(history.value[historyIndex.value]))
+    annotations.value = deepClone(history.value[historyIndex.value])
     drawAllAnnotations()
     hasSaved.value = false
     ElMessage.info('已撤销')
@@ -160,7 +161,7 @@ const undoAnnotation = () => {
 const redoAnnotation = () => {
   if (historyIndex.value < history.value.length - 1) {
     historyIndex.value++
-    annotations.value = JSON.parse(JSON.stringify(history.value[historyIndex.value]))
+    annotations.value = deepClone(history.value[historyIndex.value])
     drawAllAnnotations()
     hasSaved.value = false
     ElMessage.info('已恢复')
@@ -227,9 +228,9 @@ watch(rotation, (val) => {
 const loadSavedAnnotations = async () => {
   const cachedAnnotations = getAnnotations(jobId)
   if (cachedAnnotations) {
-    annotations.value = JSON.parse(JSON.stringify(cachedAnnotations))
+    annotations.value = deepClone(cachedAnnotations)
     hasSaved.value = true
-    history.value = [JSON.parse(JSON.stringify(annotations.value))]
+    history.value = [deepClone(annotations.value)]
     historyIndex.value = 0
     drawAllAnnotations()
     return
@@ -251,8 +252,8 @@ const loadSavedAnnotations = async () => {
   } catch (error) {
     console.error('加载已保存标注失败', error)
   } finally {
-    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
-    history.value = [JSON.parse(JSON.stringify(annotations.value))]
+    setAnnotations(jobId, deepClone(annotations.value))
+    history.value = [deepClone(annotations.value)]
     historyIndex.value = 0
   }
 }
@@ -290,7 +291,7 @@ const endDrawHandler = (e) => {
   if (newAnnotation) {
     hasSaved.value = false
     saveHistory()
-    setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
+    setAnnotations(jobId, deepClone(annotations.value))
     ElMessage.success('已添加 Component 标注')
   }
 }
@@ -308,7 +309,7 @@ const deleteAnnotationByIndex = (index) => {
   }
   hasSaved.value = false
   saveHistory()
-  setAnnotations(jobId, JSON.parse(JSON.stringify(annotations.value)))
+  setAnnotations(jobId, deepClone(annotations.value))
   drawAllAnnotations()
   ElMessage.success('标注已删除')
 }

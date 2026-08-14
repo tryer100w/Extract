@@ -145,6 +145,28 @@ def _setup_root_logger() -> None:
     file_handler.suffix = "%Y-%m-%d"
     logger.addHandler(file_handler)
 
+    # 屏蔽高频噪声路径：Vite LB / 浏览器 1s 探针每条都打 INFO 会刷屏，
+    # 默认过滤掉 /api/health 这条路径，其它访问日志正常输出。
+    class _AccessPathFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            try:
+                msg = record.getMessage() or ""
+            except Exception:
+                return True
+            if "/api/health" in msg:
+                return False
+            return True
+
+    for _h in (console_handler, file_handler):
+        _h.addFilter(_AccessPathFilter())
+
+    # uvicorn.access 也走自己的 logger，不经过 root handler 转发；
+    # 显式装上过滤器 + 提高到 INFO 级别，确保只过滤 /api/health、保留其它访问日志。
+    access_logger = logging.getLogger("uvicorn.access")
+    if access_logger.level == logging.NOTSET or access_logger.level > logging.INFO:
+        access_logger.setLevel(logging.INFO)
+    access_logger.addFilter(_AccessPathFilter())
+
 
 # 模块导入时自动配置根 Logger
 _setup_root_logger()

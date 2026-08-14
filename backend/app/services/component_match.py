@@ -128,10 +128,19 @@ def correct_slot_code(text: str) -> str:
     return ''.join(chars)
 
 
-def _get_component_api_service(config: dict, api_provider: str):
-    """根据配置创建元件检测API服务。统一使用 doubao，minimax 已弃用."""
+def _get_component_api_service(config: dict, api_provider: str, use_async: bool = False):
+    """根据配置创建元件检测API服务。统一使用 doubao，minimax 已弃用.
+
+    Args:
+        config: 应用配置 dict.
+        api_provider: API 提供方（统一返回 doubao）.
+        use_async: 是否同时构造异步客户端（AsyncOpenAI + httpx.AsyncClient）.
+            默认 False 保持向后兼容；调用方在事件循环内需要走
+            `extract_components_from_image_async` / `extract_components_multi_slot_async`
+            时需传 True.
+    """
     from app.services.doubao_api_service import create_doubao_service
-    return create_doubao_service(config)
+    return create_doubao_service(config, use_async=use_async)
 
 
 def resolve_job_dir(storage_root: Path, job_row: dict) -> Path:
