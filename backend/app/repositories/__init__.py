@@ -23,11 +23,13 @@ from .slot_detection_repository import (
     delete_by_job as delete_slot_detections_by_job,
 )
 from . import component_detection_task_repository
+from . import job_log_repository
 
 __all__ = [
     "create_job",
     "get_job",
     "update_job",
+    "list_jobs",
     "list_rois",
     "replace_rois_for_page",
     "update_roi_artifact_path",
@@ -40,4 +42,5 @@ __all__ = [
     "list_slot_detections_by_job",
     "delete_slot_detections_by_job",
     "component_detection_task_repository",
+    "job_log_repository",
 ]

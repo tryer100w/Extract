@@ -6,9 +6,11 @@
 - 仓位检测：run_real_slot_pipeline / build_real_slot_summary（含结果后处理、去重、阅读顺序排序）
 - 后处理工具：sort_detections_reading_order
 
-依赖方向：本模块 → component_match / core / models / modules（单向，不反向依赖 pipeline_service）。
+依赖方向：本模块 → component_match / core / models（单向，不反向依赖 pipeline_service）。
 """
 from __future__ import annotations
+
+
 
 import os
 import re
@@ -152,11 +154,11 @@ def build_real_slot_summary(ctx: AppContext, job_row: Any, manifest_path: Path) 
                 })
 
             candidate_count_raw = len(detections)
-            
+
             # 去重处理
             slot_dedup_cfg = ((ctx.config.get("dedup") or {}).get("slot") or {})
             if bool(slot_dedup_cfg.get("enabled", True)):
-                from ..modules.fusion_ocr import deduplicate_slots
+                from .slot_dedup import deduplicate_slots
                 dedup_result = deduplicate_slots(
                     detections,
                     iou_threshold=float(slot_dedup_cfg.get("iou_threshold", 0.60)),

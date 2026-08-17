@@ -29,7 +29,7 @@ def build_inline_string_cell(ref: str, value: Any) -> str:
 def write_simple_xlsx(path: Path, rows: list[dict[str, Any]]) -> None:
     """Write a simple Excel file from dict rows."""
     headers = list(rows[0].keys()) if rows else ["message"]
-    data_rows = rows or [{"message": "mock pipeline completed"}]
+    data_rows = rows or [{"message": "no data"}]
     sheet_rows: list[str] = []
 
     def row_xml(row_number: int, values: list[Any]) -> str:

@@ -1,12 +1,19 @@
-"""数据库连接管理模块。
+"""数据库连接管理模块.
 
-集中管理 PostgreSQL 数据库连接的创建、配置和生命周期，
-提供统一的连接接口供业务层使用。
+本模块是项目内 PostgreSQL 配置的**唯一权威来源**:
+- build_db_config_from_env() 从环境变量构造 DB 配置字典
+- DatabaseManager 基于该配置构造 SQLAlchemy 引擎与 psycopg2 连接
+
+注意:
+- 不要再在其它文件(如 core/config.py)里硬编码 DB 连接默认值;
+- 需要扩展字段时,先在 build_db_config_from_env() 中加入默认值与环境变量映射,
+  再让 DatabaseManager.engine / connect 读取 self._config 中的对应键。
 """
 from __future__ import annotations
 
+import os
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any
 
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -17,6 +24,78 @@ from app.core.logger import get_logger
 
 logger = get_logger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# DB 配置(env 解析,作为整个项目的单一权威来源)
+# ---------------------------------------------------------------------------
+
+# 注意:此处是所有 DB 默认值的唯一真值源。
+# 其它模块如果需要新增 pool/timeout 等参数,先在这里加默认值与 env 映射,
+# 然后让 DatabaseManager.engine / connect 读取 self._config 中的对应键,
+# 避免"两份代码各自维护默认值"导致的静默漂移。
+_DB_CONFIG_DEFAULTS: dict[str, Any] = {
+    # 凭据 / 连接
+    "host": None,
+    "port": None,
+    "dbname": None,
+    "user": None,
+    "password": None,
+    "sslmode": "prefer",
+    "connect_timeout": 10,
+    # SQLAlchemy 连接池:多 worker 共享 PG 时必须收紧,避免耗尽 max_connections
+    # 单机 3 后端时建议 pool_size=3, max_overflow=2 -> 每进程最多 5 个连接,
+    # 3 进程 = 15,远低于 PG 默认 100。
+    "pool_size": 3,
+    "max_overflow": 2,
+    "pool_timeout": 10,
+    "pool_recycle": 1800,
+    "pool_pre_ping": True,
+}
+
+# 环境变量名 -> 配置键 的映射
+_DB_ENV_MAP: dict[str, str] = {
+    "DB_HOST": "host",
+    "DB_PORT": "port",
+    "DB_NAME": "dbname",
+    "DB_USER": "user",
+    "DB_PASSWORD": "password",
+    "DB_SSLMODE": "sslmode",
+    "DB_CONNECT_TIMEOUT": "connect_timeout",
+    "DB_POOL_SIZE": "pool_size",
+    "DB_MAX_OVERFLOW": "max_overflow",
+    "DB_POOL_TIMEOUT": "pool_timeout",
+    "DB_POOL_RECYCLE": "pool_recycle",
+    # pool_pre_ping 目前没有 env 开关,固定为 True
+}
+
+_INT_CONFIG_KEYS = {
+    "port",
+    "connect_timeout",
+    "pool_size",
+    "max_overflow",
+    "pool_timeout",
+    "pool_recycle",
+}
+
+
+def build_db_config_from_env() -> dict[str, Any]:
+    """从环境变量构造 PostgreSQL 配置字典.
+
+    返回值包含所有 DB 相关字段(凭据 + 连接参数 + 池参数),作为整个项目的
+    单一权威来源。pool_pre_ping 当前固定为 True,无需 env 开关。
+    """
+    config: dict[str, Any] = dict(_DB_CONFIG_DEFAULTS)
+    for env_name, key in _DB_ENV_MAP.items():
+        raw = os.getenv(env_name)
+        if raw is None or raw == "":
+            continue
+        config[key] = int(raw) if key in _INT_CONFIG_KEYS else raw
+    return config
+
+
+# ---------------------------------------------------------------------------
+# 连接包装器
+# ---------------------------------------------------------------------------
 
 class PgConnectionWrapper:
     """PostgreSQL 连接包装器，提供上下文管理器支持的数据库连接。
@@ -71,11 +150,23 @@ class PgConnectionWrapper:
         self._conn.rollback()
 
 
-class DatabaseManager:
-    """数据库管理器，集中管理数据库连接配置。"""
+# ---------------------------------------------------------------------------
+# DatabaseManager
+# ---------------------------------------------------------------------------
 
-    def __init__(self, db_config: dict[str, Any]):
-        self._config = db_config
+class DatabaseManager:
+    """数据库管理器，集中管理数据库连接配置。
+
+    默认按 build_db_config_from_env() 构造配置;如需注入测试替身,可显式
+    传入 db_config。所有连接参数(凭据 / sslmode / pool_* / pool_pre_ping /
+    connect_timeout)均从 self._config 读取,不在此模块内硬编码默认值。
+    """
+
+    def __init__(self, db_config: dict[str, Any] | None = None) -> None:
+        # 调用方未传则用 env 默认值;允许完整覆盖
+        self._config: dict[str, Any] = (
+            db_config if db_config is not None else build_db_config_from_env()
+        )
         self._engine = None
         self._session_factory = None
 
@@ -95,18 +186,13 @@ class DatabaseManager:
                 f"{self._config.get('port')}/"
                 f"{self._config.get('dbname')}"
             )
-            # 多后端实例(uvicorn x3)并发时,SQLAlchemy 必须使用有界连接池,
-            # 否则 pool_size 默认 5 + max_overflow 10 = 15 连接 / 进程,
-            # 3 个进程就可能开出 45 个连接,迅速撞上 PG 默认 max_connections=100。
-            # 这里显式收紧,加上 pool_recycle 让空闲连接定期回收,
-            # pool_pre_ping 在 PG 主动断开后自动重建连接,避免 'server closed' 异常。
             self._engine = create_engine(
                 url,
-                pool_size=int(self._config.get("pool_size", 5)),
-                max_overflow=int(self._config.get("max_overflow", 3)),
+                pool_size=int(self._config.get("pool_size", 3)),
+                max_overflow=int(self._config.get("max_overflow", 2)),
                 pool_timeout=int(self._config.get("pool_timeout", 10)),
                 pool_recycle=int(self._config.get("pool_recycle", 1800)),
-                pool_pre_ping=True,
+                pool_pre_ping=bool(self._config.get("pool_pre_ping", True)),
                 future=True,
             )
         return self._engine
@@ -135,7 +221,7 @@ class DatabaseManager:
             user=self._config.get("user"),
             password=self._config.get("password"),
             sslmode=self._config.get("sslmode", "prefer"),
-            connect_timeout=self._config.get("connect_timeout", 10),
+            connect_timeout=int(self._config.get("connect_timeout", 10)),
         )
         return PgConnectionWrapper(conn)
 
@@ -143,3 +229,10 @@ class DatabaseManager:
         """获取连接参数字典（用于日志或调试）。"""
         safe_config = {k: v for k, v in self._config.items() if k != "password"}
         return safe_config
+
+
+__all__ = [
+    "build_db_config_from_env",
+    "PgConnectionWrapper",
+    "DatabaseManager",
+]

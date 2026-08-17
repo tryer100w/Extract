@@ -148,16 +148,26 @@ class JobLog(Base):
 
 
 class ComponentMapping(Base):
-    """元件映射 ORM 模型 - 对应 cabinet_extra.component_mappings 表."""
+    """元件映射 ORM 模型 - 对应 cabinet_extra.component_mappings 表.
+
+    字段宽度严格对齐 PG 实际列定义(varchar(32) 来自 alter.md):
+      - id INTEGER(同 component_detections/rois, sequence)
+      - text_info VARCHAR(32) UNIQUE NOT NULL
+      - line1-4 VARCHAR(32) NOT NULL DEFAULT ''
+      - created_at/updated_at TIMESTAMPTZ DEFAULT now()
+
+    历史背景: ORM 之前写 String(256),但 PG 实际列是 varchar(32);
+    若 ORM 端不做修正,SQLAlchemy 在 INSERT 时不校验长度,会让超长值被 PG 截断/抛错。
+    """
     __tablename__ = "component_mappings"
     __table_args__ = {"schema": "cabinet_extra"}
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    text_info = Column(String(256), unique=True, nullable=False)
-    line1 = Column(String(256), nullable=False, default="")
-    line2 = Column(String(256), nullable=False, default="")
-    line3 = Column(String(256), nullable=False, default="")
-    line4 = Column(String(256), nullable=False, default="")
+    text_info = Column(String(32), unique=True, nullable=False)
+    line1 = Column(String(32), nullable=False, default="")
+    line2 = Column(String(32), nullable=False, default="")
+    line3 = Column(String(32), nullable=False, default="")
+    line4 = Column(String(32), nullable=False, default="")
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
 

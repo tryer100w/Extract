@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from app.core.context import AppContext
@@ -37,6 +38,7 @@ from app.services.component_match import (
     resolve_final_style,
 )
 from app.services.excel_export import generate_excel
+from app.services.job_log import Step, add_job_log
 
 logger = get_logger(__name__)
 
@@ -528,6 +530,11 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
     2) 平铺 detections 到 component_detections 表(供 SQL 查询/聚合)
     3) 更新 jobs.status=completed
     """
+    add_job_log(
+        ctx, job_id, Step.REVIEW_SAVE_START,
+        f"review save start rois={len(rois or [])}",
+        log_level="INFO",
+    )
     try:
         with ctx.session() as session:
             row = get_job(session, job_id)
@@ -784,8 +791,24 @@ def save_component_review(ctx: AppContext, job_id: str, rois: list) -> dict:
             )
 
         return {"data": {"status": "ok", "job_id": job_id, "corrected_path": str(corrected_path)}}
-    except (NotFoundError, BadRequestError, DatabaseError):
+    except (NotFoundError, BadRequestError, DatabaseError) as exc:
+        add_job_log(
+            ctx, job_id, Step.REVIEW_SAVE_FAILED,
+            f"review save failed: {type(exc).__name__}: {exc}",
+            log_level="ERROR",
+        )
         raise
     except Exception as db_exc:
         logger.error(f"Service save_component_review failed: {db_exc}")
+        add_job_log(
+            ctx, job_id, Step.REVIEW_SAVE_FAILED,
+            f"review save failed: {type(db_exc).__name__}: {db_exc}",
+            log_level="ERROR",
+        )
         raise DatabaseError(message=f"数据库错误: {db_exc}")
+    else:
+        add_job_log(
+            ctx, job_id, Step.REVIEW_SAVE_DONE,
+            f"review save done corrected={Path(corrected_path).name}",
+            log_level="INFO",
+        )

@@ -66,6 +66,7 @@ build/
 # Test scripts
 test_doubao_api.py
 test_minimax_api.py
+test.py
 test_*.py
 diag_*.py
 

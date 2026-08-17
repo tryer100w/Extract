@@ -773,22 +773,34 @@ WHERE job_id = :job_id GROUP BY slot_id;
 
 **索引**：`job_id` 普通索引（加速按任务查询日志）。
 
+**写入入口**：`backend/app/services/job_log.py::add_job_log(ctx, job_id, step_name, message, log_level)`，内部走 `repositories.job_log_repository.insert_log`，**仅写库，不暴露 HTTP API**。
+
+**写入粒度**：阶段级。`Step` 常量集中登记（避免拼写漂移）：
+- pipeline：`pipeline_start` / `slot_yolo_start` / `slot_yolo_done` / `slot_yolo_failed` / `waiting_slot_review` / `component_yolo_start` / `component_yolo_done` / `excel_start` / `pipeline_completed` / `pipeline_failed` / `pipeline_skipped_inflight`
+- mq_consumer：`mq_task_received` / `mq_task_running` / `mq_task_done` / `mq_task_failed` / `mq_task_cancelled` / `mq_task_short_circuit`
+- 单仓检测：`detect_slot_start` / `detect_slot_done` / `detect_slot_failed`
+- 审核：`review_save_start` / `review_save_done` / `review_save_failed` / `slot_review_save_start` / `slot_review_save_done` / `slot_review_save_failed`
+
+**降级策略**：写入失败仅 `logger.warning`，绝不抛错，不阻塞主流程（与 component_detections / slot_detections 一致）。
+
 #### 4. `cabinet_extra.component_mappings` — 元件映射表
 
 存储元件文字标识到 4 行展示内容的映射。
 
 | 字段 | 类型 | 约束 | 说明 |
 | ---- | ---- | ---- | ---- |
-| `id` | SERIAL | PRIMARY KEY | 自增主键 |
-| `text_info` | VARCHAR(256) | NOT NULL, UNIQUE | 元件文字标识 |
-| `line1` | VARCHAR(256) | NOT NULL, DEFAULT '' | 英文名称 |
-| `line2` | VARCHAR(256) | NOT NULL, DEFAULT '' | 补充英文信息 |
-| `line3` | VARCHAR(256) | NOT NULL, DEFAULT '' | 中文名称 |
-| `line4` | VARCHAR(256) | NOT NULL, DEFAULT '' | 补充中文信息 |
-| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT NOW() | 创建时间 |
-| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT NOW() | 更新时间 |
+| `id` | INTEGER | PRIMARY KEY, DEFAULT nextval | 自增主键 |
+| `text_info` | VARCHAR(32) | NOT NULL, UNIQUE | 元件文字标识 |
+| `line1` | VARCHAR(32) | NOT NULL, DEFAULT '' | 英文名称 |
+| `line2` | VARCHAR(32) | NOT NULL, DEFAULT '' | 补充英文信息 |
+| `line3` | VARCHAR(32) | NOT NULL, DEFAULT '' | 中文名称 |
+| `line4` | VARCHAR(32) | NOT NULL, DEFAULT '' | 补充中文信息 |
+| `created_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 创建时间 |
+| `updated_at` | TIMESTAMPTZ | NOT NULL, DEFAULT now() | 更新时间 |
 
 **约束与索引**：`text_info` UNIQUE。
+
+**说明**：表中所有可变长字段宽度为 32 字符（非 256）。当前数据实测最大长度 `text_info=30 / line1=23 / line2=17 / line3=16`，仍在限内；若新增映射时 `text_info / line1-4` 超过 32 字符，PG 会按 `value too long for type character varying(32)` 抛错。
 
 #### 5. `cabinet_extra.component_detections` — 元件检测明细表（2026-08-06 新增）
 
@@ -1131,6 +1143,22 @@ python scripts/backfill_component_detections.py --apply --backup
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-14-2 (恢复 JobLog 写入)
+
+`cabinet_extra.job_logs` 是一张历史表（README §1.1 说明"由运维脚本创建"），曾用于业务运行期 step-level 日志记录；2026-08 前后被结构化明细表（`component_detections` / `slot_detections`）+ 文件日志（`logs/app.log`）取代后，写入路径断流，导致 `MAX(created_at)` 长期停在 7.28。本次恢复阶段级写入：
+- **新增 `backend/app/repositories/job_log_repository.py`**：纯入库层，封装 `insert_log` / `list_by_job`，log_level 归一为 `INFO/WARNING/ERROR/DEBUG/CRITICAL`，message 截断 4000 字符，step_name 截断 128 字符
+- **新增 `backend/app/services/job_log.py`**：service 层 `add_job_log(ctx, job_id, step_name, message, log_level)`，统一封装 `ctx.session()` + try/except 降级（**写入失败只 `logger.warning`，绝不抛错，不阻塞主流程**），`Step` 常量集中登记所有 step_name 避免拼写漂移
+- **写入点接入（阶段级粒度，不刷屏）**：
+  - `pipeline_service.process_job_pipeline`：`pipeline_start` / `pipeline_skipped_inflight` / `pipeline_failed`
+  - `pipeline_service.run_real_pipeline`：`slot_yolo_start` / `slot_yolo_done` / `slot_yolo_failed` / `waiting_slot_review` / `component_yolo_start` / `component_yolo_done` / `excel_start` / `pipeline_completed`
+  - `mq_consumer._handle_one`：`mq_task_received` / `mq_task_cancelled` / `mq_task_short_circuit` / `mq_task_running` / `mq_task_done` / `mq_task_failed`
+  - `slot_detection.detect_single_slot`：`detect_slot_start` / `detect_slot_done` / `detect_slot_failed`（用 result_holder + finally 统一收集早退路径，避免破坏原 return 契约）
+  - `component_review.save_component_review`：`review_save_start` / `review_save_done` / `review_save_failed`
+  - `roi_service.save_slot_review`：`slot_review_save_start` / `slot_review_save_done` / `slot_review_save_failed`
+- **按用户决策**：仅写库，**不暴露 HTTP API**；运维可直接 `SELECT * FROM cabinet_extra.job_logs WHERE job_id='xxx' ORDER BY id DESC` 排错
+- **同步函数本体一行不动**：同步 service 仍由 mq_consumer / pipeline_service / BackgroundTasks 回调直接调用，零回归；`from app.main import app` 加载通过，10 router 全部注册
+- **静态校验**：`python -m py_compile backend/app/**/*.py` 全部通过；`app.routes=10` 验证成功
 
 ### 2026-08-14 (异步化端到端收尾 + 噪声日志过滤 + 深拷贝 Proxy 兼容)
 

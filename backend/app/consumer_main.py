@@ -16,8 +16,6 @@ import os
 import sys
 from pathlib import Path
 
-import yaml
-
 # Windows 平台 Intel MKL DLL 兼容(与 main.py 一致)
 if sys.platform == "win32":
     _base_dir = Path(__file__).resolve().parent.parent
@@ -42,6 +40,7 @@ try:
 except ImportError:
     pass
 
+from app.core.config import build_app_context
 from app.core.context import AppContext
 from app.core.logger import get_logger
 from app.services.mq_consumer import ComponentDetectConsumer
@@ -49,88 +48,9 @@ from app.services.mq_consumer import ComponentDetectConsumer
 logger = get_logger(__name__)
 
 
-def _load_config(config_path: Path) -> dict:
-    if not config_path.exists():
-        raise FileNotFoundError(f"配置文件未找到: {config_path}")
-    with open(config_path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
-
-
-def build_app_context() -> AppContext:
-    """构造 AppContext(复用 main.py 的初始化逻辑的子集)."""
-    # consumer_main 位于 backend/app/consumer_main.py
-    # 项目根 = backend 的父目录;config 在项目根/config/config.yaml
-    base_dir = Path(__file__).resolve().parent.parent.parent
-    config_path = base_dir / "config" / "config.yaml"
-    config = _load_config(config_path)
-
-    config_storage_root = config.get("storage", {}).get("root_dir")
-    default_storage_root = Path(
-        os.environ.get("USERPROFILE", "C:\\Users\\sesa849613")
-    ) / "ui_extract_roi_data"
-    env_storage_root = os.getenv("STORAGE_ROOT_DIR")
-    raw_storage_root = env_storage_root or config_storage_root or str(default_storage_root)
-    storage_root = Path(raw_storage_root)
-    if not storage_root.is_absolute():
-        storage_root = base_dir / raw_storage_root
-    storage_root = storage_root.resolve()
-    storage_root.mkdir(parents=True, exist_ok=True)
-
-    db_config = {
-        "host": os.getenv("DB_HOST"),
-        "port": os.getenv("DB_PORT"),
-        "dbname": os.getenv("DB_NAME"),
-        "user": os.getenv("DB_USER"),
-        "password": os.getenv("DB_PASSWORD"),
-        "sslmode": os.getenv("DB_SSLMODE", "disable"),
-        # SQLAlchemy connection pool sizing (see app/main.py for rationale).
-        "pool_size": int(os.getenv("DB_POOL_SIZE", "3")),
-        "max_overflow": int(os.getenv("DB_MAX_OVERFLOW", "2")),
-        "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "10")),
-        "pool_recycle": int(os.getenv("DB_POOL_RECYCLE", "1800")),
-    }
-    mq_config = {
-        "enabled": str(os.getenv("MQ_ENABLED", "false")).lower() in {"1", "true", "yes", "on"},
-        "host": os.getenv("MQ_HOST", "127.0.0.1"),
-        "port": int(os.getenv("MQ_PORT", "5672")),
-        "user": os.getenv("MQ_USER", "guest"),
-        "password": os.getenv("MQ_PASSWORD", "guest") or None,
-        "vhost": os.getenv("MQ_VHOST", "/"),
-        "queue_component_detect": os.getenv("MQ_QUEUE_COMPONENT_DETECT", "component.detect.queue"),
-        "prefetch_count": int(os.getenv("MQ_PREFETCH_COUNT", "4")),
-        "reconnect_max_attempts": int(os.getenv("MQ_RECONNECT_MAX_ATTEMPTS", "5")),
-        "reconnect_interval_sec": int(os.getenv("MQ_RECONNECT_INTERVAL_SEC", "5")),
-    }
-    ctx = AppContext(
-        base_dir=base_dir,
-        config_path=config_path,
-        config=config,
-        storage_root=storage_root,
-        db_config=db_config,
-        mq_config=mq_config,
-        preview_dpi=int(
-            os.getenv("PREVIEW_DPI", config.get("app", {}).get("preview_dpi", 120))
-        ),
-        export_dpi=int(
-            os.getenv("EXPORT_DPI", config.get("app", {}).get("export_dpi", 450))
-        ),
-        pipeline_mode=os.getenv(
-            "PIPELINE_MODE", config.get("app", {}).get("pipeline_mode", "real")
-        ),
-        poll_interval_ms=int(
-            os.getenv(
-                "POLL_INTERVAL_MS",
-                config.get("app", {}).get("job_poll_interval_ms", 1000),
-            )
-        ),
-    )
-    ctx.ensure_runtime_dirs()
-    return ctx
-
-
 async def amain() -> None:
     """异步入口:构造 MQ 客户端后启动 consumer。"""
-    ctx = build_app_context()
+    ctx = build_app_context(Path(__file__))
     logger.info(
         "[consumer_main] 启动 consumer mq_enabled=%s queue=%s",
         ctx.mq_config["enabled"],

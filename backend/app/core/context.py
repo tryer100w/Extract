@@ -30,7 +30,6 @@ class AppContext:
     db_config: dict[str, Any]
     preview_dpi: int
     export_dpi: int
-    pipeline_mode: str
     poll_interval_ms: int
 
     _db_manager: DatabaseManager = None

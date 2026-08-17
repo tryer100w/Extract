@@ -46,15 +46,21 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.rois (
     UNIQUE(job_id, page_index, roi_index)
 );
 
+-- 元件映射表. 字段宽度严格对齐 PG alter.md 实际库(varchar(32),INTEGER+sequence).
+-- 历史: 之前在 DB_SCHEMA 里写 TEXT/SERIAL,但 PG 实际列是 varchar(32)/INTEGER+sequence;
+-- 若 init_db() 重跑 CREATE TABLE IF NOT EXISTS 会保留旧 TEXT 列;
+-- 实际库由 alter.md 直接 ALTER TYPE 收窄,本 DDL 与实际库当前一致.
+CREATE SEQUENCE IF NOT EXISTS cabinet_extra.component_mappings_id_seq;
+
 CREATE TABLE IF NOT EXISTS cabinet_extra.component_mappings (
-    id SERIAL PRIMARY KEY,
-    text_info TEXT NOT NULL UNIQUE,
-    line1 TEXT NOT NULL DEFAULT '',
-    line2 TEXT NOT NULL DEFAULT '',
-    line3 TEXT NOT NULL DEFAULT '',
-    line4 TEXT NOT NULL DEFAULT '',
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    id            INTEGER       NOT NULL DEFAULT nextval('cabinet_extra.component_mappings_id_seq'::regclass) PRIMARY KEY,
+    text_info     VARCHAR(32)   NOT NULL UNIQUE,
+    line1         VARCHAR(32)   NOT NULL DEFAULT '',
+    line2         VARCHAR(32)   NOT NULL DEFAULT '',
+    line3         VARCHAR(32)   NOT NULL DEFAULT '',
+    line4         VARCHAR(32)   NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ   NOT NULL DEFAULT NOW(),
+    updated_at    TIMESTAMPTZ   NOT NULL DEFAULT NOW()
 );
 
 -- 元件检测明细表(2026-08-06 迁库). 建表 SQL 同步见 docs/DB_MIGRATION_component_detections.md.

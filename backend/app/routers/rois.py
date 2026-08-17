@@ -11,11 +11,10 @@ import asyncio
 from fastapi import APIRouter, Request
 from fastapi.responses import FileResponse
 
+from app.core.context import AppContext
 from app.core.exceptions import NotFoundError
 from app.core.response import ok
-
-from ..core.context import AppContext
-from ..services.roi_service import (
+from app.services.roi_service import (
     get_annotate_rotation_async,
     get_job_result_async,
     get_page_rois_async,

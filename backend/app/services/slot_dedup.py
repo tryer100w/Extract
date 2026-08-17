@@ -1,9 +1,13 @@
+"""仓位检测结果去重.
+
+按 bbox IoU / containment 剔除 YOLO 模型对同一仓位的重复检测框。
+
+被 services/yolo_runners.py 调用,用于 YOLO 仓位检测后的去重步骤。
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
-
-from .router import canonical_label
 
 
 DEFAULT_SLOT_IOU_THRESHOLD = 0.6
