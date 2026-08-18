@@ -294,49 +294,141 @@ def read_component_detections(ctx: AppContext, job_id: str) -> dict:
 def read_slot_summary(ctx: AppContext, job_id: str) -> dict:
     """读取仓位检测摘要.
 
-    优先级:
-      1. slot_detections DB 表 version='corrected'(若存在)
-      2. slot_detections DB 表 version='raw'(若存在)
-      3. <job_dir>/slot_yolo/corrected_slot_summary.json
-      4. <job_dir>/slot_yolo/slot_summary.json
+    优先级(用于元件审核前端展示"所有仓位"):
+      1. DB raw 提供完整 slot 列表(包含未检测/未确认的仓位,这是 YOLO 全量结果)
+      2. DB corrected 覆盖 reviewed 标记、confidence、bbox 等字段;
+         当用户从未保存过 corrected slot_review 时,corrected 表为空,直接用 raw。
+      3. JSON fallback: <job_dir>/slot_yolo/slot_summary.json
+      4. JSON fallback: <job_dir>/slot_yolo/corrected_slot_summary.json
+
+    历史: 之前实现是"有 corrected 就只用 corrected", 这会导致
+    `confirmSingleSlotReview` 写少量占位行后, get_component_review_data
+    只看到 3 个 slot(占位行数),而不是 raw 的全部 slot。修复方案是合并 corrected + raw,
+    让前端永远看到 raw 的全部 slot 列表(占位行的 reviewed 标记仍然生效)。
     """
-    # 1. 优先 DB corrected
+    # 1. raw 提供完整 slot 列表
+    raw_payload: dict = {"roi_results": []}
     try:
-        db_payload = read_slot_detections(ctx, job_id, version="corrected")
-        if db_payload and db_payload.get("roi_results"):
-            return db_payload
+        raw_payload = read_slot_detections(ctx, job_id, version="raw")
     except Exception as db_exc:
-        logger.warning(
-            f"Service read_slot_summary DB corrected path failed, fallback: {db_exc}"
-        )
+        logger.warning(f"Service read_slot_summary DB raw path failed: {db_exc}")
 
-    # 2. DB raw
+    # 2. corrected 提供 reviewed 标记 / 后置更新字段
+    corrected_payload: dict = {"roi_results": []}
     try:
-        db_payload = read_slot_detections(ctx, job_id, version="raw")
-        if db_payload and db_payload.get("roi_results"):
-            return db_payload
+        corrected_payload = read_slot_detections(ctx, job_id, version="corrected")
     except Exception as db_exc:
-        logger.warning(
-            f"Service read_slot_summary DB raw path failed, fallback: {db_exc}"
-        )
+        logger.warning(f"Service read_slot_summary DB corrected path failed: {db_exc}")
 
-    # 3/4. JSON fallback
+    # 3/4. JSON fallback: 当 DB 都没有时,退到文件系统
     job_dir = resolve_job_dir_by_id(ctx, job_id)
     slot_summary: dict = {}
 
     slot_p = job_dir / "slot_yolo" / "slot_summary.json"
     if slot_p.exists():
-        with open(slot_p, "r", encoding="utf-8") as f:
-            slot_summary = json.load(f)
+        try:
+            with open(slot_p, "r", encoding="utf-8") as f:
+                slot_summary = json.load(f)
+        except Exception as e:
+            logger.warning(f"read_slot_summary JSON fallback slot_summary.json failed: {e}")
+
+    if slot_summary.get("roi_results"):
+        # 用 JSON 数据兜底填充 raw
+        if not raw_payload.get("roi_results"):
+            raw_payload = slot_summary
 
     corrected_slot_p = job_dir / "slot_yolo" / "corrected_slot_summary.json"
     if corrected_slot_p.exists():
-        with open(corrected_slot_p, "r", encoding="utf-8") as f:
-            corrected_data = json.load(f)
-            if corrected_data.get("roi_results") and len(corrected_data["roi_results"]) > 0:
-                slot_summary = corrected_data
+        try:
+            with open(corrected_slot_p, "r", encoding="utf-8") as f:
+                slot_summary = json.load(f)
+        except Exception as e:
+            logger.warning(
+                f"read_slot_summary JSON fallback corrected_slot_summary.json failed: {e}"
+            )
+            slot_summary = {}
+        # 用 corrected JSON 兜底填充 corrected(若 DB 没有)
+        if not corrected_payload.get("roi_results") and slot_summary.get("roi_results"):
+            corrected_payload = slot_summary
 
-    return slot_summary
+    # 合并:raw 提供完整 slots,corrected 提供 reviewed 等后置字段
+    return _merge_slot_summaries(raw_payload, corrected_payload)
+
+
+def _merge_slot_summaries(raw_payload: dict, corrected_payload: dict) -> dict:
+    """合并 raw(完整 slot 列表)与 corrected(后置标记 reviewed 等).
+
+    Returns: {roi_results: [{roi_id, roi_index, records: [merged]}], ...}
+    优先使用 raw 的 records, 若 corrected 有同 (roi_id, slot_index) 的记录,
+    把 reviewed / corrected 后置字段覆盖到 raw record 上。
+    """
+    if not corrected_payload.get("roi_results"):
+        return raw_payload
+
+    # 索引 corrected: (roi_id, slot_index) -> record
+    corrected_index: dict[tuple[str, int], dict] = {}
+    corrected_roi_meta: dict[str, dict] = {}
+    for roi in corrected_payload.get("roi_results", []) or []:
+        rid = str(roi.get("roi_id", ""))
+        corrected_roi_meta[rid] = {
+            "page_index": roi.get("page_index"),
+            "page_number": roi.get("page_number"),
+            "roi_index": roi.get("roi_index", 0),
+        }
+        for rec in roi.get("records", []) or []:
+            try:
+                si = int(rec.get("slot_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            corrected_index[(rid, si)] = rec
+
+    # 遍历 raw, 对每条 record 覆盖 corrected 字段
+    merged_roi_results: list[dict] = []
+    for roi in raw_payload.get("roi_results", []) or []:
+        rid = str(roi.get("roi_id", ""))
+        meta = corrected_roi_meta.get(rid) or {
+            "page_index": roi.get("page_index"),
+            "page_number": roi.get("page_number"),
+            "roi_index": roi.get("roi_index", 0),
+        }
+        merged_records: list[dict] = []
+        for rec in roi.get("records", []) or []:
+            try:
+                si = int(rec.get("slot_index") or 0)
+            except (TypeError, ValueError):
+                continue
+            corrected_rec = corrected_index.get((rid, si))
+            if corrected_rec:
+                # 合并:把 corrected 的字段覆盖到 raw 上(reviewed, source_label, decision 等)
+                merged = {**rec, **corrected_rec}
+            else:
+                merged = dict(rec)
+            merged_records.append(merged)
+        merged_roi_results.append({
+            "roi_id": rid,
+            "page_index": meta.get("page_index"),
+            "page_number": meta.get("page_number"),
+            "roi_index": meta.get("roi_index", 0),
+            "records": merged_records,
+        })
+
+    # 还要把 corrected 中存在但 raw 不存在的 ROI 加进来(用户手工加的 ROI 等边界)
+    raw_rids = {r.get("roi_id") for r in merged_roi_results}
+    for roi in corrected_payload.get("roi_results", []) or []:
+        rid = str(roi.get("roi_id", ""))
+        if rid in raw_rids:
+            continue
+        merged_roi_results.append({
+            "roi_id": rid,
+            "page_index": roi.get("page_index"),
+            "page_number": roi.get("page_number"),
+            "roi_index": roi.get("roi_index", 0),
+            "records": list(roi.get("records", []) or []),
+        })
+
+    # 按 roi_index 排序(保留 raw 的顺序特性)
+    merged_roi_results.sort(key=lambda r: r.get("roi_index") or 0)
+    return {"roi_results": merged_roi_results}
 
 
 def read_slot_detections(ctx: AppContext, job_id: str, version: str | None = None) -> dict:

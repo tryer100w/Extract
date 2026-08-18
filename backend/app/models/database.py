@@ -12,7 +12,15 @@ CREATE TABLE IF NOT EXISTS cabinet_extra.jobs (
     source_pdf_path TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    status TEXT NOT NULL,
+    status TEXT NOT NULL
+          CONSTRAINT jobs_status_check
+          CHECK (status IN (
+              'uploaded', 'annotating', 'queued',
+              'processing_export', 'processing_slot_yolo', 'pending_slot_detection',
+              'waiting_slot_review', 'processing_component_yolo', 'processing_ocr',
+              'waiting_component_review', 'review_confirmed', 'detect_queued',
+              'processing_excel', 'completed', 'failed'
+          )),
     page_count INTEGER NOT NULL,
     manifest_path TEXT,
     excel_path TEXT,
@@ -160,6 +168,7 @@ JOB_STATUS_OPTIONS = [
     "processing_component_yolo",
     "processing_ocr",
     "waiting_component_review",
+    "review_confirmed",
     "detect_queued",
     "processing_excel",
     "completed",

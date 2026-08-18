@@ -11,7 +11,7 @@ REM ============== Multi-backend configuration ==============
 REM Launch N uvicorn workers on consecutive ports. Nginx / Vite reverse-proxy
 REM load-balances across them. CPU-bound model inference is still serial per
 REM instance, so parallelism comes from running multiple processes.
-set BACKEND_COUNT=3
+set BACKEND_COUNT=1
 set BACKEND_PORT=8018
 set FRONTEND_PORT=5173
 set PROJECT_ROOT=%~dp0

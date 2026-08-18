@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     DateTime,
@@ -31,6 +32,19 @@ class Job(Base):
         CheckConstraint(
             "style IN ('白底红字', '白底黑字', '红底白字', '黑底白字')",
             name="jobs_style_check",
+        ),
+        CheckConstraint(
+            # 任务状态枚举白名单(与 JOB_STATUS_OPTIONS + 'review_confirmed' 对齐)。
+            # review_confirmed 是 2026-08 引入的"元件审核已确认、等待导出"中间态;
+            # 此处 CHECK 阻止任何代码意外写入其他字符串。
+            "status IN ("
+            "'uploaded', 'annotating', 'queued', "
+            "'processing_export', 'processing_slot_yolo', 'pending_slot_detection', "
+            "'waiting_slot_review', 'processing_component_yolo', 'processing_ocr', "
+            "'waiting_component_review', 'review_confirmed', 'detect_queued', "
+            "'processing_excel', 'completed', 'failed'"
+            ")",
+            name="jobs_status_check",
         ),
         {"schema": "cabinet_extra"},
     )
@@ -64,7 +78,7 @@ class Job(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "status": self.status,
-            "page_count": self.page_count,
+            "page_count": self.page_count or 0,
             "manifest_path": self.manifest_path,
             "excel_path": self.excel_path,
             "preview_dpi": self.preview_dpi,
@@ -303,6 +317,7 @@ class SlotDetection(Base):
     decision = Column(String(16))
     page_index = Column(Integer)
     page_number = Column(Integer)
+    reviewed = Column(Boolean, nullable=False, default=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
     updated_at = Column(DateTime(timezone=True), nullable=False, default=datetime.utcnow)
 
@@ -324,6 +339,7 @@ class SlotDetection(Base):
             "decision": self.decision,
             "page_index": self.page_index,
             "page_number": self.page_number,
+            "reviewed": bool(self.reviewed),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }

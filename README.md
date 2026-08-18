@@ -942,7 +942,6 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 | `REDIS_PASSWORD` | Redis 密码（可选，默认无） | （空） |
 | `LOG_LEVEL` | 日志级别。`APP_ENV=production` 时 `DEBUG` 会被自动降级为 `INFO` | `INFO` |
 | `MINIMAX_API_KEY` | （示例占位项，未被代码使用，豆包 API Key 在 `config.yaml` 中配置） | （空） |
-| `MINIMAX_GROUP_ID` | （示例占位项，未被代码使用） | （空） |
 | `MQ_ENABLED` | 是否启用 RabbitMQ 异步元件检测（`true`/`false`） | `false` |
 | `MQ_HOST` | RabbitMQ 主机 | `127.0.0.1` |
 | `MQ_PORT` | RabbitMQ 端口 | `5672` |
@@ -951,7 +950,7 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 | `MQ_PREFETCH_COUNT` | consumer 预取数 | `4` |
 | `MQ_RECONNECT_MAX_ATTEMPTS` / `MQ_RECONNECT_INTERVAL_SEC` | consumer 重连策略 | `5` / `5` |
 
-> `.env.example` 中的 `MINIMAX_API_KEY` / `MINIMAX_GROUP_ID` 为占位变量，实际豆包 API Key 统一通过 `config/config.yaml` 的 `doubao.api_key` 字段读取。
+> `.env.example` 中的 `MINIMAX_API_KEY` 为占位变量，实际豆包 API Key 统一通过 `config/config.yaml` 的 `doubao.api_key` 字段读取。`MINIMAX_GROUP_ID`、`embedding_model` / `rerank_model`、`hard_case_export.root_dir`、`review.training_data_root` 等字段代码暂未读取，已从 `.env.example` 清理（YAML 字段保留作为预留）。
 
 ### Redis 缓存
 
@@ -966,27 +965,31 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 
 ### 配置文件 `config/config.yaml`
 
+**部署路径必须使用绝对路径**（便于容器/任意 cwd 部署），示例：
+
 ```yaml
 storage:
-  root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/data/runtime_data"
+  root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/backend/data/runtime_data"
+
+pipeline:
+  component_mapping_path: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/config/元件映射表.md"
 
 models:
-  slot_yolo: "models/slot_yolo/best.pt"
-  component_yolo: "models/component_yolo/best.pt"
-
-app:
-  preview_dpi: 120
-  export_dpi: 450
-  pipeline_mode: "real"
+  slot_yolo_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/slot_yolo/best.pt"
+  slot_yolo_runner_script: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/backend/app/modules/verify_slots/verify_slots.py"
+  component_yolo_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/component_yolo/best.pt"
+  ocr_det_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/paddleocr/PP-OCRv4_det_infer"
+  ocr_rec_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/paddleocr/PP-OCRv4_rec_infer"
+  direct_name_mapping_path: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/config/标准元件映射表.md"
 
 doubao:
   api_key: ""                                # 豆包 OpenAI 兼容 API Key（必填）
   base_url: "https://ark.cn-beijing.volces.com/api/v3"
-  timeout: 60
 
-proxy:
-  enabled: true
-  http: "http://58.220.95.32:80"
+minimax:
+  api_key: ""                                # minimax API Key（旧 provider，已弃用，配置保留作为兜底）
+  base_url: "https://api.minimax.chat/v1/chat/completions"
+  model: "minimax-m3"
 ```
 
 **豆包调用约定**：模型固定为 `doubao-seed-2-0-mini-260215`，HTTP 客户端内置代理 `http://58.220.95.32:80`，超时 300s（read），HTTPS 校验关闭。
@@ -1143,6 +1146,22 @@ python scripts/backfill_component_detections.py --apply --backup
 ## 变更记录
 
 按日期**倒序**排列。
+
+### 2026-08-18 (config.yaml 绝对路径化 + .env 清理 + dev/prod 隔离校验)
+
+为便于部署（容器/任意 cwd 启动、跨机器迁移），将 `config/config.yaml` 中所有部署相关路径改为绝对路径，并清理 `.env` 中代码未读取的变量；运行时校验 `development` / `production` 行为隔离。
+
+- **`config/config.yaml` 路径绝对化**：
+  - `storage.root_dir` 维持绝对路径写法（部署时多实例需共享同一绝对路径）
+  - `pipeline.component_mapping_path`、`models.direct_name_mapping_path` 改为项目根下的绝对路径
+  - `models.{slot_yolo_model, slot_yolo_runner_script, component_yolo_model, ocr_det_model, ocr_rec_model}` 全部改为绝对路径，避免容器/不同 cwd 启动时找不到模型
+  - 保持不变的：`storage.dirs.*`（运行时按 `storage_root` 拼装的子目录名）、`pipeline.*_filename`（文件名）
+- **`.env` / `.env.example` 清理**：删除代码未读取的 `MINIMAX_GROUP_ID`；在 `.env.example` MQ 段前新增注释，标注 `embedding_model` / `rerank_model` / `hard_case_export.root_dir` / `review.training_data_root` 暂不在 .env 暴露（YAML 字段保留作为预留）。`MINIMAX_API_KEY` 占位保留（用于部署时填写）
+- **dev/prod 隔离运行时校验**（实测）：
+  - `development`：Swagger 默认开启、CORS 放行 `*`、打印 OCR 模型路径
+  - `production`：Swagger 默认关闭（除非 `SWAGGER_ENABLED=true`）、CORS 使用 `CORS_ALLOWED_ORIGINS` 白名单（空时打印 warning 并回落 `['*']`）、启动日志 DB/Redis/MQ 密码全部 `***` 遮蔽、不打印 OCR 模型路径
+  - `LOG_LEVEL=DEBUG` 在 `production` 自动降级为 `INFO` 并 warning
+- **README 同步**：`.env` 表删除 `MINIMAX_GROUP_ID` 行；`config/config.yaml` 示例代码块改为绝对路径风格并补充 `minimax` 段；版本日志新增本节
 
 ### 2026-08-14-2 (恢复 JobLog 写入)
 

@@ -20,15 +20,15 @@ from app.core.context import (
 from app.core.logger import get_logger
 from app.models.database import PIPELINE_SCHEMA_VERSION
 from app.repositories import get_job, update_job
-from app.services.component_match import (
-    _get_component_api_service,
+from app.services.component.api_factory import _get_component_api_service
+from app.services.component.text import (
     correct_slot_code,
     normalize_component_text,
     simplify_specification,
 )
-from app.services.excel_export import generate_demo_excel, generate_excel
-from app.services.job_log import Step, add_job_log
-from app.services.slot_detection import run_real_component_pipeline
+from app.services.jobs.excel_export import generate_demo_excel, generate_excel
+from app.services.jobs.log import Step, add_job_log
+from app.services.detection import run_real_component_pipeline
 from app.services.yolo_runners import (
     run_real_slot_pipeline,
     sort_detections_reading_order,

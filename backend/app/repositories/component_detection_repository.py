@@ -157,6 +157,107 @@ def bulk_upsert(session: Session, detections: Iterable[dict[str, Any]]) -> int:
     return result.rowcount or 0
 
 
+def fetch_ids_by_detection_ids(
+    session: Session, detection_ids: Iterable[str]
+) -> dict[str, int]:
+    """根据 detection_id(字符串) 查 component_detections.id(主键).
+
+    返回 {detection_id(字符串): id(整数)}. 仅返回存在的行. 用于在
+    bulk_upsert 后将 component_detections.id 映射写 Redis.
+    """
+    ids = [str(d) for d in detection_ids if d]
+    if not ids:
+        return {}
+    sql = text(
+        "SELECT id, detection_id FROM cabinet_extra.component_detections "
+        "WHERE detection_id = ANY(:dids)"
+    )
+    out: dict[str, int] = {}
+    for row in session.execute(sql, {"dids": ids}).mappings().all():
+        out[str(row["detection_id"])] = int(row["id"])
+    return out
+
+
+def bulk_upsert_returning_ids(
+    session: Session, detections: Iterable[dict[str, Any]]
+) -> tuple[int, list[dict[str, Any]]]:
+    """与 bulk_upsert 行为相同, 但同时 RETURNING ``(id, detection_id)``.
+
+    返回 (受影响行数, rows), 其中 rows 为按写入顺序的 [{id, detection_id}, ...] 列表。
+    用于在检测完成后把 detection_id → component_detections.id(数据库主键) 映射
+    写到 Redis 缓存, 供审核"覆盖元件映射表"按主键反查 component_mappings.id。
+
+    本函数不调用 session.commit, 由调用方在同一事务内完成 commit/rollback, 以便
+    与 delete_by_slot(commit=False) 等组合为同一事务; 同时避免 expire_on_commit
+    关闭 cursor 导致 fetchall 失败。
+    """
+    rows_in = []
+    for det in detections:
+        if not isinstance(det, dict):
+            continue
+        detection_id = str(det.get("detection_id") or "").strip()
+        if not detection_id:
+            continue
+        row = {
+            "job_id": str(det.get("job_id") or "").strip(),
+            "slot_id": str(det.get("slot_id") or "").strip(),
+            "detection_id": detection_id,
+            "score": _normalize_score(det.get("score")),
+            "id_text": _truncate(det.get("id_text"), 64) or "",
+            "specification": _truncate(det.get("specification"), 64) or "",
+            "line1": _truncate(det.get("line1"), 64) or "",
+            "line2": _truncate(det.get("line2"), 64) or "",
+            "line3": _truncate(det.get("line3"), 64) or "",
+            "line4": _truncate(det.get("line4"), 64) or "",
+            "top_left_corner": _truncate(det.get("top_left_corner"), 32) or "",
+            "top_right_corner": _truncate(det.get("top_right_corner"), 32) or "",
+            "review_reason": _truncate(det.get("review_reason"), 64) or "",
+            "style": _normalize_style(det.get("style")),
+        }
+        rows_in.append(row)
+
+    if not rows_in:
+        return 0, []
+
+    unique_job_ids = list({r["job_id"] for r in rows_in if r.get("job_id")})
+    if unique_job_ids:
+        existing_job_ids = _filter_existing_job_ids(
+            session, "cabinet_extra.component_detections", unique_job_ids
+        )
+        rows_in = [r for r in rows_in if r["job_id"] in existing_job_ids]
+        if not rows_in:
+            logger.warning(
+                "[component_detection_repository] bulk_upsert_returning_ids 过滤后无有效行 "
+                "job_ids=%s", unique_job_ids,
+            )
+            return 0, []
+
+    insert_cols = ", ".join(_COLUMNS)
+    placeholders = ", ".join(f":{col}" for col in _COLUMNS)
+    update_cols = ", ".join(f"{col} = EXCLUDED.{col}" for col in _COLUMNS if col != "detection_id")
+
+    sql = text(f"""
+        INSERT INTO cabinet_extra.component_detections ({insert_cols})
+        VALUES ({placeholders})
+        ON CONFLICT (detection_id) DO UPDATE
+        SET {update_cols}, updated_at = CURRENT_TIMESTAMP
+        RETURNING id, detection_id
+    """)
+    try:
+        result = session.execute(sql, rows_in)
+        rows_out = [
+            {"id": int(r[0]), "detection_id": str(r[1])}
+            for r in result.fetchall()
+        ]
+        rowcount = result.rowcount or 0
+        # 注意：不在此处 commit。调用方应在同一事务内 commit/rollback,
+        # 否则 expire_on_commit=True 会让 result 被关闭, fetchall 失败。
+    except Exception:
+        session.rollback()
+        raise
+    return rowcount, rows_out
+
+
 def _filter_existing_job_ids(
     session: Session, fk_table: str, job_ids: list[str]
 ) -> set[str]:
@@ -216,6 +317,7 @@ def delete_by_slot(session: Session, job_id: str, slot_id: str, *, commit: bool 
 
 __all__ = [
     "bulk_upsert",
+    "bulk_upsert_returning_ids",
     "list_by_job",
     "delete_by_job",
     "delete_by_slot",

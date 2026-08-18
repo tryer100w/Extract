@@ -118,7 +118,7 @@ def get_slot_review_payload(ctx: AppContext, job_id: str) -> dict[str, Any]:
       4. <job_dir>/slot_yolo/slot_summary.json
     """
     # 延迟 import 避免 roi ↔ component 循环依赖
-    from app.services.component import read_slot_detections
+    from app.services.component.io import read_slot_detections
 
     with ctx.session() as session:
         job_row = get_job(session, job_id)

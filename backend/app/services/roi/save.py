@@ -29,7 +29,7 @@ from app.repositories import (
     replace_rois_for_page,
     update_job,
 )
-from app.services.job_log import Step, add_job_log
+from app.services.jobs.log import Step, add_job_log
 from app.utils import ensure_dir, now_iso, read_json, write_json
 
 from .preview import map_roi_to_pdf, render_preview_for_page

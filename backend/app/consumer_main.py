@@ -43,7 +43,7 @@ except ImportError:
 from app.core.config import build_app_context
 from app.core.context import AppContext
 from app.core.logger import get_logger
-from app.services.mq_consumer import ComponentDetectConsumer
+from app.services.mq import ComponentDetectConsumer
 
 logger = get_logger(__name__)
 

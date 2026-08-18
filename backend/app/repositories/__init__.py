@@ -21,6 +21,11 @@ from .slot_detection_repository import (
     bulk_upsert as bulk_upsert_slot_detections,
     list_by_job as list_slot_detections_by_job,
     delete_by_job as delete_slot_detections_by_job,
+    list_corrected_with_reviewed as list_corrected_slots_with_reviewed,
+    mark_all_corrected_reviewed as mark_all_corrected_slots_reviewed,
+    mark_all_slots_reviewed as mark_all_slots_reviewed,
+    mark_single_slot_reviewed as mark_single_slot_reviewed,
+    reset_corrected_reviewed as reset_corrected_slots_reviewed,
 )
 from . import component_detection_task_repository
 from . import job_log_repository
@@ -41,6 +46,11 @@ __all__ = [
     "bulk_upsert_slot_detections",
     "list_slot_detections_by_job",
     "delete_slot_detections_by_job",
+    "list_corrected_slots_with_reviewed",
+    "mark_all_corrected_slots_reviewed",
+    "mark_all_slots_reviewed",
+    "mark_single_slot_reviewed",
+    "reset_corrected_slots_reviewed",
     "component_detection_task_repository",
     "job_log_repository",
 ]

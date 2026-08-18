@@ -12,8 +12,15 @@
 from __future__ import annotations
 
 from app.services.jobs.service import (
+    confirm_component_review,
+    confirm_component_review_async,
+    confirm_single_slot_review,
+    confirm_single_slot_review_async,
+    confirm_slot_review,
+    confirm_slot_review_async,
     create_job,
     create_job_async,
+    detect_single_slot,
     ensure_job_exists,
     get_artifact_path,
     get_artifact_path_async,
@@ -23,6 +30,8 @@ from app.services.jobs.service import (
     get_job_row_async,
     get_job_view,
     get_job_view_async,
+    get_review_status,
+    get_review_status_async,
     get_slot_result_data,
     get_slot_result_data_async,
     get_component_result_data,
@@ -68,6 +77,13 @@ __all__ = [
     "get_slot_result_data", "get_slot_result_data_async",
     "get_component_result_data", "get_component_result_data_async",
     "validate_pdf",
+    # detection
+    "detect_single_slot",
+    # review status (2026-08 review-confirmed-state)
+    "get_review_status", "get_review_status_async",
+    "confirm_slot_review", "confirm_slot_review_async",
+    "confirm_single_slot_review", "confirm_single_slot_review_async",
+    "confirm_component_review", "confirm_component_review_async",
     # tasks
     "enqueue_component_detect_single", "enqueue_component_detect_batch",
     "get_component_detect_task", "get_component_detect_task_async",

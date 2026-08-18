@@ -13,13 +13,12 @@ from app.core.context import AppContext
 from app.core.exceptions import BadRequestError, DatabaseError, NotFoundError
 from app.core.logger import get_logger
 from app.repositories import get_job
-from app.services.component_match import (
-    _get_component_api_service,
-    resolve_job_dir_by_id,
-    read_slot_summary,
-)
-from app.services.component_review import _process_detected_components, normalize_jobs_style
-from app.services.job_log import Step, add_job_log
+from app.services.component import resolve_job_dir_by_id
+from app.services.component.api_factory import _get_component_api_service
+from app.services.component.io import read_slot_summary
+from app.services.component.review import _process_detected_components
+from app.services.component.style import normalize_jobs_style
+from app.services.jobs.log import Step, add_job_log
 
 logger = get_logger(__name__)
 
@@ -84,7 +83,7 @@ def detect_single_slot(
             }
             return result_holder["payload"]
 
-        from app.services.component_mapping_service import load_component_mapping
+        from app.services.component.mapping_service import load_component_mapping
 
         component_mapping = load_component_mapping(ctx)
 
@@ -185,21 +184,29 @@ def detect_single_slot(
 
         # 同步回写 DB（与 component_summary.json 增量更新并行）:
         # - 删除该 slot 旧 component_detections 行（覆盖被过滤掉的旧 DPA/MPA 等）；
-        # - bulk_upsert 当前过滤后的元件明细。
+        # - bulk_upsert 当前过滤后的元件明细(RETURNING 主键)。
         # 不再依赖审核端"先读到旧数据再过滤"的链路，前端审核页 DB 路径立即生效。
         try:
             from app.repositories.component_detection_repository import (
                 bulk_upsert as _bulk_upsert_detections,
                 delete_by_slot as _delete_detections_by_slot,
+                fetch_ids_by_detection_ids,
             )
             from app.utils import build_detection_id as _build_det_id
+            from app.services.component.review import (
+                _record_detection_mapping_link_bulk,
+            )
 
             detection_rows = []
+            # 收集每条 comp 的 mapping_id(_process_detected_components 已经把匹配到的
+            # component_mappings.id 直接写到 comp dict, 这里原样透传, 不再做反查)。
+            comp_mapping_id_per_detection: list[int | None] = []
             for idx, comp in enumerate(processed_components):
+                det_id = _build_det_id(slot_id, idx, job_id)
                 detection_rows.append({
                     "job_id": job_id,
                     "slot_id": slot_id,
-                    "detection_id": _build_det_id(slot_id, idx, job_id),
+                    "detection_id": det_id,
                     "score": comp.get("score", 0),
                     "id_text": comp.get("id_text", ""),
                     "specification": comp.get("specification", ""),
@@ -212,11 +219,49 @@ def detect_single_slot(
                     "review_reason": comp.get("review_reason", ""),
                     "style": comp.get("style", "白底黑字"),
                 })
+                mid = comp.get("mapping_id")
+                try:
+                    comp_mapping_id_per_detection.append(int(mid) if mid is not None else None)
+                except (TypeError, ValueError):
+                    comp_mapping_id_per_detection.append(None)
+
             with ctx.session() as session:
-                # delete 与 upsert 共用一个事务:任一步骤失败整体回滚,
+                # delete 与 bulk_upsert 共用一个事务:任一步骤失败整体回滚,
                 # 避免 delete 已生效但 upsert 失败导致该 slot 数据凭空消失。
                 _delete_detections_by_slot(session, job_id, slot_id, commit=False)
                 _bulk_upsert_detections(session, detection_rows)
+
+            # 在事务外完成 (det_db_id, mapping_id) → Redis 键值对的写入。
+            # returned 顺序与 detection_rows 一致; 命中时 mapping_id 直接来自 comp,
+            # 整个过程没有任何文本反查或额外的 SQL 查询。
+            links_to_write = []
+            # 用新 session 取主键, 避免 RETURNING 在 commit 后 cursor 关闭。
+            with ctx.session() as session:
+                detection_id_to_db_id = fetch_ids_by_detection_ids(
+                    session, [r["detection_id"] for r in detection_rows]
+                )
+            links_to_write: list[tuple[int, int]] = []
+            for det_id, mid in zip(
+                [r["detection_id"] for r in detection_rows],
+                comp_mapping_id_per_detection,
+            ):
+                db_id = detection_id_to_db_id.get(det_id)
+                if db_id and mid:
+                    links_to_write.append((int(db_id), int(mid)))
+
+            if links_to_write:
+                try:
+                    written = _record_detection_mapping_link_bulk(ctx, links_to_write)
+                    logger.info(
+                        "detect_single_slot 写 detection→mapping Redis: "
+                        "slot=%s links=%d",
+                        slot_id, written,
+                    )
+                except Exception as redis_exc:
+                    logger.warning(
+                        "detect_single_slot 写 detection→mapping Redis 失败: "
+                        "slot=%s err=%s", slot_id, redis_exc,
+                    )
             logger.info(
                 "detect_single_slot 回写 DB: slot=%s detections=%d",
                 slot_id, len(detection_rows),

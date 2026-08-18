@@ -14,16 +14,18 @@ from fastapi.responses import FileResponse
 from app.core.context import AppContext
 from app.core.exceptions import NotFoundError
 from app.core.response import ok
-from app.services.roi_service import (
-    get_annotate_rotation_async,
-    get_job_result_async,
+from app.services.roi import (
     get_page_rois_async,
-    get_slot_review_payload_async,
-    render_preview_for_page_async,
-    save_annotate_rotation_async,
     save_page_rois_async,
     save_slot_review_async,
 )
+from app.services.roi.preview import render_preview_for_page_async
+from app.services.roi.query import (
+    get_annotate_rotation_async,
+    get_job_result_async,
+    get_slot_review_payload_async,
+)
+from app.services.roi.save import save_annotate_rotation_async
 from app.services import job_service
 
 router = APIRouter(prefix="/api/jobs", tags=["rois"])

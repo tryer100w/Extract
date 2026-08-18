@@ -28,10 +28,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
 from app.repositories.component_detection_repository import bulk_upsert
-from app.services.component_match import resolve_job_dir_by_id
-from app.services.job_log import Step, add_job_log
+from app.services.component import resolve_job_dir_by_id
+from app.services.jobs.log import Step, add_job_log
 from app.services.slot_common_code_cache import put_slot_common_code
-from app.services.slot_detection import detect_one_slot
+from app.services.detection import detect_one_slot
 from app.utils import build_detection_id, write_json
 
 from app.core.context import AppContext
@@ -89,7 +89,7 @@ class ComponentDetectConsumer:
             全格式 slot_id 字符串;找不到则返回 None.
         """
         try:
-            from app.services.component_match import read_slot_summary
+            from app.services.component.io import read_slot_summary
 
             slot_summary = read_slot_summary(self.ctx, job_id)
             for roi_entry in slot_summary.get("roi_results", []) or []:
@@ -223,6 +223,7 @@ class ComponentDetectConsumer:
                 )
                 affected = 0
                 with self.ctx.session() as session:
+                    # 用普通 bulk_upsert, RETURNING 同事务下 expire_on_commit 关 cursor 会失败。
                     affected = bulk_upsert(session, rows)
                     session.commit()
                 logger.info(
@@ -233,9 +234,49 @@ class ComponentDetectConsumer:
                 if affected != len(rows):
                     logger.error(
                         "[mq_consumer] task_id=%s 写库异常 rows=%d affected=%d (期望一致)",
-                        task_id,
-                        len(rows),
-                        affected,
+                        task_id, len(rows), affected,
+                    )
+
+                # 同步 Redis 中 component_detections.id → component_mappings.id 键值对.
+                # mapping_id 由 fill_mapping_details 在 detect_single_slot 阶段直接写到 comp["mapping_id"].
+                # 用新 session 取主键, 避免 RETURNING 同事务 commit 关 cursor。
+                try:
+                    from app.repositories.component_detection_repository import (
+                        fetch_ids_by_detection_ids,
+                    )
+                    from app.services.component.review import (
+                        _record_detection_mapping_link_bulk,
+                    )
+                    detection_id_strs = [r["detection_id"] for r in rows]
+                    comp_id_list = list(zip(
+                        [r["detection_id"] for r in rows],
+                        [c.get("mapping_id") for c in components],
+                    ))
+                    with self.ctx.session() as session:
+                        detection_id_to_db_id = fetch_ids_by_detection_ids(
+                            session, detection_id_strs
+                        )
+                    links_to_write: list[tuple[int, int]] = []
+                    for det_id, mid in comp_id_list:
+                        try:
+                            mid_int = int(mid) if mid is not None else None
+                        except (TypeError, ValueError):
+                            mid_int = None
+                        db_id = detection_id_to_db_id.get(det_id)
+                        if db_id and mid_int:
+                            links_to_write.append((int(db_id), mid_int))
+                    if links_to_write:
+                        written_links = _record_detection_mapping_link_bulk(
+                            self.ctx, links_to_write
+                        )
+                        logger.info(
+                            "[mq_consumer] task_id=%s 写 detection→mapping Redis links=%d",
+                            task_id, written_links,
+                        )
+                except Exception as link_exc:
+                    logger.warning(
+                        "[mq_consumer] task_id=%s 写 Redis 失败(不影响 task succeeded): %s",
+                        task_id, link_exc,
                     )
 
             # 同步 slot_common_code 到 Redis（DB 表没存这个字段, 必须靠 Redis 缓存供前端审核读取）
@@ -253,7 +294,17 @@ class ComponentDetectConsumer:
                 _slot_common_code = str(result.get("slot_common_code", "") or "").strip()
                 _slot_annotation = str(result.get("slot_annotation", "") or "").strip()
                 # 把 processed_components 序列化为 json 友好形式（detect 字段已兼容）
-                _slot_detections = result.get("components", []) or []
+                _slot_detections_raw = result.get("components", []) or []
+                # 把 build_detection_id 计算出的 detection_id 与 fill_mapping_details 写入的
+                # mapping_id 补到 json 友好形式, 方便排查与将来按 JSON 路径做精确反查。
+                _slot_detections = []
+                for _idx, _c in enumerate(_slot_detections_raw):
+                    if isinstance(_c, dict):
+                        _c = dict(_c)
+                        _c.setdefault("detection_id", build_detection_id(slot_id, _idx, job_id))
+                        _slot_detections.append(_c)
+                    else:
+                        _slot_detections.append(_c)
                 _slot_result_entry = {
                     "slot_id": slot_id,
                     "slot_index": int(payload.get("slot_index", 0)),

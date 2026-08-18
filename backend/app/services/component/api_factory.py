@@ -27,5 +27,5 @@ def _get_component_api_service(config: dict, api_provider: str, use_async: bool 
     try:
         from app.services.doubao import create_doubao_service
     except ImportError:
-        from app.services.doubao_api_service import create_doubao_service
+        from app.services.doubao.service import create_doubao_service
     return create_doubao_service(config, use_async=use_async)

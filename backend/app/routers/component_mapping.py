@@ -15,7 +15,7 @@ from app.schemas.mapping_schema import (
     MappingItemCreate,
     MappingItemUpdate,
 )
-from app.services.component_mapping_service import (
+from app.services.component.mapping_service import (
     list_mappings_async,
     create_mapping_item_async,
     update_mapping_item_async,

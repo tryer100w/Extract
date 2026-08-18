@@ -303,7 +303,7 @@ def post_validate_matches(parsed_result: Dict[str, Any],
                 comp["matched_mapping_key"] = resolved_key
             # 修正 review_reason 以反映实际匹配情况
             if comp.get("review_reason") in (None, "", "未匹配到", "未在元件映射表中找到匹配"):
-                comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{resolved_key}）"
+                comp["review_reason"] = "已在元件映射表中找到匹配"
         else:
             # 实在找不到匹配,清空 matched_mapping_key
             logger.warning(

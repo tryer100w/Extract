@@ -29,7 +29,7 @@ logger = get_logger(__name__)
 def filter_chinese_chars(text: str) -> str:
     """过滤掉中文字符，保留英文、数字和符号.
 
-    源自 doubao_api_service._filter_chinese_chars；公共契约后由 component 子包提供。
+    源自 doubao_api_service（旧名带下划线）；公共契约后由 component 子包提供。
     """
     if not text:
         return ""
@@ -229,6 +229,16 @@ def fill_mapping_details(results: Dict[str, Dict[str, Any]],
                            f"line2='{mapping_entry.get('line2', '')}', "
                            f"line3='{mapping_entry.get('line3', '')}', "
                            f"line4='{mapping_entry.get('line4', '')}'")
+
+                # 关键：检测阶段已经通过 component_mapping dict[text_info] 命中条目,
+                # mapping_entry 自带 id（component_mappings.id）。这里直接把它写到
+                # comp.mapping_id, 供下游(single_slot/batch/pipeline/save_component_review)
+                # 用 (component_detections.id, mapping_id) 一对直接写 Redis,
+                # 不再做任何 matched_mapping_key 反查。
+                try:
+                    comp["mapping_id"] = int(mapping_entry["id"]) if mapping_entry.get("id") is not None else None
+                except (TypeError, ValueError):
+                    comp["mapping_id"] = None
 
                 apply_mapping_entry(comp, mapping_entry, matched_key)
 
@@ -433,11 +443,5 @@ def apply_mapping_entry(comp: Dict[str, Any],
     # 线路名（top_right_corner）与仓号一样由LLM直接识别透传，不做清空
 
     # 匹配成功时强制覆盖 review_reason（避免大模型返回的"未匹配到"残留）
-    # 在备注中同时显示原始识别到的文字信息（如 L.T 等），过滤掉中文字符
-    original_text = comp.get("specification") or comp.get("id_text") or ""
-    filtered_text = filter_chinese_chars(original_text)
-    if filtered_text:
-        comp["review_reason"] = f"已在元件映射表中找到匹配（识别文字：{filtered_text}，匹配：{matched_key}）"
-    else:
-        comp["review_reason"] = f"已在元件映射表中找到匹配（匹配：{matched_key}）"
+    comp["review_reason"] = "已在元件映射表中找到匹配"
     return comp

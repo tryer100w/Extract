@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional
 
+import re
+
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -214,10 +216,160 @@ def delete_by_job(session: Session, job_id: str) -> int:
     return result.rowcount or 0
 
 
+def list_corrected_with_reviewed(session: Session, job_id: str) -> list[dict[str, Any]]:
+    """按 job_id 列出 version='corrected' 的仓位明细及 reviewed 状态.
+
+    按 (roi_id, slot_index) 升序.
+    """
+    sql = text("""
+        SELECT job_id, roi_id, slot_index, reviewed
+        FROM cabinet_extra.slot_detections
+        WHERE job_id = :job_id AND version = 'corrected'
+        ORDER BY roi_id ASC, slot_index ASC
+    """)
+    rows = session.execute(sql, {"job_id": job_id}).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def mark_all_corrected_reviewed(session: Session, job_id: str) -> int:
+    """把某 job 全部 version='corrected' 的仓位标记为 reviewed=true.
+
+    Returns:
+        受影响行数.
+    """
+    sql = text("""
+        UPDATE cabinet_extra.slot_detections
+        SET reviewed = TRUE, updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = :job_id AND version = 'corrected' AND reviewed = FALSE
+    """)
+    result = session.execute(sql, {"job_id": job_id})
+    session.commit()
+    return result.rowcount or 0
+
+
+def mark_all_slots_reviewed(
+    session: Session, job_id: str, slot_keys: list[tuple[str, int]]
+) -> int:
+    """把给定的 slot 列表全部 upsert 为 version='corrected', reviewed=TRUE.
+    用于"一键确认元件审核"场景:
+      - slot_keys 来自 read_slot_summary 的完整 (roi_id, slot_index) 列表
+      - 已存在 corrected 行 → UPDATE reviewed=TRUE
+      - 不存在 → INSERT 占位行(reviewed=TRUE,其余字段填默认值)
+    Returns: 受影响行数(UPDATE+INSERT 合计).
+    """
+    if not slot_keys:
+        return 0
+    sql = text("""
+        INSERT INTO cabinet_extra.slot_detections (
+            job_id, roi_id, slot_index, version, reviewed,
+            bbox_x0, bbox_y0, bbox_x1, bbox_y1,
+            confidence, source_label, slot_crop_path, decision,
+            page_index, page_number
+        ) VALUES (
+            :job_id, :roi_id, :slot_index, 'corrected', TRUE,
+            0, 0, 1, 1,
+            1.0, 'placeholder', '', 'approved',
+            0, 0
+        )
+        ON CONFLICT (job_id, roi_id, slot_index, version) DO UPDATE
+        SET reviewed = TRUE, updated_at = CURRENT_TIMESTAMP
+        WHERE cabinet_extra.slot_detections.reviewed = FALSE
+    """)
+    total = 0
+    for roi_id, slot_index in slot_keys:
+        try:
+            si = int(slot_index)
+        except (TypeError, ValueError):
+            continue
+        result = session.execute(
+            sql,
+            {"job_id": job_id, "roi_id": str(roi_id), "slot_index": si},
+        )
+        total += result.rowcount or 0
+    session.commit()
+    return total
+
+
+def reset_corrected_reviewed(session: Session, job_id: str) -> int:
+    """重置某 job 全部 version='corrected' 的 reviewed=false.
+
+    主要用于任务回到 waiting_component_review 时,允许用户重新审核仓位。
+    Returns: 受影响行数.
+    """
+    sql = text("""
+        UPDATE cabinet_extra.slot_detections
+        SET reviewed = FALSE, updated_at = CURRENT_TIMESTAMP
+        WHERE job_id = :job_id AND version = 'corrected' AND reviewed = TRUE
+    """)
+    result = session.execute(sql, {"job_id": job_id})
+    session.commit()
+    return result.rowcount or 0
+
+
+def mark_single_slot_reviewed(
+    session: Session, job_id: str, slot_id: str
+) -> int:
+    """把单个 slot(version='corrected')的 reviewed 置 true(幂等).
+
+    slot_id 形如 'page_001_roi_001_slot_001',内部按 (roi_id, slot_index) 解析后
+    精确 upsert。**不依赖该 slot 已有 corrected 行** —— 若不存在则 INSERT 一行
+    占位记录(只填 job_id/roi_id/slot_index/version='corrected'/reviewed=true,
+    其余列由 DB DEFAULT 给出)。后续 save_component_review 的 bulk_upsert 不会
+    因复合主键 (job_id,roi_id,slot_index,version) 冲突而重置 reviewed 列,
+    保证用户已经点过的"确认元件审核"标志不会被后续保存清掉。
+
+    Returns: 受影响行数(0 或 1)。语义上"成功置为 reviewed"即视为 1。
+    """
+    # 从 slot_id 末尾提取 slot_index;其余部分视为 roi_id(可含 page 前缀)
+    m = re.match(r"^(.*)_slot_(\d+)$", slot_id or "")
+    if not m:
+        return 0
+    roi_id = m.group(1)
+    try:
+        slot_index = int(m.group(2))
+    except ValueError:
+        return 0
+
+    # 用 INSERT ... ON CONFLICT ... DO UPDATE:已存在则更新 reviewed 列,
+    # 不存在则 INSERT 一行占位记录。INSERT 时必须填齐所有 NOT NULL 列
+    # (bbox_* NOT NULL, source_label NOT NULL, decision NOT NULL,
+    #  page_index/n NULLABLE),占位行用占位值:
+    #   - bbox=0,0,1,1 满足 slot_detections_bbox_check
+    #   - source_label='placeholder' 标记此行非业务数据
+    #   - decision='approved'(占位,无业务含义)
+    sql = text("""
+        INSERT INTO cabinet_extra.slot_detections (
+            job_id, roi_id, slot_index, version, reviewed,
+            bbox_x0, bbox_y0, bbox_x1, bbox_y1,
+            confidence, source_label, slot_crop_path, decision,
+            page_index, page_number
+        ) VALUES (
+            :job_id, :roi_id, :slot_index, 'corrected', TRUE,
+            0, 0, 1, 1,
+            1.0, 'placeholder', '', 'approved',
+            0, 0
+        )
+        ON CONFLICT (job_id, roi_id, slot_index, version) DO UPDATE
+        SET reviewed = TRUE, updated_at = CURRENT_TIMESTAMP
+        WHERE cabinet_extra.slot_detections.reviewed = FALSE
+    """)
+    result = session.execute(
+        sql,
+        {"job_id": job_id, "roi_id": roi_id, "slot_index": slot_index},
+    )
+    session.commit()
+    return result.rowcount or 0
+
+
 __all__ = [
     "bulk_upsert",
     "list_by_job",
     "delete_by_job",
+    "list_corrected_with_reviewed",
+    "mark_all_corrected_reviewed",
+    "mark_all_slots_reviewed",
+    "mark_single_slot_reviewed",
+    "reset_corrected_reviewed",
     "_normalize_version",
     "_normalize_decision",
     "_VALID_VERSIONS",

@@ -107,9 +107,23 @@ export const reviewApi = {
   saveSlotReview: (jobId, rois, decision = 'corrected') =>
     api.post(`/jobs/${jobId}/slot-review`, { rois, decision }),
 
+  confirmSlotReview: (jobId) => api.post(`/jobs/${jobId}/slot-review/confirm`, {}),
+
+  confirmSingleSlotReview: (jobId, slotId) =>
+    api.post(`/jobs/${jobId}/slot-review/${encodeURIComponent(slotId)}/confirm`, {}),
+
   getComponentReview: (jobId) => dedupedGet(`/jobs/${jobId}/component-review`),
 
-  saveComponentReview: (jobId, data) => api.post(`/jobs/${jobId}/component-review`, data),
+  saveComponentReview: (jobId, data, overwriteMapping = false, targetMappingKeys = null) =>
+    api.post(`/jobs/${jobId}/component-review`, {
+      ...data,
+      overwrite_mapping: overwriteMapping,
+      ...(overwriteMapping && Array.isArray(targetMappingKeys) && targetMappingKeys.length > 0
+        ? { target_mapping_keys: targetMappingKeys }
+        : {}),
+    }),
+
+  confirmComponentReview: (jobId) => api.post(`/jobs/${jobId}/component-review/confirm`, {}),
 
   detectSlot: (jobId, data) => api.post(`/jobs/${jobId}/detect-slot`, data, {
     timeout: 300000
@@ -123,7 +137,10 @@ export const reviewApi = {
   getDetectTask: (jobId, taskId) => dedupedGet(`/jobs/${jobId}/detect-tasks/${taskId}`),
 
   // MQ 异步化:取消检测任务
-  cancelDetectTask: (jobId, taskId) => api.post(`/jobs/${jobId}/detect-tasks/${taskId}/cancel`, {})
+  cancelDetectTask: (jobId, taskId) => api.post(`/jobs/${jobId}/detect-tasks/${taskId}/cancel`, {}),
+
+  // 审核状态(用于确认并导出前的未确认仓位检查)
+  getReviewStatus: (jobId) => dedupedGet(`/jobs/${jobId}/review-status`),
 }
 
 // 下载

@@ -14,13 +14,11 @@ from app.core.context import AppContext
 from app.core.exceptions import BadRequestError, DatabaseError, NotFoundError
 from app.core.logger import get_logger
 from app.repositories import get_job
-from app.services.component_match import (
-    _get_component_api_service,
-    correct_slot_code,
-    resolve_job_dir_by_id,
-    read_slot_summary,
-)
-from app.services.component_review import normalize_jobs_style, resolve_final_style
+from app.services.component import resolve_job_dir_by_id
+from app.services.component.api_factory import _get_component_api_service
+from app.services.component.io import read_slot_summary
+from app.services.component.text import correct_slot_code
+from app.services.component.style import normalize_jobs_style, resolve_final_style
 
 # 重试入口是同步函数，本模块内直接 import 避免 asyncio.to_thread 内 lazy import。
 from .single_slot import detect_single_slot
@@ -73,7 +71,7 @@ async def detect_multiple_slots(
         # 当前函数由事件循环直接调用, 用 async 客户端避免豆包同步 HTTP 阻塞 loop
         api_service = _get_component_api_service(ctx.config, api_provider, use_async=True)
 
-        from app.services.component_mapping_service import load_component_mapping
+        from app.services.component.mapping_service import load_component_mapping
 
         component_mapping = load_component_mapping(ctx)
 
@@ -337,6 +335,82 @@ async def detect_multiple_slots(
                         comp["review_reason"] = reason
                         # 注入最终 style（4 枚举之一）
                         comp["style"] = final_style
+
+                # 把每个 comp 的 detection → mapping 键值对写入 Redis,
+                # 供审核"覆盖元件映射表"按 DB 主键精确锁定唯一 mapping 行。
+                # 走 to_thread 让出事件循环,避免阻塞同 worker 的其它 HTTP 请求。
+                # 写入所需的 mapping_id 直接来自 comp.mapping_id (由 fill_mapping_details 之前
+                # 通过 component_mapping dict[text_info] 命中, 整段不再做文本反查)。
+                try:
+                    from app.repositories.component_detection_repository import (
+                        bulk_upsert,
+                        delete_by_slot,
+                        fetch_ids_by_detection_ids,
+                    )
+                    from app.services.component.review import _record_detection_mapping_link_bulk
+                    from app.utils import build_detection_id as _build_det_id_m
+
+                    def _write_links():
+                        detection_rows = []
+                        comp_mapping_id_per_detection: list[int | None] = []
+                        detection_id_strs: list[str] = []
+                        for idx, comp in enumerate(components or []):
+                            if not isinstance(comp, dict):
+                                continue
+                            det_id = _build_det_id_m(slot_id, idx, job_id)
+                            detection_rows.append({
+                                "job_id": job_id,
+                                "slot_id": slot_id,
+                                "detection_id": det_id,
+                                "score": comp.get("score", 0),
+                                "id_text": comp.get("id_text", ""),
+                                "specification": comp.get("specification", ""),
+                                "line1": comp.get("line1", ""),
+                                "line2": comp.get("line2", ""),
+                                "line3": comp.get("line3", ""),
+                                "line4": comp.get("line4", ""),
+                                "top_left_corner": comp.get("top_left_corner", ""),
+                                "top_right_corner": comp.get("top_right_corner", ""),
+                                "review_reason": comp.get("review_reason", ""),
+                                "style": comp.get("style", "白底黑字"),
+                            })
+                            detection_id_strs.append(det_id)
+                            mid = comp.get("mapping_id")
+                            try:
+                                comp_mapping_id_per_detection.append(
+                                    int(mid) if mid is not None else None
+                                )
+                            except (TypeError, ValueError):
+                                comp_mapping_id_per_detection.append(None)
+                        if not detection_rows:
+                            return 0
+                        with ctx.session() as session:
+                            delete_by_slot(session, job_id, slot_id, commit=False)
+                            bulk_upsert(session, detection_rows)
+                        # 用单独的 session 取主键, 避免与原事务 commit/rollback 时机冲突
+                        with ctx.session() as session:
+                            detection_id_to_db_id = fetch_ids_by_detection_ids(
+                                session, detection_id_strs
+                            )
+                        links_to_write: list[tuple[int, int]] = []
+                        for det_id, mid in zip(detection_id_strs, comp_mapping_id_per_detection):
+                            db_id = detection_id_to_db_id.get(det_id)
+                            if db_id and mid:
+                                links_to_write.append((int(db_id), int(mid)))
+                        return _record_detection_mapping_link_bulk(ctx, links_to_write)
+
+                    written = await asyncio.to_thread(_write_links)
+                    if written:
+                        logger.info(
+                            "detect_multiple_slots 写 detection→mapping Redis: "
+                            "slot=%s links=%d", slot_id, written,
+                        )
+                except Exception as link_exc:
+                    logger.warning(
+                        "detect_multiple_slots 写 detection→mapping Redis 失败: "
+                        "slot=%s err=%s",
+                        slot_id, link_exc,
+                    )
 
                 # 单仓位检测成功：输出识别结果摘要（元件数 + 耗时）
                 logger.info(

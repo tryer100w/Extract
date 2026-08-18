@@ -89,11 +89,26 @@
         <el-button type="primary" @click="confirmAddSlot">确认添加</el-button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      title="存在未确认元件审核的仓位"
+      v-model="showUnreviewedWarning"
+      width="480px"
+      :close-on-click-modal="false">
+      <div class="unreviewed-warning">
+        <p>当前任务共有 <b>{{ unreviewedInfo.total_slot_count }}</b> 个仓位，<b>{{ unreviewedInfo.unreviewed_count }}</b> 个仓位还未点击过“一键确认元件审核”。</p>
+        <p style="color: #e6a23c">继续进入元件审核后，未确认的仓位仍会出现在元件审核中，请确认是否继续？</p>
+      </div>
+      <template #footer>
+        <el-button @click="cancelContinueWithUnreviewed">返回继续确认</el-button>
+        <el-button type="primary" @click="proceedContinueAnyway">仍然继续</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import { ref, computed, onMounted, onUnmounted, nextTick, watch, reactive } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { jobApi, reviewApi, roiApi } from '@/api'
@@ -132,10 +147,20 @@ const pendingSlot = ref(null)
 const rotation = ref(3)
 
 const canConfirm = computed(() => {
-  return !isProcessing.value && 
-         job.value?.status !== 'pending_slot_detection' && 
+  return !isProcessing.value &&
+         job.value?.status !== 'pending_slot_detection' &&
          slotData.value.rois.some(r => r.slots && r.slots.length > 0)
 })
+
+// 审核确认相关
+const slotReviewed = ref(false)
+const confirmingReview = ref(false)
+const showUnreviewedWarning = ref(false)
+const unreviewedInfo = reactive({
+  total_slot_count: 0,
+  unreviewed_count: 0,
+})
+const pendingContinueTarget = ref(null)
 
 const getCurrentStatusTagType = () => {
   if (isProcessing.value) return 'info'
@@ -604,11 +629,50 @@ const goToAnnotate = () => {
 
 const confirmAndContinue = async () => {
   if (!canConfirm.value) return
-  
+
   const isFirstTime = job.value?.status === 'waiting_slot_review'
-  
+
   try {
     await reviewApi.saveSlotReview(jobId, slotData.value.rois)
+  } catch (error) {
+    ElMessage.error('操作失败')
+    return
+  }
+
+  // 检查仓位审核状态,如有未确认仓位则弹窗提醒
+  try {
+    const resp = await reviewApi.getReviewStatus(jobId)
+    const data = resp?.data?.data
+    if (data && data.total_slot_count > 0 && data.unreviewed_count > 0) {
+      unreviewedInfo.total_slot_count = data.total_slot_count
+      unreviewedInfo.unreviewed_count = data.unreviewed_count
+      pendingContinueTarget.value = { isFirstTime }
+      showUnreviewedWarning.value = true
+      return
+    }
+  } catch (statusErr) {
+    console.warn('[confirmAndContinue] 查询审核状态失败,继续:', statusErr)
+  }
+
+  await doContinue(isFirstTime)
+}
+
+const proceedContinueAnyway = async () => {
+  showUnreviewedWarning.value = false
+  const target = pendingContinueTarget.value
+  pendingContinueTarget.value = null
+  if (target) {
+    await doContinue(target.isFirstTime)
+  }
+}
+
+const cancelContinueWithUnreviewed = () => {
+  showUnreviewedWarning.value = false
+  pendingContinueTarget.value = null
+}
+
+const doContinue = async (isFirstTime) => {
+  try {
     if (isFirstTime) {
       ElMessage.success('已确认仓位，正在自动检测元件...')
       router.push({ path: `/component-review/${jobId}`, query: { autoDetect: 'true' } })
@@ -617,7 +681,51 @@ const confirmAndContinue = async () => {
       router.push(`/component-review/${jobId}`)
     }
   } catch (error) {
-    ElMessage.error('操作失败')
+    console.error('跳转失败:', error)
+    ElMessage.error('跳转失败')
+  }
+}
+
+const confirmReviewFinished = async () => {
+  if (confirmingReview.value) return
+  if (slotReviewed.value) {
+    ElMessage.info('该任务已完成仓位审核确认')
+    return
+  }
+
+  // 先保存最新编辑
+  try {
+    await reviewApi.saveSlotReview(jobId, slotData.value.rois)
+  } catch (saveErr) {
+    console.error('[confirmReviewFinished] 保存仓位失败:', saveErr)
+    ElMessage.error('保存仓位失败,无法完成确认')
+    return
+  }
+
+  confirmingReview.value = true
+  try {
+    const resp = await reviewApi.confirmSlotReview(jobId)
+    slotReviewed.value = true
+    const reviewedCount = resp?.data?.data?.reviewed_slots ?? 0
+    ElMessage.success(`元件审核已确认完成（共 ${reviewedCount} 个仓位）`)
+  } catch (err) {
+    console.error('[confirmReviewFinished] 确认失败:', err)
+    ElMessage.error('确认元件审核完成失败')
+  } finally {
+    confirmingReview.value = false
+  }
+}
+
+const loadReviewStatus = async () => {
+  try {
+    const resp = await reviewApi.getReviewStatus(jobId)
+    const data = resp?.data?.data
+    if (data) {
+      // 所有仓位都已 reviewed 时,按钮文案切换为"已确认元件审核"
+      slotReviewed.value = data.total_slot_count > 0 && data.unreviewed_count === 0
+    }
+  } catch (err) {
+    console.warn('[loadReviewStatus] 查询失败:', err)
   }
 }
 
@@ -625,6 +733,7 @@ onMounted(async () => {
   await loadJob()
   await loadRotation()
   await loadSlotData()
+  await loadReviewStatus()
   start()
 })
 </script>
@@ -699,5 +808,15 @@ onMounted(async () => {
   margin-top: 24px;
   padding-top: 16px;
   border-top: 1px solid #dcdfe6;
+}
+
+.unreviewed-warning {
+  font-size: 14px;
+  line-height: 1.8;
+  color: #303133;
+}
+
+.unreviewed-warning p {
+  margin: 8px 0;
 }
 </style>

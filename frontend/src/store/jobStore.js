@@ -78,6 +78,7 @@ export const getStatusText = (status) => {
     'processing_component_yolo': '正在检测元件...',
     'processing_excel': '正在生成Excel...',
     'processing_export': '正在导出...',
+    'review_confirmed': '已确认审核，等待导出',
     'completed': '已完成',
     'failed': '失败',
   }
@@ -95,6 +96,7 @@ export const getStatusTagType = (status) => {
     'processing_component_yolo': 'info',
     'processing_excel': 'info',
     'processing_export': 'info',
+    'review_confirmed': 'success',
     'completed': 'success',
     'failed': 'danger',
   }

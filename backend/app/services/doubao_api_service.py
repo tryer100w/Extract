@@ -23,7 +23,7 @@
   - ``fill_mapping_details`` —— 从 ``app.services.component_match`` 转出。
 
 不再作为本模块的成员：
-  - ``_filter_chinese_chars`` / ``filter_chinese_chars``
+  - ``filter_chinese_chars``
     —— 来自 ``app.services.component_match.filter_chinese_chars``。
   - ``_build_prompt_*`` / ``_post_validate_matches`` 等私有方法
     —— 已搬到 ``app.services.doubao.prompts`` 与 ``app.services.doubao.post_process``。
@@ -55,10 +55,6 @@ from app.services.component_match import (
 )
 
 
-# ---- 兼容：原 _filter_chinese_chars 旧名（带下划线）----
-_filter_chinese_chars = filter_chinese_chars
-
-
 __all__ = [
     # 客户端 / 异常
     "DoubaoAPIService",
@@ -76,5 +72,4 @@ __all__ = [
     "apply_mapping_entry",
     # 兼容旧名
     "filter_chinese_chars",
-    "_filter_chinese_chars",
 ]

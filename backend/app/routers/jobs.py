@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse
 
 from app.core.logger import get_logger
 from app.core.response import ok
-from app.services import job_service
+from app.services.jobs import service as job_service
 
 logger = get_logger(__name__)
 
@@ -201,11 +201,23 @@ async def save_slot_review(request: Request, job_id: str):
     responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
 )
 async def save_component_review(request: Request, job_id: str):
-    """保存元件审核数据（用户编辑后的元件信息）."""
+    """保存元件审核数据（用户编辑后的元件信息）.
+
+    payload 字段:
+      - rois: 用户编辑后的 rois（必填）
+      - overwrite_mapping: 是否把编辑后的 line1-line4 覆盖到 component_mappings 表,
+        默认 False（不覆盖）。
+    """
     payload = await request.json()
     rois = payload.get("rois", [])
+    overwrite_mapping = bool(payload.get("overwrite_mapping", False))
+    target_mapping_keys = payload.get("target_mapping_keys") or None
+    if target_mapping_keys is not None and not isinstance(target_mapping_keys, list):
+        target_mapping_keys = None
     ctx = request.app.state.ctx
-    result = await job_service.save_component_review_async(ctx, job_id, rois)
+    result = await job_service.save_component_review_async(
+        ctx, job_id, rois, overwrite_mapping, target_mapping_keys
+    )
     return ok(**result)
 
 
@@ -316,3 +328,77 @@ async def cancel_component_detect_task(request: Request, job_id: str, task_id: s
     ctx = request.app.state.ctx
     result = await job_service.cancel_component_detect_task_async(ctx, job_id, task_id)
     return ok(data=result)
+
+
+@router.get(
+    "/{job_id}/review-status",
+    summary="获取任务审核状态（仓位 reviewed + jobs.component_reviewed）",
+    response_description="返回 {component_reviewed, slots, unreviewed_count, total_slot_count}",
+    responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def get_review_status(request: Request, job_id: str):
+    """审核状态聚合接口：供前端"确认并导出"前检查是否存在未确认仓位。
+
+    slots 形如 [{slot_id, reviewed}, ...]，前端用它与 componentData.rois 对齐展示。
+    """
+    ctx = request.app.state.ctx
+    result = await job_service.get_review_status_async(ctx, job_id)
+    return ok(**result)
+
+
+@router.post(
+    "/{job_id}/slot-review/confirm",
+    summary="一键确认仓位审核完成",
+    response_description="把该 job 全部 corrected slot 的 reviewed 置 true,返回更新条数",
+    responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def confirm_slot_review(request: Request, job_id: str):
+    """仓位审核页一键确认完成。
+
+    仅作用于 version='corrected' 的 slot 行，decision 行不受影响。
+    幂等：未审核仓位会被全部标记为 reviewed，已 reviewed 的不会被再次修改。
+    """
+    ctx = request.app.state.ctx
+    result = await job_service.confirm_slot_review_async(ctx, job_id)
+    return ok(**result)
+
+
+@router.post(
+    "/{job_id}/slot-review/{slot_id}/confirm",
+    summary="单个仓位确认审核完成",
+    response_description="把单个 slot(version='corrected')的 reviewed 置 true;幂等",
+    responses={
+        400: {"description": "slot_id 缺失或格式错误"},
+        404: {"description": "任务或仓位不存在"},
+        500: {"description": "服务器内部错误"},
+    },
+)
+async def confirm_single_slot_review(
+    request: Request, job_id: str, slot_id: str
+):
+    """单个仓位确认审核完成。
+
+    仅作用于 version='corrected' 的对应 slot 行，幂等。
+    slot_id 形如 'page_001_roi_001_slot_001'，与 componentData.rois[].slots[].slot_id 对齐。
+    """
+    ctx = request.app.state.ctx
+    result = await job_service.confirm_single_slot_review_async(
+        ctx, job_id, slot_id
+    )
+    return ok(**result)
+
+
+@router.post(
+    "/{job_id}/component-review/confirm",
+    summary="一键确认元件审核完成",
+    response_description="把 jobs.component_reviewed 置 true",
+    responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
+)
+async def confirm_component_review(request: Request, job_id: str):
+    """元件审核页一键确认完成：仅置 component_reviewed=true，不影响 slot 的 reviewed。
+
+    幂等：重复调用只会把已 true 的字段保持 true。
+    """
+    ctx = request.app.state.ctx
+    result = await job_service.confirm_component_review_async(ctx, job_id)
+    return ok(**result)

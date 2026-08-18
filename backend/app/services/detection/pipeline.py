@@ -27,19 +27,16 @@ from app.utils import build_detection_id, write_json
 # 公共契约：来自 component_match 的"读取 job 产物"与"映射匹配"工具函数。
 # 2026-08 重构后 component_match.py 变为 shim，符号仍可 import；新代码请直接
 # import app.services.component.{text,io} 或 app.services.component_mapping_service。
-from app.services.component_match import (
-    _get_component_api_service,
-    correct_slot_code,
-    read_component_summary,
-    read_slot_summary,
-    simplify_specification,
-)
-from app.services.component_review import (
+from app.services.component import read_component_summary
+from app.services.component.api_factory import _get_component_api_service
+from app.services.component.io import read_slot_summary
+from app.services.component.text import correct_slot_code, simplify_specification
+from app.services.component.review import (
     _process_detected_components,
     normalize_jobs_style,
     resolve_final_style,
 )
-from app.services.job_log import Step, add_job_log
+from app.services.jobs.log import Step, add_job_log
 
 logger = get_logger(__name__)
 
@@ -81,7 +78,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
 
     component_mapping = {}
     try:
-        from app.services.component_mapping_service import load_component_mapping
+        from app.services.component.mapping_service import load_component_mapping
         component_mapping = load_component_mapping(ctx)
         logger.info(f"Mapping Loaded {len(component_mapping)} component mapping entries")
         runtime_notes.append(f"Loaded {len(component_mapping)} component mapping entries")
@@ -392,6 +389,9 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                             "top_right_corner": top_right_corner,
                             "review_reason": review_reason,
                             "style": final_pipeline_style,
+                            # 匹配到的 component_mappings.id（fill_mapping_details 阶段已写入 comp），
+                            # 供后续写 (component_detections.id → component_mappings.id) Redis 键值对。
+                            "mapping_id": comp.get("mapping_id"),
                             # 仓号是否经 slot_common_code 兜底（True 表示该元件没有独立仓号），
                             # 供下游 Excel 标注、DPA/MPA/CVM/DPM 仪表过滤等精准处理。
                             "is_fallback": _pipeline_is_fallback,
@@ -438,6 +438,74 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
                 put_slot_common_code(ctx, job_row["job_id"], slot_id, _code)
         except Exception as _exc:
             logger.warning("同步 slot_common_code 到 Redis 失败: %s", _exc)
+
+        # component_detections.id → component_mappings.id 一级缓存写入:
+        # 供审核"覆盖元件映射表"按 DB 主键精确锁定唯一 mapping 行。
+        # 写入所需的 (det_db_id, mapping_id) 直接来自 detection_rows RETURNING 主键 + comp.mapping_id,
+        # 整段不再做文本反查或额外的 SQL 查询。
+        try:
+            from app.repositories.component_detection_repository import (
+                bulk_upsert,
+                delete_by_slot,
+                fetch_ids_by_detection_ids,
+            )
+            from app.services.component.review import _record_detection_mapping_link_bulk
+            from app.utils import build_detection_id as _build_det_id_p
+
+            detection_rows_p = []
+            detection_id_strs_p: list[str] = []
+            comp_mapping_id_per_detection_p: list[int | None] = []
+            for idx, det in enumerate(slot_detections or []):
+                if not isinstance(det, dict):
+                    continue
+                det_id = str(det.get("detection_id") or "").strip()
+                if not det_id:
+                    det_id = _build_det_id_p(slot_id, idx, job_row["job_id"])
+                detection_rows_p.append({
+                    "job_id": job_row["job_id"],
+                    "slot_id": slot_id,
+                    "detection_id": det_id,
+                    "score": det.get("score", 0),
+                    "id_text": det.get("id_text", ""),
+                    "specification": det.get("specification", ""),
+                    "line1": det.get("line1", ""),
+                    "line2": det.get("line2", ""),
+                    "line3": det.get("line3", ""),
+                    "line4": det.get("line4", ""),
+                    "top_left_corner": det.get("top_left_corner", ""),
+                    "top_right_corner": det.get("top_right_corner", ""),
+                    "review_reason": det.get("review_reason", ""),
+                    "style": det.get("style", "白底黑字"),
+                })
+                detection_id_strs_p.append(det_id)
+                mid = det.get("mapping_id")
+                try:
+                    comp_mapping_id_per_detection_p.append(
+                        int(mid) if mid is not None else None
+                    )
+                except (TypeError, ValueError):
+                    comp_mapping_id_per_detection_p.append(None)
+            if detection_rows_p:
+                with ctx.session() as session:
+                    delete_by_slot(session, job_row["job_id"], slot_id, commit=False)
+                    bulk_upsert(session, detection_rows_p)
+                # 用新 session 取主键, 避免原事务 commit 关闭 cursor
+                with ctx.session() as session:
+                    detection_id_to_db_id = fetch_ids_by_detection_ids(
+                        session, detection_id_strs_p
+                    )
+                links_to_write: list[tuple[int, int]] = []
+                for det_id, mid in zip(detection_id_strs_p, comp_mapping_id_per_detection_p):
+                    db_id = detection_id_to_db_id.get(det_id)
+                    if db_id and mid:
+                        links_to_write.append((int(db_id), int(mid)))
+                if links_to_write:
+                    _record_detection_mapping_link_bulk(ctx, links_to_write)
+        except Exception as link_exc:
+            logger.warning(
+                "同步 detection→mapping Redis 失败: slot=%s err=%s",
+                slot_id, link_exc,
+            )
 
     roi_results = list(roi_results_dict.values())
 

@@ -25,6 +25,8 @@ from .pipeline import (
     run_real_component_pipeline,
 )
 from .single_slot import detect_one_slot, detect_single_slot
+# 2026-08 重构从顶层迁入的子模块
+from . import slot_dedup, yolo_runners
 
 __all__ = [
     # 流水线 / 历史读取
@@ -36,4 +38,7 @@ __all__ = [
     "detect_one_slot",
     # 多仓位异步
     "detect_multiple_slots",
+    # 2026-08 重构新增子模块入口
+    "slot_dedup",
+    "yolo_runners",
 ]
