@@ -148,7 +148,7 @@ def _merge_slot_common_codes(ctx: AppContext, job_id: str, payload: dict) -> Non
     不改动 detections 等其他字段。
     """
     # 1) Redis
-    from app.services.slot_common_code_cache import get_all_slot_common_codes
+    from app.services.jobs.slot_common_code_cache import get_all_slot_common_codes
 
     cached: dict[str, str] = get_all_slot_common_codes(ctx, job_id)
     # 2) JSON 兜底

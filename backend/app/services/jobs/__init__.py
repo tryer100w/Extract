@@ -19,7 +19,7 @@
     from app.services.jobs.service import upload_pdf, validate_pdf, ...
 
 旧路径 ``from app.services.job_service / job_log / pipeline_service import ...``
-通过 shim 继续工作。
+已移除（2026-08 重构完成），请直接 import 本子包。
 """
 from __future__ import annotations
 

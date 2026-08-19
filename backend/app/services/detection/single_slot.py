@@ -263,8 +263,8 @@ def detect_single_slot(
                         "slot=%s err=%s", slot_id, redis_exc,
                     )
             logger.info(
-                "detect_single_slot 回写 DB: slot=%s detections=%d",
-                slot_id, len(detection_rows),
+                "detect_single_slot 回写 DB: slot=%s detections=%d injected_id=%d",
+                slot_id, len(detection_rows), injected_id_count,
             )
         except Exception as db_exc:
             logger.warning(

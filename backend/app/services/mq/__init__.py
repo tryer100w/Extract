@@ -8,7 +8,7 @@
 
     from app.services.mq import ComponentDetectConsumer, publish_component_detect
 
-旧路径 ``from app.services.mq_consumer / mq_producer import ...`` 通过 shim 继续工作。
+旧路径 ``from app.services.mq_consumer / mq_producer import ...`` 已移除，请直接 import 本子包。
 """
 from __future__ import annotations
 

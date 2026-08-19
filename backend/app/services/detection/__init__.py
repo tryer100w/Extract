@@ -13,8 +13,7 @@
         get_slot_result_data, get_component_result_data,
     )
 
-旧路径 ``from app.services.slot_detection import ...`` 仍可通过
-``app/services/slot_detection.py`` shim 工作。
+旧路径 ``from app.services.slot_detection import ...`` 已移除，请直接 import 本子包。
 """
 from __future__ import annotations
 

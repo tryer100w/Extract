@@ -25,8 +25,8 @@ from app.services.roi.query import (
     get_job_result_async,
     get_slot_review_payload_async,
 )
+from app.services.jobs.service import get_job_row_async
 from app.services.roi.save import save_annotate_rotation_async
-from app.services import job_service
 
 router = APIRouter(prefix="/api/jobs", tags=["rois"])
 
@@ -45,7 +45,7 @@ def get_ctx(request: Request) -> AppContext:
 async def get_page_preview(request: Request, job_id: str, page_index: int):
     """Get preview image for a page."""
     ctx = get_ctx(request)
-    job_row = await job_service.get_job_row_async(ctx, job_id)
+    job_row = await get_job_row_async(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
 
@@ -173,7 +173,7 @@ async def save_slot_review_route(request: Request, job_id: str):
 async def get_artifact(request: Request, job_id: str, artifact_path: str):
     """Get artifact file."""
     ctx = get_ctx(request)
-    job_row = await job_service.get_job_row_async(ctx, job_id)
+    job_row = await get_job_row_async(ctx, job_id)
     if job_row is None:
         raise NotFoundError(message="Job not found.")
 

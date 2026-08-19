@@ -2,10 +2,10 @@
 
 按业务子领域分组的子包（参考 ``docs/REFACTORING_PLAN.md``）:
 - doubao/:     豆包 API 客户端（client / prompts / post_process / service）
-- detection/:  仓位 + 元件检测（pipeline / single_slot / batch_async）
-- component/:  元件相关（text / style / mapping_fill / io / api_factory）
+- detection/:  仓位 + 元件检测（pipeline / single_slot / batch_async / slot_dedup / yolo_runners）
+- component/:  元件相关（text / style / mapping_fill / io / api_factory / mapping_service）
 - roi/:        ROI 服务（query / save / preview / export）
-- jobs/:       任务相关（log / pipeline / service / tasks）
+- jobs/:       任务相关（log / pipeline / service / tasks / excel_export / slot_common_code_cache）
 - mq/:         消息队列（consumer / producer）
 
 顶层 __init__ 仅保留少量 re-export 以兼容直接 ``from app.services import X`` 的旧调用方；
@@ -18,8 +18,7 @@
     from app.services.jobs import Step, process_job_pipeline
     from app.services.mq import ComponentDetectConsumer, publish_component_detect
 
-各子模块对应的"旧路径" shim 仍保留在 services/ 顶层（如 ``from app.services.roi_service import ...``），
-**所有旧路径必须显式迁移到子包**——不要在 __init__ 里 re-export 全部符号。
+所有调用必须显式迁移到子包——不要在 __init__ 里 re-export 全部符号。
 """
 from __future__ import annotations
 

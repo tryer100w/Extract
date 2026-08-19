@@ -21,8 +21,7 @@
     from app.services.component.io import read_slot_summary
     from app.services.component.text import normalize_component_text
 
-旧路径 ``from app.services.component_match import ...`` 通过 shim 继续工作，
-**新代码请直接 import ``app.services.component`` 子包**。
+旧路径 ``from app.services.component_match import ...`` 已移除，请直接 import 本子包。
 """
 from __future__ import annotations
 

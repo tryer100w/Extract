@@ -2,10 +2,6 @@
 
 ``_get_component_api_service``：根据配置创建元件检测 API 服务。
 当前统一返回豆包 DoubaoAPIService（旧 minimax 已弃用）。
-
-延迟 import ``app.services.doubao_api_service``（兼容 shim）：
-- 旧路径 import shim 直接构造 DoubaoAPIService；
-- 新路径 import ``app.services.doubao`` 子包后再构造。
 """
 from __future__ import annotations
 
@@ -23,9 +19,6 @@ def _get_component_api_service(config: dict, api_provider: str, use_async: bool 
             `extract_components_from_image_async` / `extract_components_multi_slot_async`
             时需传 True.
     """
-    # 优先新路径 import，失败时回退旧路径 shim（防御性，正常不会触发）
-    try:
-        from app.services.doubao import create_doubao_service
-    except ImportError:
-        from app.services.doubao.service import create_doubao_service
+    from app.services.doubao import create_doubao_service
+
     return create_doubao_service(config, use_async=use_async)

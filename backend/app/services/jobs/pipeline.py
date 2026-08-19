@@ -2,9 +2,8 @@
 
 本模块保留核心编排职责：process_job_pipeline 状态机编排、run_real_pipeline 编排、
 手工标注仓位摘要构建（_build_slot_summary_from_db）。
-YOLO 模型加载与推理已迁至 yolo_runners，元件识别编排（run_real_component_pipeline）已迁至 slot_detection，
-Excel 生成已迁至 excel_export，公共文本处理与任务产物读取辅助已迁至 component_match；本模块对已迁移的公共函数做 re-export，
-保持 `from app.services.pipeline_service import xxx` 式引用的兼容。
+YOLO 模型加载与推理由 ``app.services.detection.yolo_runners`` 提供，
+元件识别编排由 ``app.services.detection.pipeline`` 提供。
 """
 from __future__ import annotations
 
@@ -29,7 +28,7 @@ from app.services.component.text import (
 from app.services.jobs.excel_export import generate_demo_excel, generate_excel
 from app.services.jobs.log import Step, add_job_log
 from app.services.detection import run_real_component_pipeline
-from app.services.yolo_runners import (
+from app.services.detection.yolo_runners import (
     run_real_slot_pipeline,
     sort_detections_reading_order,
 )

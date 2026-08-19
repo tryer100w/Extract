@@ -30,7 +30,7 @@ from typing import Any, Optional
 from app.repositories.component_detection_repository import bulk_upsert
 from app.services.component import resolve_job_dir_by_id
 from app.services.jobs.log import Step, add_job_log
-from app.services.slot_common_code_cache import put_slot_common_code
+from app.services.jobs.slot_common_code_cache import put_slot_common_code
 from app.services.detection import detect_one_slot
 from app.utils import build_detection_id, write_json
 

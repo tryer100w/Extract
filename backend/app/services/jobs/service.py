@@ -116,13 +116,28 @@ def _overwrite_component_mapping(
     updates: list[dict] = []
     seen_mapping_ids: set[int] = set()
 
+    # 诊断: 统计前端传来的所有 comp 的关键字段, 看哪些环节失联
+    _diag_total = 0
+    _diag_edited = 0
+    _diag_have_id = 0
+    _diag_have_mapping_id = 0
+    _diag_redis_hit = 0
+    _diag_redis_miss_use_mapping_id = 0
+    _diag_skipped_no_id_no_mid = 0
+
     for roi_entry in rois or []:
         for slot in roi_entry.get("slots") or []:
             for comp in slot.get("components") or []:
+                _diag_total += 1
                 # 优先用 __edited__ 标记:前端在编辑元件时会置 true,后端只覆盖
                 # 用户本次编辑的 component,不会误覆盖全 job。
                 if not comp.get("__edited__", False):
                     continue
+                _diag_edited += 1
+                if comp.get("id") is not None and comp.get("id") != "":
+                    _diag_have_id += 1
+                if comp.get("mapping_id") is not None and comp.get("mapping_id") != "":
+                    _diag_have_mapping_id += 1
                 review_reason = str(comp.get("review_reason", "") or "").strip()
                 if "未匹配到" in review_reason:
                     continue
@@ -133,17 +148,57 @@ def _overwrite_component_mapping(
                     v = comp.get(fname, "")
                     fields[fname] = "" if v is None else str(v)
 
-                # 单一路径: 通过 component_detections.id(DB 主键)查 Redis 拿 mapping_id。
-                # 前端必须回传 comp.id(对应 component_detections 表主键)。
-                # 空 / 非整数 / Redis 查不到 → 静默跳过, 绝不走文本兜底。
+                # 阶段 1 (首选, 最高保真): 通过 component_detections.id(DB 主键)
+                # 反查 Redis 中的 (det_db_id → mapping_id) 键值对。这是基于"权威
+                # 映射"——只有 comp.id 与 Redis 中预存的键值一致时才会命中,
+                # 避免前端的 mapping_id 在编辑过程中被污染。
+                mapping_id: int | None = None
                 raw_db_id = comp.get("id")
-                if raw_db_id is None or raw_db_id == "":
-                    continue
-                try:
-                    comp_db_id = int(raw_db_id)
-                except (TypeError, ValueError):
-                    continue
-                mapping_id = _lookup_detection_mapping_id(ctx, comp_db_id)
+                comp_db_id: int | None = None
+                if raw_db_id not in (None, ""):
+                    try:
+                        comp_db_id = int(raw_db_id)
+                        mapping_id = _lookup_detection_mapping_id(ctx, comp_db_id)
+                    except (TypeError, ValueError):
+                        comp_db_id = None
+
+                # 阶段 2 (降级): Redis miss 时直接信任前端传来的 comp.mapping_id。
+                # 此前为"Redis 查不到就静默跳过",当用户已编辑但前端拿不到 DB 主键
+                # (Pinia 缓存命中旧版本/单仓位检测返回未注入 id/前端编辑路径未透传 id)
+                # 时会导致"明明编辑了却被静默丢弃"。这里在 Redis miss 时回退到
+                # 直接按 mapping_id 在 component_mappings 表里查行, 通过则信任前端。
+                if not mapping_id:
+                    raw_mid = comp.get("mapping_id")
+                    if raw_mid not in (None, ""):
+                        try:
+                            mid_int = int(raw_mid)
+                            with ctx.session() as session:
+                                from app.models.orm import ComponentMapping as _Cm
+                                if session.get(_Cm, mid_int) is not None:
+                                    mapping_id = mid_int
+                                    _diag_redis_miss_use_mapping_id += 1
+                                    logger.info(
+                                        "_overwrite diag: Redis miss (comp_db_id=%s) but "
+                                        "trusting frontend mapping_id=%s slot=%s det=%s",
+                                        comp_db_id, mid_int,
+                                        slot.get("slot_id"),
+                                        comp.get("detection_id"),
+                                    )
+                        except (TypeError, ValueError):
+                            pass
+
+                if mapping_id:
+                    _diag_redis_hit += 1
+                else:
+                    _diag_skipped_no_id_no_mid += 1
+                    logger.warning(
+                        "_overwrite diag: skip comp (no Redis mapping, no usable frontend mapping_id) "
+                        "slot=%s comp_db_id=%s det=%s mid=%s",
+                        slot.get("slot_id"),
+                        comp_db_id,
+                        comp.get("detection_id"),
+                        comp.get("mapping_id"),
+                    )
                 if not mapping_id or mapping_id in seen_mapping_ids:
                     continue
                 # 必须能在 DB 找到对应行才能 update; 查不到的话跳过并不报错
@@ -168,7 +223,21 @@ def _overwrite_component_mapping(
                     continue
 
     if not updates:
-        return {"keys": overwritten, "count": overwritten_count}
+        logger.warning(
+            "_overwrite diag: NO updates collected. "
+            "total_comps=%d edited=%d have_id=%d have_mapping_id=%d "
+            "resolved=%d (redis_hit=%d frontend_mid_fallback=%d) skip=%d",
+            _diag_total, _diag_edited, _diag_have_id, _diag_have_mapping_id,
+            _diag_redis_hit, _diag_redis_hit - _diag_redis_miss_use_mapping_id,
+            _diag_redis_miss_use_mapping_id, _diag_skipped_no_id_no_mid,
+        )
+    else:
+        logger.info(
+            "_overwrite diag: collected updates=%d "
+            "(edited=%d have_id=%d have_mapping_id=%d resolved=%d fallback=%d)",
+            len(updates), _diag_edited, _diag_have_id, _diag_have_mapping_id,
+            _diag_redis_hit, _diag_redis_miss_use_mapping_id,
+        )
 
     # 在事务中:对每个 entry,直接 UPDATE component_mappings。
     from app.models.orm import ComponentMapping
@@ -280,6 +349,43 @@ def save_component_review(
         f"review save start rois={len(rois or [])} overwrite_mapping={overwrite_mapping}",
         log_level="INFO",
     )
+    # 诊断: 概览前端实际 payload 中的 comp 字段分布, 直接判断
+    # 是否带着 id / detection_id / mapping_id / __edited__
+    try:
+        _overview = {"rois": 0, "slots": 0, "comps": 0,
+                     "edited": 0, "have_id": 0, "have_det": 0, "have_mid": 0}
+        _samples = []
+        for _r in rois or []:
+            _overview["rois"] += 1
+            for _s in _r.get("slots") or []:
+                _overview["slots"] += 1
+                for _c in _s.get("components") or []:
+                    _overview["comps"] += 1
+                    if _c.get("__edited__"):
+                        _overview["edited"] += 1
+                    if _c.get("id") is not None and _c.get("id") != "":
+                        _overview["have_id"] += 1
+                    if _c.get("detection_id"):
+                        _overview["have_det"] += 1
+                    if _c.get("mapping_id") is not None and _c.get("mapping_id") != "":
+                        _overview["have_mid"] += 1
+                    if _c.get("__edited__") and len(_samples) < 3:
+                        _samples.append({
+                            "id": _c.get("id"),
+                            "detection_id": _c.get("detection_id"),
+                            "mapping_id": _c.get("mapping_id"),
+                            "matched_mapping_key": _c.get("matched_mapping_key"),
+                            "line1": _c.get("line1"),
+                            "line2": _c.get("line2"),
+                            "line3": _c.get("line3"),
+                            "line4": _c.get("line4"),
+                        })
+        logger.info(
+            "save_component_review payload overview: %s samples=%s",
+            _overview, _samples,
+        )
+    except Exception as _diag_exc:
+        logger.warning("save_component_review 诊断失败(忽略): %s", _diag_exc)
     try:
         with ctx.session() as session:
             row = get_job(session, job_id)
@@ -489,7 +595,7 @@ def save_component_review(
 
         # 同步:把每个 slot 的 slot_common_code 写入 Redis,供 DB 路径读取时合并
         try:
-            from app.services.slot_common_code_cache import put_slot_common_code_bulk
+            from app.services.jobs.slot_common_code_cache import put_slot_common_code_bulk
             cache_map: dict[str, str] = {}
             for _roi in component_summary.get("roi_results", []) or []:
                 for _slot in _roi.get("slot_results", []) or []:
@@ -677,8 +783,7 @@ def save_component_review(
         )
 
 
-# Re-export MQ 任务编排函数（2026-08 重构：原 service.py 现抽到 jobs/tasks.py），
-# 保持 ``from app.services.job_service import enqueue_component_detect_single`` 旧路径可用。
+# Re-export MQ 任务编排函数（2026-08 重构：原 service.py 现抽到 jobs/tasks.py）。
 from app.services.jobs.tasks import (  # noqa: E402,F401  (re-export)
     _is_mq_enabled,
     _check_job_exists,

@@ -432,7 +432,7 @@ def run_real_component_pipeline(ctx: AppContext, job_row: Any, manifest_path: Pa
         })
         # 同步写入 Redis 缓存, DB 路径下读取时可直接合并（DB 没存这个字段）。
         try:
-            from app.services.slot_common_code_cache import put_slot_common_code
+            from app.services.jobs.slot_common_code_cache import put_slot_common_code
             _code = str(result.get("slot_common_code", "") or "").strip()
             if _code:
                 put_slot_common_code(ctx, job_row["job_id"], slot_id, _code)

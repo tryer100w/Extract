@@ -20,7 +20,7 @@
     from app.services.roi.save import save_annotate_rotation
     from app.services.roi.preview import render_preview_for_page_async
 
-旧路径 ``from app.services.roi_service import ...`` 通过 shim 继续工作。
+旧路径 ``from app.services.roi_service import ...`` 已移除，请直接 import 本子包。
 """
 from __future__ import annotations
 
