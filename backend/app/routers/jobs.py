@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Body,
     File,
     Form,
     Request,
@@ -18,6 +19,12 @@ from fastapi.responses import FileResponse
 
 from app.core.logger import get_logger
 from app.core.response import ok
+from app.schemas import (
+    DetectSlotRequest,
+    DetectSlotsRequest,
+    SaveComponentReviewRequest,
+    SaveSlotReviewRequest,
+)
 from app.services.jobs import service as job_service
 
 logger = get_logger(__name__)
@@ -182,14 +189,15 @@ async def get_slot_review(request: Request, job_id: str):
     response_description="返回保存后的 corrected_slot_summary.json 路径",
     responses={404: {"description": "任务不存在"}, 400: {"description": "请求参数错误"}, 500: {"description": "服务器内部错误"}},
 )
-async def save_slot_review(request: Request, job_id: str):
+async def save_slot_review(
+    request: Request,
+    job_id: str,
+    payload: SaveSlotReviewRequest = Body(...),
+):
     """保存仓位审核数据（用户编辑后的 ROI/Slot 列表）."""
-    payload = await request.json()
-    rois = payload.get("rois", [])
-    decision = payload.get("decision", "corrected")
     ctx = request.app.state.ctx
     result = await job_service.save_slot_review_view_async(
-        ctx, job_id, rois, decision
+        ctx, job_id, payload.rois, payload.decision
     )
     return ok(**result)
 
@@ -200,23 +208,26 @@ async def save_slot_review(request: Request, job_id: str):
     response_description="返回保存后的状态和路径",
     responses={404: {"description": "任务不存在"}, 500: {"description": "服务器内部错误"}},
 )
-async def save_component_review(request: Request, job_id: str):
+async def save_component_review(
+    request: Request,
+    job_id: str,
+    payload: SaveComponentReviewRequest = Body(...),
+):
     """保存元件审核数据（用户编辑后的元件信息）.
 
     payload 字段:
       - rois: 用户编辑后的 rois（必填）
       - overwrite_mapping: 是否把编辑后的 line1-line4 覆盖到 component_mappings 表,
         默认 False（不覆盖）。
+      - target_mapping_keys: 白名单 mapping key,None 表示不限制。
     """
-    payload = await request.json()
-    rois = payload.get("rois", [])
-    overwrite_mapping = bool(payload.get("overwrite_mapping", False))
-    target_mapping_keys = payload.get("target_mapping_keys") or None
-    if target_mapping_keys is not None and not isinstance(target_mapping_keys, list):
-        target_mapping_keys = None
     ctx = request.app.state.ctx
     result = await job_service.save_component_review_async(
-        ctx, job_id, rois, overwrite_mapping, target_mapping_keys
+        ctx,
+        job_id,
+        payload.rois,
+        payload.overwrite_mapping,
+        payload.target_mapping_keys,
     )
     return ok(**result)
 
@@ -253,7 +264,11 @@ async def get_component_result(request: Request, job_id: str):
     response_description="同步返回检测结果(不走 MQ)",
     responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}},
 )
-async def detect_single_slot(request: Request, job_id: str):
+async def detect_single_slot(
+    request: Request,
+    job_id: str,
+    payload: DetectSlotRequest = Body(...),
+):
     """检测单个仓位的元件.
 
     单仓位检测固定走同步路径,不经过 MQ(批量检测仍走 MQ)。
@@ -261,13 +276,10 @@ async def detect_single_slot(request: Request, job_id: str):
     避免豆包 API 同步 HTTP 调用阻塞 FastAPI 事件循环,
     进而阻塞同一 worker 内的其它 HTTP 请求(如查询历史任务)。
     """
-    payload = await request.json()
-    roi_index = payload.get("roi_index", 0)
-    slot_index = payload.get("slot_index", 0)
     ctx = request.app.state.ctx
     result = await asyncio.to_thread(
         job_service.detect_single_slot,
-        ctx, job_id, roi_index, slot_index,
+        ctx, job_id, payload.roi_index, payload.slot_index,
     )
     return ok(**result)
 
@@ -278,15 +290,18 @@ async def detect_single_slot(request: Request, job_id: str):
     response_description="MQ 启用时返回 task_id 数组,否则返回同步结果",
     responses={404: {"description": "任务或仓位数据不存在"}, 500: {"description": "服务器内部错误"}},
 )
-async def detect_multiple_slots(request: Request, job_id: str):
+async def detect_multiple_slots(
+    request: Request,
+    job_id: str,
+    payload: DetectSlotsRequest = Body(...),
+):
     """批量检测多个仓位的元件.
 
     MQ 路径: 每个 slot 独立入队,返回 task_id 数组.
     同步路径: 沿用 ThreadPoolExecutor 并行执行（async def，内部已异步化）。
     """
-    payload = await request.json()
-    slots_to_detect = payload.get("slots", [])
-    batch_size = payload.get("batch_size", 4)
+    slots_to_detect = [s.model_dump() for s in payload.slots]
+    batch_size = payload.batch_size
     ctx = request.app.state.ctx
     if await asyncio.to_thread(job_service._is_mq_enabled, ctx):
         try:

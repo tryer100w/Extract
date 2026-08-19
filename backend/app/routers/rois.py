@@ -4,16 +4,24 @@
 `*_async` 包装（asyncio.to_thread），避免同步 DB / 文件 IO / PyMuPDF 渲染
 阻塞事件循环。
 """
-from __future__ import annotations
+# 注: 不使用 ``from __future__ import annotations``。
+# routers 中的 Body(...) 默认值依赖 Pydantic 在模块加载时立即解析 schema,
+# 关闭 PEP563 后能让 ``payload: SaveRoisRequest = Body(...)`` 的 default
+# 类对象被 FastAPI 正确注册到 OpenAPI, 不会变成不可解析的 ForwardRef。
 
 import asyncio
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Body, Request
 from fastapi.responses import FileResponse
 
 from app.core.context import AppContext
 from app.core.exceptions import NotFoundError
 from app.core.response import ok
+from app.schemas import (
+    SaveRoisRequest,
+    SaveRotationRequest,
+    SaveSlotReviewRequest,
+)
 from app.services.roi import (
     get_page_rois_async,
     save_page_rois_async,
@@ -78,12 +86,15 @@ async def get_rois(request: Request, job_id: str, page_index: int):
     response_description="保存结果，包含保存的ROI数量",
     responses={404: {"description": "任务未找到"}},
 )
-async def save_rois(request: Request, job_id: str, page_index: int):
+async def save_rois(
+    request: Request,
+    job_id: str,
+    page_index: int,
+    payload: SaveRoisRequest = Body(...),
+):
     """Save ROIs for a page."""
     ctx = get_ctx(request)
-    payload = await request.json()
-    rois = payload.get("rois", [])
-    saved_count = await save_page_rois_async(ctx, job_id, page_index, rois)
+    saved_count = await save_page_rois_async(ctx, job_id, page_index, payload.rois)
     return ok(data={
         "status": "ok",
         "job_id": job_id,
@@ -109,13 +120,16 @@ async def get_rotation(request: Request, job_id: str):
     summary="保存标注旋转角度",
     response_description="保存标注页旋转角度（0-3，表示 0/90/180/270 度）",
 )
-async def save_rotation(request: Request, job_id: str):
+async def save_rotation(
+    request: Request,
+    job_id: str,
+    payload: SaveRotationRequest = Body(...),
+):
     """Save annotated page rotation angle."""
     ctx = get_ctx(request)
-    payload = await request.json()
-    rotation = int(payload.get("rotation", 3)) % 4
-    await save_annotate_rotation_async(ctx, job_id, rotation)
-    return ok(data={"job_id": job_id, "rotation": rotation})
+    # SaveRotationRequest 已在 schema 层校验 rotation ∈ [0, 3]
+    await save_annotate_rotation_async(ctx, job_id, payload.rotation)
+    return ok(data={"job_id": job_id, "rotation": payload.rotation})
 
 
 @router.get(
@@ -150,13 +164,16 @@ async def get_slot_review(request: Request, job_id: str):
     response_description="保存结果，包含修正后的文件路径",
     responses={404: {"description": "任务未找到"}},
 )
-async def save_slot_review_route(request: Request, job_id: str):
+async def save_slot_review_route(
+    request: Request,
+    job_id: str,
+    payload: SaveSlotReviewRequest = Body(...),
+):
     """Save slot review results."""
     ctx = get_ctx(request)
-    payload = await request.json()
-    rois = payload.get("rois", [])
-    decision = payload.get("decision", "corrected")
-    corrected_path = await save_slot_review_async(ctx, job_id, rois, decision)
+    corrected_path = await save_slot_review_async(
+        ctx, job_id, payload.rois, payload.decision
+    )
     return ok(data={
         "status": "ok",
         "job_id": job_id,

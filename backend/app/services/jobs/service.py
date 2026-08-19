@@ -683,14 +683,15 @@ def save_component_review(
                     "save_component_review 同步 detection→mapping Redis 失败: %s", redis_exc
                 )
 
-            # jobs.status 推进策略（review_confirmed 状态机）：
+            # jobs.status 推进策略：
             #   - 任意 corrected slot.reviewed=false → 保持 waiting_component_review
-            #   - 全部 corrected slot.reviewed=true 且当前 status=review_confirmed → completed
-            #     (用户在前端已经点过"确认并导出",此处保存只是落地最后的元件编辑)
             #   - 全部 corrected slot.reviewed=true 且当前 status=waiting_component_review
-            #     → review_confirmed(用户已逐个/一键确认完成元件审核)
-            #   - 已是 completed/failed 等终态时不动 status,保留用户手动重置的能力
-            # 与 DB 双写解耦：DB 写失败也照常按以上规则推进 status,仅日志告警
+            #     → completed (用户已逐个确认或一键确认完成元件审核)
+            #     说明: confirm_component_review 同步把所有 slot reviewed=true,
+            #     本次回写就会把所有 reviewed 一起视为确认; 中间态 'review_confirmed'
+            #     已被消灭(无前端触发路径), 这里不再推 'review_confirmed'。
+            #   - 已是 completed/failed 等终态时不动 status, 保留用户手动重置的能力
+            # 与 DB 双写解耦: DB 写失败也照常按以上规则推进 status, 仅日志告警
             # (前端 Excel 导出仍可走 corrected_component_summary.json)。
             from app.repositories import (
                 list_corrected_slots_with_reviewed,
@@ -704,12 +705,9 @@ def save_component_review(
                     all_reviewed = all(
                         bool(r.get("reviewed")) for r in slot_review_rows
                     )
-                    if all_reviewed:
-                        if current_status == "review_confirmed":
-                            final_status = "completed"
-                        elif current_status == "waiting_component_review":
-                            final_status = "review_confirmed"
-                        # 其它终态(completed/failed)保留不动
+                    if all_reviewed and current_status == "waiting_component_review":
+                        final_status = "completed"
+                        # 其它状态(已是 completed / review_confirmed 等)保留不动
                 else:
                     # 没有 corrected slot 时,保持 waiting_component_review(等用户先确认仓位)
                     if current_status in ("uploaded", "processing_slot_yolo", "pending_slot_detection"):
@@ -1296,7 +1294,13 @@ def confirm_component_review(ctx: AppContext, job_id: str) -> dict:
     """一键确认元件审核完成：
     1) 读取该 job 全部 slot 列表(read_slot_summary 的 raw+corrected 合并结果)
     2) 把所有 slot 的 reviewed 置为 TRUE (UPSERT, 不存在则 INSERT 占位行)
-    3) 把 jobs.status 推进为 'review_confirmed' (中间态)
+    3) 把 jobs.status 直接推进为 'completed' (终态)
+
+    说明: 旧版曾经推进到 'review_confirmed' 中间态, 期望前端"导出 Excel"
+    操作触发 'review_confirmed -> completed' 的二次推进。但前端 downloadExcel
+    是 ``window.open(...)`` 直接 GET, 没有任何后端调用, 该二次推进永远不发生,
+    导致 ResultView 一直停留在 "已确认审核,等待导出" 状态。
+    故此处直接推 'completed', 与前端语义对齐。
     """
     from app.repositories import (
         get_job,
@@ -1326,13 +1330,13 @@ def confirm_component_review(ctx: AppContext, job_id: str) -> dict:
         if not job_row:
             raise NotFoundError(message="任务不存在")
         updated = mark_all_slots_reviewed(session, job_id, slot_keys)
-        # 3) 推进 status
-        update_job(session, job_id, status="review_confirmed")
+        # 3) 推进 status: 直接到终态 completed
+        update_job(session, job_id, status="completed")
     return {
         "data": {
             "status": "ok",
             "job_id": job_id,
-            "job_status": "review_confirmed",
+            "job_status": "completed",
             "total_slot_count": len(slot_keys),
             "reviewed_slot_count": len(slot_keys),
             "updated_rows": int(updated),

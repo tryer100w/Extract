@@ -409,9 +409,9 @@ const reviewedSlotCount = computed(() => {
  * "确认并导出"按钮可用条件:
  *  - 所有页面渲染的仓位都已 reviewed=true
  *  满足即可点。后端会在 confirmAndExport 流程里:
- *    1) save_component_review 同步编辑
- *    2) confirmComponentReview 把 status 推到 review_confirmed
- *  这两步步后端会自动跑,前端不需要等用户先点过"一键确认"。
+ *    1) save_component_review 同步编辑, 若所有 slot reviewed → 推到 completed
+ *    2) confirmComponentReview 把所有 slot 标记 reviewed 并推到 completed (终态)
+ *  这两步步后端会自动跑, 前端不需要等用户先点过"一键确认"。
  */
 const isReadyToExport = computed(() => {
   if (totalSlotCount.value <= 0) return false
@@ -1249,9 +1249,11 @@ const doExport = async () => {
     return
   }
   try {
-    const updatedJob = { ...job.value, status: 'completed' }
-    setJob(updatedJob)
-    ElMessage.success('确认成功，开始导出Excel')
+    // 不再做本地乐观 status='completed' 的覆盖: 后端 confirm_component_review
+    // 已经把 status 推到 'completed', ResultView 会通过 jobApi.get 重新拉到真实 status。
+    // 之前 setJob({status:'completed'}) + push 路由的组合会出现"前端本地看到 completed,
+    // 服务端还是 review_confirmed"的不一致, 导致 ResultView 一直停在"等待导出"。
+    ElMessage.success('确认成功, 正在跳转结果页')
     router.push(`/result/${jobId}`)
   } catch (error) {
     console.error('导出失败:', error)
