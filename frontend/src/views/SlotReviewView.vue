@@ -116,6 +116,7 @@ import { unwrap } from '@/utils/response'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 import { useJobPolling } from '@/composables/useJobPolling'
 import { deepClone } from '@/utils/clone'
+import { resolveAssetUrl } from '@/utils/assetUrl'
 
 const route = useRoute()
 const router = useRouter()
@@ -313,7 +314,8 @@ const loadImage = (roiIndex, url) => {
       resolve()
     }
     img.onerror = reject
-    img.src = url
+    // 后端返回的 /api/... 资源路径在 /extract/ 子路径下需走 /extract-api/ 转发
+    img.src = resolveAssetUrl(url)
   })
 }
 

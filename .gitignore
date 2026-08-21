@@ -38,7 +38,9 @@ ENV/
 .env
 .env.local
 .env.*.local
+.env_pro
 config/config.yaml
+config/config_pro.yaml
 
 # Models
 /models/

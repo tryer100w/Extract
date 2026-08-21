@@ -3,9 +3,11 @@
     <el-container>
       <el-header class="app-header">
         <div class="header-content">
-          <h1 class="logo">UI Extract ROI</h1>
+          <h1 class="logo">
+            <router-link to="/" class="logo-link">UI Extract ROI</router-link>
+          </h1>
           <el-menu mode="horizontal" :default-active="currentRoute" router>
-            <el-menu-item index="/">上传</el-menu-item>
+            <el-menu-item index="/upload">上传</el-menu-item>
             <el-menu-item index="/history">历史</el-menu-item>
             <el-menu-item index="/mapping">映射管理</el-menu-item>
           </el-menu>
@@ -58,6 +60,17 @@ body {
   margin-right: 40px;
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+/* 左上角 Logo 点击回首页（landing），覆盖 router-link 默认下划线样式 */
+.logo-link {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.logo-link:hover {
+  opacity: 0.85;
 }
 
 .el-menu {

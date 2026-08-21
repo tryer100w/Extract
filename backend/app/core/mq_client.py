@@ -6,7 +6,7 @@
     - MQ 不可用时优雅降级(返回 None,由调用方回退到同步路径)
 """
 from __future__ import annotations
-
+import traceback
 from typing import Any
 
 from app.core.logger import get_logger
@@ -37,6 +37,7 @@ async def create_mq_client(config: dict[str, Any] | None = None) -> "MqClient | 
 
     if not config.get("enabled", False):
         logger.info("[mq] 已在配置中禁用(enabled=False),跳过连接尝试")
+        traceback.print_exc()
         return None
 
     try:

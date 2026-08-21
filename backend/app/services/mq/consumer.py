@@ -69,12 +69,39 @@ class ComponentDetectConsumer:
         self._detect_executor: Optional[ThreadPoolExecutor] = None
         # in-flight 任务集合,用于 stop() 时 await 所有任务收尾
         self._inflight: set[asyncio.Task] = set()
+        # aio-pika queue.iterator() 在没有新消息时是阻塞等待下一条消息,
+        # 单纯设 _should_stop 标志不会被 iterator 看到。
+        # request_stop 需要主动 cancel iterator 才能让 async for 退出。
+        self._iterator: Optional[Any] = None
+        # 保存事件循环句柄,request_stop(同步)可以从信号线程跨线程 cancel task
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def request_stop(self, *_args: Any) -> None:
-        """供信号处理调用,触发优雅停机."""
+        """供信号处理调用,触发优雅停机.
+
+        aio-pika 的 queue.iterator() 内部用 async for 等待下一条消息,
+        不会轮询 _should_stop 标志。这里必须主动 cancel iterator,
+        才能让 _consume_loop 跳出 async for 走 finally 路径。
+
+        request_stop 是**同步**方法,被主线程信号处理器调用,而 consumer
+        跑在事件循环线程里。cancel task 必须通过 loop.call_soon_threadsafe
+        投递回事件循环,否则 RuntimeError("attached to a different loop")。
+        """
         logger.info("[mq_consumer] 收到停机信号,准备退出...")
         self._should_stop = True
         self._stop_event.set()
+        iterator = self._iterator
+        loop = self._loop
+        if iterator is None or loop is None:
+            return
+        # 跨线程把 cancel 投到事件循环里跑,await QueueIterator.__aexit__()
+        # (它是 coroutine,不能裸调)
+        try:
+            asyncio.run_coroutine_threadsafe(
+                iterator.__aexit__(None, None, None), loop
+            )
+        except Exception:
+            pass
 
     def _resolve_full_slot_id(
         self, job_id: str, roi_index: int, slot_index: int
@@ -475,6 +502,9 @@ class ComponentDetectConsumer:
             "[mq_consumer] 启动 detect executor: max_workers=%d (环境变量 MQ_DETECT_WORKERS 可覆盖)",
             _DETECT_WORKERS,
         )
+        # 缓存事件循环句柄,request_stop(在信号线程触发)需要用它把
+        # __aexit__ 投递回事件循环线程。
+        self._loop = asyncio.get_running_loop()
 
         max_attempts = self.ctx.mq.reconnect_max_attempts
         interval = self.ctx.mq.reconnect_interval_sec
@@ -519,20 +549,25 @@ class ComponentDetectConsumer:
                 # 不阻塞 consumer 自身接收新消息。
                 # detect 阶段受 _detect_executor(默认 8 worker)的 ThreadPoolExecutor 容量约束,
                 # 在池满时多余任务自动排队等待,避免无限制并发拖垮豆包 API rate limit。
+                # 把 iterator 句柄存到 self._iterator,request_stop 可以主动 __aexit__ 打断。
                 async with queue.iterator() as it:
-                    async for message in it:
-                        if self._should_stop:
-                            await message.ack()
-                            break
-                        # 用 asyncio.create_task 让 handler 并发执行,不等上一条完成
-                        task = asyncio.create_task(self._on_message(message))
-                        self._inflight.add(task)
-                        task.add_done_callback(self._inflight.discard)
+                    self._iterator = it
+                    try:
+                        async for message in it:
+                            if self._should_stop:
+                                await message.ack()
+                                break
+                            # 用 asyncio.create_task 让 handler 并发执行,不等上一条完成
+                            task = asyncio.create_task(self._on_message(message))
+                            self._inflight.add(task)
+                            task.add_done_callback(self._inflight.discard)
+                    finally:
+                        self._iterator = None
 
                 # 跳出 iterator 后(收到 stop),等待所有后台 handler 收尾
                 try:
-                    await channel.close()
-                except Exception:
+                    await asyncio.wait_for(channel.close(), timeout=5)
+                except (asyncio.TimeoutError, Exception):
                     pass
                 return
             except Exception as exc:
@@ -546,8 +581,8 @@ class ComponentDetectConsumer:
                 )
                 if channel is not None:
                     try:
-                        await channel.close()
-                    except Exception:
+                        await asyncio.wait_for(channel.close(), timeout=2)
+                    except (asyncio.TimeoutError, Exception):
                         pass
                 if attempt >= max_attempts:
                     logger.error(
@@ -562,7 +597,12 @@ class ComponentDetectConsumer:
                     pass
 
     async def _shutdown_executor(self) -> None:
-        """优雅关闭 detect executor:先等所有 in-flight 任务收尾,再 shutdown 线程池."""
+        """优雅关闭 detect executor:先等所有 in-flight 任务收尾,再 shutdown 线程池.
+
+        所有 await 都包了超时,避免在网络断开 / MQ 句柄失效时阻塞进程退出。
+        用户按 Ctrl+C 后,即便 MQ/DB 不健康,也要保证 30 秒内退出,不要
+        退化成"只能 taskkill /F"。
+        """
         if self._detect_executor is None:
             return
         # 1) 等所有 in-flight asyncio.Task 完成(包括已入队但 _handle_one 还在队列中等待的任务)
@@ -572,10 +612,29 @@ class ComponentDetectConsumer:
                 len(self._inflight),
             )
             try:
-                await asyncio.gather(*self._inflight, return_exceptions=True)
+                await asyncio.wait_for(
+                    asyncio.gather(*self._inflight, return_exceptions=True),
+                    timeout=20,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "[mq_consumer] in-flight 任务 20s 未收尾,强制取消"
+                )
+                for t in list(self._inflight):
+                    if not t.done():
+                        t.cancel()
             except Exception:
                 pass
-        # 2) shutdown 线程池(wait=True 等所有已提交任务结束,避免 bean 丢失)
-        logger.info("[mq_consumer] 关闭 detect executor(wait=True)")
-        self._detect_executor.shutdown(wait=True)
+        # 2) shutdown 线程池(wait=True 等所有已提交任务结束,避免 bean 丢失)。
+        # shutdown 是阻塞调用,放到默认 executor 里跑 + 加超时,防止豆包
+        # HTTP 客户端重连卡死导致永不退出。
+        logger.info("[mq_consumer] 关闭 detect executor(wait=True, timeout=10)")
+        loop = asyncio.get_running_loop()
+        try:
+            await asyncio.wait_for(
+                loop.run_in_executor(None, self._detect_executor.shutdown, True),
+                timeout=10,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("[mq_consumer] executor.shutdown 10s 超时,放弃等待")
         self._detect_executor = None

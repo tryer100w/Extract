@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -797,17 +798,26 @@ def create_doubao_service(config: Dict[str, Any], use_async: bool = False) -> An
     """Create Doubao API service from configuration.
 
     Args:
-        config: 应用配置 dict（应包含 doubao.api_key / doubao.base_url）。
+        config: 应用配置 dict（应包含 doubao.base_url；api_key 走 ENV）。
         use_async: 是否同时构造异步客户端。HTTP 路由层依赖异步入口时
             传入 True，使 service 同时拥有 sync / async 两个 client。
+
+    密钥解析优先级: DOUBAO_API_KEY 环境变量 > config.doubao.api_key。
+    生产环境推荐把真实密钥放进 .env_pro / .env,通过 ENV 注入,避免 yaml
+    入版本库后泄露。dev 环境若 yaml 里有遗留硬编码 key,ENV 未设置时仍
+    可作为兜底使用(便于本地启动)。
     """
     # 延迟导入避免循环依赖
     from .client import DoubaoAPIService
 
-    api_key = config.get("doubao", {}).get("api_key", "")
-    base_url = config.get("doubao", {}).get("base_url", "https://ark.cn-beijing.volces.com/api/v3")
+    doubao_cfg = config.get("doubao", {}) or {}
+    api_key = os.getenv("DOUBAO_API_KEY") or doubao_cfg.get("api_key", "")
+    base_url = doubao_cfg.get("base_url", "https://ark.cn-beijing.volces.com/api/v3")
 
     if not api_key:
-        raise ValueError("Doubao API key is not configured")
+        raise ValueError(
+            "Doubao API key is not configured. Set DOUBAO_API_KEY env var "
+            "or config.doubao.api_key in config.yaml."
+        )
 
     return DoubaoAPIService(api_key, base_url, use_async=use_async)

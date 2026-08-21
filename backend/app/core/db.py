@@ -117,7 +117,7 @@ class PgConnectionWrapper:
         self._conn.close()
 
     def _prepare_query(self, query: str) -> str:
-        """将 SQLite 的 ? 占位符替换为 PostgreSQL 的 %s。"""
+        """将 psycopg2 风格的 ? 占位符替换为 PostgreSQL 的 %s。"""
         return query.replace("?", "%s")
 
     def execute(self, query: str, params: Any = None) -> Any:

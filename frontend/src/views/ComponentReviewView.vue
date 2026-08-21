@@ -59,7 +59,7 @@
             <div v-if="slot.slot_image_url" class="slot-image-container">
               <div class="slot-image-wrapper">
                 <img
-                  :src="slot.slot_image_url"
+                  :src="resolveAssetUrl(slot.slot_image_url)"
                   class="slot-image"
                   :style="{
                     ...slotImageStyles[`${roiIndex}-${slotIndex}`],
@@ -230,6 +230,7 @@ import { jobApi, reviewApi, componentMappingApi, roiApi } from '@/api'
 import { useJobStore, getStatusText, getStatusTagType } from '@/store/jobStore'
 import { useJobPolling } from '@/composables/useJobPolling'
 import { deepClone } from '@/utils/clone'
+import { resolveAssetUrl } from '@/utils/assetUrl'
 
 const route = useRoute()
 const router = useRouter()

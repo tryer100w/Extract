@@ -74,7 +74,7 @@ const downloadPdf = () => {
 }
 
 const startNew = () => {
-  router.push('/')
+  router.push('/upload')
 }
 
 onMounted(loadJob)

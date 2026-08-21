@@ -91,7 +91,6 @@ UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web
 | **Python 3.10+** | 后端语言 |
 | **YOLOv8 (Ultralytics)** | 仓位区域目标检测 |
 | **Doubao Seed 2.0 Mini (`doubao-seed-2-0-mini-260215`)** | 大模型元件识别（OpenAI 兼容接口） |
-| **PaddleOCR** | 仓位内文字识别（融合 OCR 模块） |
 | **PostgreSQL + SQLAlchemy 2.x** | 数据持久化 |
 | **psycopg2** | 原生 SQL 操作（repository 层 ON CONFLICT 幂等） |
 | **openpyxl** | Excel 生成与导出 |
@@ -144,8 +143,7 @@ UI ROI Extraction System 是把电气设备图纸人工识图流程迁移到 Web
         │  (Router → Service → Repository)            │
         │     │         │                             │
         │     │         ├──► YOLO (仓位检测)          │
-        │     │         ├──► Doubao API (元件识别)    │
-        │     │         └──► PaddleOCR (仓位 OCR)     │
+        │     │         └──► Doubao API (元件识别)    │
         └──────────────┴──────────────┴──────────────┘
                                  │
                                  ▼
@@ -170,13 +168,6 @@ ui-extract-roi-3/
 │   │   ├── models/
 │   │   │   ├── database.py              # 数据库表定义 DDL + schema 版本常量
 │   │   │   └── orm.py                   # SQLAlchemy ORM 模型（6 张表）
-│   │   ├── modules/                      # 业务模块
-│   │   │   └── fusion_ocr/               # OCR 融合模块
-│   │   │       ├── component_name.py    # 元件命名辅助
-│   │   │       ├── context_binding.py    # PaddleOCR 上下文绑定
-│   │   │       ├── dedup.py              # 仓位检测结果去重
-│   │   │       ├── ocr_runner.py         # OCR 执行器
-│   │   │       └── router.py             # 模块路由
 │   │   ├── repositories/                 # 数据访问层（Session 注入，纯 CRUD）
 │   │   │   ├── job_repository.py         # 任务 CRUD
 │   │   │   ├── mapping_repository.py     # 元件映射表 CRUD
@@ -240,7 +231,7 @@ ui-extract-roi-3/
 │
 ├── config/                               # 配置文件
 │   ├── config.yaml                       # 主配置（git 忽略，首次运行需手动创建）
-│   └── 元件映射表.md                      # 元件映射表（已迁入 PostgreSQL）
+│   └── config_pro.yaml                   # 生产环境配置样例
 ├── docs/                                 # 数据库迁移与流程文档
 │   ├── DB_MIGRATION_component_detections.md
 │   ├── DB_MIGRATION_slot_detections.md
@@ -418,7 +409,7 @@ npm run dev
 
 ## 元件映射表
 
-元件映射表（已迁入 PostgreSQL `cabinet_extra.component_mappings` 表，共 **127 条**定义，原始数据源为 `config/元件映射表.md`）。映射表格式（`特征` 字段已按需求移除）：
+元件映射表存储在 PostgreSQL `cabinet_extra.component_mappings` 表，共 **127 条**定义。映射表格式（`特征` 字段已按需求移除）：
 
 | 字段 | 类型 | 说明 | 示例 |
 | ---- | ---- | ---- | ---- |
@@ -971,16 +962,10 @@ Repository 层**只负责数据库读写**，不含业务逻辑；PDF 解析、�
 storage:
   root_dir: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/backend/data/runtime_data"
 
-pipeline:
-  component_mapping_path: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/config/元件映射表.md"
-
 models:
   slot_yolo_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/slot_yolo/best.pt"
   slot_yolo_runner_script: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/backend/app/modules/verify_slots/verify_slots.py"
   component_yolo_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/component_yolo/best.pt"
-  ocr_det_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/paddleocr/PP-OCRv4_det_infer"
-  ocr_rec_model: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/models/paddleocr/PP-OCRv4_rec_infer"
-  direct_name_mapping_path: "C:/Users/sesa849613/Desktop/上传/ui-extract-roi-3/config/标准元件映射表.md"
 
 doubao:
   api_key: ""                                # 豆包 OpenAI 兼容 API Key（必填）
@@ -1042,7 +1027,6 @@ minimax:
 | 前端热更新 | Vite 默认 HMR |
 | 数据库查询 | 通过 `cabinet_extra.jobs` / `rois` / `component_detections` / `slot_detections` 表直接检查 |
 | 历史回填 | `python scripts/backfill_component_detections.py --dry-run` / `--apply`；`backfill_slot_detections.py` 同理 |
-| OCR 模型下载 | `python scripts/download_ocr_model.py` 或 `download_modelscope_v6_fixed.py` / `download_ocr_model_v6_direct.py` / `download_paddleocr_model.py` |
 | MQ 队列积压 | 看"MQ 异步元件检测"章节排错步骤；快速查看 `RabbitMQ Management UI` <http://127.0.0.1:15672> → Queues → `component.detect.queue.v2`，`Consumers` 应为 ≥1 |
 | 代码改动后重启 uvicorn | **不要用 `--reload`**（会误杀 consumer）。手动重启：找到 uvicorn 的 PID，`Stop-Process -Id <pid>` 后重新执行启动命令。consumer 是独立进程，无需重启 |
 

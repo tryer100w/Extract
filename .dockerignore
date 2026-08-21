@@ -18,6 +18,7 @@ data/
 config/
 .env
 .env.example
+.env_pro
 
 # Logs
 *.log

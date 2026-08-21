@@ -1,4 +1,6 @@
 fastapi>=0.115,<1
+pydantic>=2.10,<3      # 锁定 >=2.10, 修复 pydantic-core 旧版本解析 Optional[Union[...]] 嵌套时报 'typing.Union' object has no attribute 'discriminator'
+pydantic-core>=2.27,<3 # 与 pydantic 配套, 避免 core 版本过旧触发同样的解析 bug
 uvicorn>=0.30,<1
 python-multipart>=0.0.9,<1
 PyYAML>=6,<7

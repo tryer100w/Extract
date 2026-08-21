@@ -2,7 +2,9 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 
 const api = axios.create({
-  baseURL: '/api',
+  // 前端部署在子路径 /extract/ 下,API 前缀改为 /extract-api/ 与前端路径区分
+  // nginx / vite dev proxy 会把 /extract-api/* rewrite 成 /api/* 再转发给后端
+  baseURL: '/extract-api',
   timeout: 60000
 })
 
@@ -23,25 +25,51 @@ api.interceptors.response.use(
 
     const status = error.response?.status
     const data = error.response?.data
+    // vite dev proxy 上游不可达时,data 形如 { error: 'upstream_unreachable',
+    // target: '127.0.0.1:8018', message: 'connect ECONNREFUSED ...' }
+    // 直接显示会让用户看到端口号,这里统一屏蔽掉 target/host 信息。
+    const backendMessage =
+      typeof data === 'object' && data && 'message' in data ? data.message : null
 
+    let friendly = ''
     switch (status) {
       case 400:
-        ElMessage.error(data?.message || '请求参数错误')
+        friendly = backendMessage || '请求参数错误'
         break
       case 401:
-        ElMessage.error('未授权访问')
+        friendly = '未授权访问,请重新登录'
         break
       case 403:
-        ElMessage.error('无操作权限')
+        friendly = '无操作权限'
         break
       case 404:
-        ElMessage.error(data?.message || '资源不存在')
+        friendly = backendMessage || '资源不存在'
+        break
+      case 408:
+      case 504:
+        friendly = '请求超时,请稍后重试'
         break
       case 500:
-        ElMessage.error(data?.message || '服务器内部错误')
+        friendly = backendMessage || '服务器内部错误,请稍后重试'
+        break
+      case 502:
+      case 503:
+        friendly = '后端服务暂不可用,请稍后重试'
         break
       default:
-        ElMessage.error(data?.message || `请求失败 (${status || '网络异常'})`)
+        // 没有 status:通常是网络层失败(后端未启动 / 跨域 / vite 代理上游不可达)
+        if (!status) {
+          friendly = '网络异常,请检查后端服务是否启动'
+        } else {
+          friendly = backendMessage || `请求失败 (${status})`
+        }
+    }
+
+    ElMessage.error(friendly)
+    // 开发态保留原始错误对象,方便排查;生产态只把 message 透出
+    if (import.meta.env.DEV) {
+      // eslint-disable-next-line no-console
+      console.error('[api error]', { status, data, message: error.message })
     }
     return Promise.reject(error)
   }
@@ -145,8 +173,8 @@ export const reviewApi = {
 
 // 下载
 export const downloadApi = {
-  getExcel: (jobId) => `/api/jobs/${jobId}/artifacts/excel/result.xlsx`,
-  getPdf: (jobId) => `/api/jobs/${jobId}/artifacts/input/source.pdf`
+  getExcel: (jobId) => `/extract-api/jobs/${jobId}/artifacts/excel/result.xlsx`,
+  getPdf: (jobId) => `/extract-api/jobs/${jobId}/artifacts/input/source.pdf`
 }
 
 // 元件映射表管理

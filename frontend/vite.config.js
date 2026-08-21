@@ -63,7 +63,7 @@ probeAllBackends()
 setInterval(probeAllBackends, BACKEND_CHECK_INTERVAL_MS).unref()
 
 // ============================================================
-// Custom Vite middleware: load-balance /api/* ourselves.
+// Custom Vite middleware: load-balance /extract-api/* ourselves.
 //
 // We use a plain Node http.request + streaming response instead of vite's
 // http-proxy. Reasons:
@@ -75,13 +75,16 @@ setInterval(probeAllBackends, BACKEND_CHECK_INTERVAL_MS).unref()
 // the keep-alive pitfall entirely.
 //
 // IMPORTANT: vite (via connect) calls middleware with `req.url` already
-// stripped of the mount prefix. So `server.middlewares.use('/api', ...)`
+// stripped of the mount prefix. So `server.middlewares.use('/extract-api', ...)`
 // receives req.url === '/component-mapping' for an incoming
-// '/api/component-mapping'. We re-prepend the prefix when building the
+// '/extract-api/component-mapping'. We re-prepend the prefix when building the
 // upstream URL, otherwise the backend would 404 on `/component-mapping`.
 // ============================================================
 function apiLoadBalancer() {
-  const MOUNT_PREFIX = '/api'
+  // 前端请求带 /extract-api 前缀,与前端静态资源路径 /extract/ 区分;转发到
+  // 后端时 rewrite 成 /api(后端 FastAPI 路由全部挂在 /api 下)
+  const MOUNT_PREFIX = '/extract-api'
+  const UPSTREAM_PREFIX = '/api'
   return {
     name: 'api-load-balancer',
     configureServer(server) {
@@ -97,8 +100,10 @@ function apiLoadBalancer() {
         const port = pool[rrCounter % pool.length]
         rrCounter += 1
 
-        // Re-attach the mount prefix that connect stripped from req.url.
-        const upstreamPath = MOUNT_PREFIX + (req.url || '/')
+        // Re-attach the mount prefix that connect stripped from req.url,
+        // 然后把前端 /extract-api 前缀替换成后端 /api 前缀。
+        const mountPath = MOUNT_PREFIX + (req.url || '/')
+        const upstreamPath = mountPath.replace(MOUNT_PREFIX, UPSTREAM_PREFIX)
         const targetUrl = new URL(upstreamPath, `http://127.0.0.1:${port}`)
 
         const proxyReq = http.request(
@@ -147,6 +152,7 @@ function apiLoadBalancer() {
 }
 
 export default defineConfig({
+  base: '/extract/',
   plugins: [vue(), apiLoadBalancer()],
   resolve: {
     alias: {
@@ -161,7 +167,6 @@ export default defineConfig({
     proxy: undefined,
   },
   build: {
-    outDir: 'dist',
-    base: '/'
+    outDir: 'dist'
   }
 })

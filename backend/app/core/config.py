@@ -320,15 +320,8 @@ def log_startup_summary(
         f"{env_label} CORS allowed_origins={cors_origins} "
         f"swagger_enabled={swagger_enabled}"
     )
-    if show_model_paths and not is_production:
-        logger.info(
-            f"{env_label} startup OCR det model: "
-            f"{config.get('models', {}).get('ocr_det_model', 'N/A')}"
-        )
-        logger.info(
-            f"{env_label} startup OCR rec model: "
-            f"{config.get('models', {}).get('ocr_rec_model', 'N/A')}"
-        )
+    # OCR 模型路径已下线(PaddleOCR 已被 LLM 识别取代),
+    # 此处不再打印 ocr_det_model / ocr_rec_model 启动信息。
 
 
 __all__ = [
